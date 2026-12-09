@@ -13,7 +13,8 @@ pub struct NodeId(pub u128);
 impl NodeId {
     /// Returns a reference to port `port` of this node.
     ///
-    /// Whether it is an input or an output depends on where it is used.
+    /// Whether it is an audio or event port, and an input or an output,
+    /// depends on where it is used.
     #[must_use]
     pub const fn port(self, port: u16) -> PortRef {
         PortRef { node: self, port }
@@ -38,7 +39,8 @@ impl fmt::Display for NodeId {
 pub struct PortRef {
     /// The node.
     pub node: NodeId,
-    /// The port index, counted separately for inputs and outputs.
+    /// The port index, counted separately for inputs and outputs, and for
+    /// audio and event ports.
     pub port: u16,
 }
 
@@ -79,11 +81,15 @@ impl fmt::Display for PlanId {
 pub type ParamIndex = u16;
 
 /// One end of a connection, used in error reports.
+///
+/// **Changed in version 2:** it is `#[non_exhaustive]`, with three new
+/// variants for event ports.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub enum Endpoint {
-    /// An input port of a node.
+    /// An audio input port of a node.
     NodeInput(PortRef),
-    /// An output port of a node.
+    /// An audio output port of a node.
     NodeOutput(PortRef),
     /// A channel of the application's input buffers.
     GraphInput {
@@ -95,6 +101,12 @@ pub enum Endpoint {
         /// The first application channel.
         channel: u16,
     },
+    /// An event input of a node.
+    EventInput(PortRef),
+    /// An event output of a node.
+    EventOutput(PortRef),
+    /// Control's feed into an event input.
+    SendFeed(PortRef),
 }
 
 impl fmt::Display for Endpoint {
@@ -106,6 +118,9 @@ impl fmt::Display for Endpoint {
             Endpoint::GraphOutput { channel } => {
                 write!(f, "application output channel {channel}")
             }
+            Endpoint::EventInput(p) => write!(f, "event input {} of node {}", p.port, p.node),
+            Endpoint::EventOutput(p) => write!(f, "event output {} of node {}", p.port, p.node),
+            Endpoint::SendFeed(p) => write!(f, "send feed into {}", Endpoint::EventInput(*p)),
         }
     }
 }

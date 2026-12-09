@@ -1,6 +1,7 @@
 //! A tone through a gain, rendered offline: the smallest complete use of leyline.
 use leyline::{
-    Config, Description, Env, Io, Node, NodeId, Offline, ParamIndex, Ports, Process, When,
+    Change, Config, Description, Env, Io, Node, NodeId, Offline, ParamIndex, Ports, Process, Time,
+    When,
 };
 
 enum Synth {
@@ -10,6 +11,7 @@ enum Synth {
 
 impl Node for Synth {
     type State = f32; // the tone's phase, in turns
+    type Event = (); // no event ports
     fn ports(&self) -> Ports<'_> {
         match self {
             Synth::Tone(_) => Ports::new(&[], &[1]),
@@ -63,7 +65,7 @@ fn main() {
         .expect("the graph compiles");
     engine
         .control
-        .set_param(gain, 0, 0.25, 64)
+        .set_param(gain, 0, Change::Step(0.25), Time::NowPlus(64))
         .expect("the change is queued");
     let (mut left, mut right) = ([0.0_f32; 128], [0.0_f32; 128]);
     let mut outputs: [&mut [f32]; 2] = [&mut left, &mut right];

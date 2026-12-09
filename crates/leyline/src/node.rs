@@ -25,11 +25,37 @@ impl<'a> Ports<'a> {
 }
 
 impl Ports<'static> {
-    /// No ports at all.
+    /// No audio ports.
     pub const NONE: Ports<'static> = Ports {
         inputs: &[],
         outputs: &[],
     };
+}
+
+/// The event ports of a node.
+///
+/// Event ports are numbered from 0, separately from audio ports, and inputs
+/// separately from outputs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct EventPorts {
+    /// Event inputs.
+    pub inputs: u16,
+    /// Event outputs.
+    pub outputs: u16,
+}
+
+impl EventPorts {
+    /// No event ports. Such a node behaves exactly as in version 1.
+    pub const NONE: EventPorts = EventPorts {
+        inputs: 0,
+        outputs: 0,
+    };
+
+    /// `inputs` event inputs and `outputs` event outputs.
+    #[must_use]
+    pub const fn new(inputs: u16, outputs: u16) -> Self {
+        EventPorts { inputs, outputs }
+    }
 }
 
 /// The application's node type.
@@ -38,12 +64,16 @@ impl Ports<'static> {
 /// application has. The compiled plan then holds your values directly, with
 /// no trait objects, and the call to [`Node::process`] is a `match`.
 ///
+/// **New in version 2:** [`Event`](Node::Event) and
+/// [`event_ports`](Node::event_ports). An application with no events writes
+/// `type Event = ();`.
+///
 /// # Threads
 ///
 /// - The methods that describe a node run on the control thread, during
-///   [`Control::publish`](crate::Control::publish): `ports`, `latency`,
-///   `param_count`, `param_default`, `compatible_with`, `fade_on_insert` and
-///   `make_state`.
+///   [`Control::publish`](crate::Control::publish): `ports`, `event_ports`,
+///   `latency`, `param_count`, `param_default`, `compatible_with`,
+///   `fade_on_insert` and `make_state`.
 /// - [`process`](Node::process) and [`is_silent`](Node::is_silent) run on the
 ///   audio thread. They must not allocate, free, lock, wait or make system
 ///   calls.
@@ -67,6 +97,7 @@ impl Ports<'static> {
 ///
 /// impl Node for MyNode {
 ///     type State = MyState;
+///     type Event = ();
 ///
 ///     fn ports(&self) -> Ports<'_> {
 ///         match self {
@@ -141,14 +172,38 @@ pub trait Node: Send + Sync + 'static {
     /// instance exists, and is dropped on the control thread.
     type State: Send + 'static;
 
+    /// The events of this graph: what nodes push and read on event ports, and
+    /// what [`Control::send`](crate::Control::send) delivers.
+    ///
+    /// - An app with no events writes `type Event = ();`.
+    /// - For nodes from different authors to interoperate, use
+    ///   `leyline_notes::NoteEvent`, or an enum that wraps it.
+    ///
+    /// Events are copied by value and never boxed. Keep the type small: every
+    /// event buffer and ring is sized in units of it.
+    type Event: Copy + Send + 'static;
+
     /// The node's audio ports and their channel counts.
     ///
     /// It is read once, when the node is compiled into a plan.
     fn ports(&self) -> Ports<'_>;
 
+    /// The node's event ports. Read once, at compile time.
+    ///
+    /// The default is [`EventPorts::NONE`].
+    fn event_ports(&self) -> EventPorts {
+        EventPorts::NONE
+    }
+
     /// The node's latency in frames, used for delay compensation.
     ///
     /// The default is 0.
+    ///
+    /// **Version 2 also uses it for events and parameters.** Something that
+    /// reaches the node's input at frame `p` is assumed heard `latency`
+    /// frames later at its output, like its audio. Event outputs are
+    /// compensated as if they were audio outputs. Version 2 has no
+    /// per-parameter or per-port latency.
     fn latency(&self) -> u32 {
         0
     }
@@ -179,11 +234,16 @@ pub trait Node: Send + Sync + 'static {
     /// - If the answer is `false`, a fresh state is made, and the old instance
     ///   fades out as a ghost while the new one fades in.
     ///
-    /// The ports may differ between `older` and `self`. Connections to ports
-    /// that changed fade in and out like any other change of connections.
+    /// The ports may differ between `older` and `self`. Audio connections to
+    /// ports that changed fade in and out like any other change of
+    /// connections. An event input whose feeds change is told with
+    /// [`ResetCause::FeedChanged`](crate::ResetCause::FeedChanged). An
+    /// incompatible replacement tells the old instance's inputs
+    /// [`ResetCause::Leaving`](crate::ResetCause::Leaving).
     fn compatible_with(&self, older: &Self) -> bool;
 
-    /// Whether this node's connections fade in when the node is inserted.
+    /// Whether this node's audio connections fade in when the node is
+    /// inserted. Event connections never fade.
     ///
     /// The default is `true`. Return `false` for sounds whose attack must stay
     /// sharp, such as a game's one-shot effects. Removal still fades out,
@@ -208,16 +268,20 @@ pub trait Node: Send + Sync + 'static {
     ///
     /// **What it must do**
     /// - Read its inputs and parameters, and update `state`.
-    /// - **Write every frame of every output channel.** Output buffers hold
-    ///   stale data. In debug builds they hold NaN, so a skipped frame is
-    ///   heard.
+    /// - **Write every frame of every audio output channel.** Output buffers
+    ///   hold stale data. In debug builds they hold NaN, so a skipped frame
+    ///   is heard.
+    /// - Read its event inputs and push to its event outputs through `cx`
+    ///   (see [`Process::parts`]). A node that keeps notes sounding should
+    ///   release them when it reads an
+    ///   [`Incoming::Reset`](crate::Incoming::Reset).
     ///
     /// **When it is called**
     /// - A block whose adoption point falls inside it, or one longer than
     ///   [`Config::max_block`](crate::Config::max_block), is processed as
     ///   several shorter runs.
     /// - [`Process::frame`] tells where each run starts.
-    fn process(&self, state: &mut Self::State, cx: &mut Process<'_>);
+    fn process(&self, state: &mut Self::State, cx: &mut Process<'_, Self::Event>);
 
     /// Whether this instance has stopped sounding.
     ///

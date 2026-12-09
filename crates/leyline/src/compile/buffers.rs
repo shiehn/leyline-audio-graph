@@ -1,4 +1,5 @@
-//! Buffer assignment by liveness [Poletto & Sarkar 1999].
+//! Buffer assignment by liveness [Poletto & Sarkar 1999], and the layout of
+//! a plan's event arena.
 //!
 //! **Intervals.** Each mono buffer value lives over a closed interval of
 //! levels:
@@ -13,9 +14,15 @@
 //! **Optimality.** The intervals form an interval graph. Greedy assignment in
 //! order of start uses exactly as many buffers as the largest number of
 //! intervals alive at one level, which is the minimum [Golumbic 1980].
+//!
+//! **The event arena** is not shared by liveness: each event output and each
+//! event input gets a region of its own, back to back, so no two regions of
+//! a plan ever overlap.
 
 use core::cmp::Reverse;
 use std::collections::BinaryHeap;
+
+use crate::plan::Span;
 
 /// A closed interval of levels, `def ..= end`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -60,6 +67,50 @@ pub(crate) fn assign(intervals: &[Interval], first: u32) -> (Vec<u32>, u32) {
         active.push(Reverse((iv.end, buf)));
     }
     (out, next)
+}
+
+/// The room, in items, of an event input's region:
+/// - `per_output` for each undelayed node feed, whose pushes it may copy;
+/// - `per_input`, if it has a waiting source (a feed through a ring, or
+///   control's feed);
+/// - `1 + seeks` for resets: one edit reset and one per queued seek.
+pub(crate) fn event_input_room(
+    node_feeds: usize,
+    waiting: bool,
+    per_output: u32,
+    per_input: u32,
+    seeks: u16,
+) -> u64 {
+    let feeds = node_feeds as u64 * u64::from(per_output);
+    let wait = if waiting { u64::from(per_input) } else { 0 };
+    feeds + wait + 1 + u64::from(seeks)
+}
+
+/// Hands out back-to-back regions of a plan's event arena.
+#[derive(Debug, Default)]
+pub(crate) struct EventArena {
+    next: u64,
+}
+
+impl EventArena {
+    /// The next region, `len` items long.
+    pub(crate) fn take(&mut self, len: u64) -> Span {
+        let start = self.next;
+        self.next += len;
+        Span::new(start as usize, len as usize)
+    }
+
+    /// The items handed out so far: the arena's length.
+    ///
+    /// # Panics
+    ///
+    /// If the arena exceeds `u32::MAX` items, which needs caps far beyond
+    /// any memory.
+    pub(crate) fn total(&self) -> usize {
+        let items = u32::try_from(self.next)
+            .expect("leyline: the event arena exceeds 2^32 items; lower the event caps");
+        items as usize
+    }
 }
 
 #[cfg(all(test, not(loom), not(miri)))] // no unsafe code here, and too slow under Miri
@@ -132,5 +183,24 @@ mod tests {
                 .unwrap_or(0);
             assert_eq!(count as usize - 1, clique);
         }
+    }
+
+    #[test]
+    fn event_input_room_counts_each_part() {
+        assert_eq!(event_input_room(0, false, 256, 1_024, 8), 9, "resets only");
+        assert_eq!(event_input_room(1, false, 256, 1_024, 8), 256 + 9);
+        assert_eq!(event_input_room(0, true, 256, 1_024, 8), 1_024 + 9);
+        assert_eq!(event_input_room(2, true, 256, 1_024, 8), 512 + 1_024 + 9);
+    }
+
+    #[test]
+    fn event_regions_are_back_to_back() {
+        let mut a = EventArena::default();
+        let r1 = a.take(4);
+        let r2 = a.take(9);
+        let r3 = a.take(1);
+        assert_eq!((r1.range(), r2.range(), r3.range()), (0..4, 4..13, 13..14));
+        assert_eq!(a.total(), 14);
+        assert_eq!(EventArena::default().total(), 0);
     }
 }

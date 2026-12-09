@@ -14,7 +14,7 @@
 mod common;
 
 use common::{Probe, TestNode, config, id, render_blocks};
-use leyline::{Audio, ConnectOptions, Control, Description, When};
+use leyline::{Audio, Change, ConnectOptions, Control, Description, Time, When};
 
 /// The fade length of `common::config`.
 const F: usize = 16;
@@ -147,7 +147,9 @@ fn a_compatible_node_keeps_the_same_state_value() {
         .publish(chain(&p, false), When::Asap)
         .expect("compiles");
     render_blocks(&mut audio, 8, 4, 2);
-    control.set_param(id(2), 0, 0.5, 0).expect("a live change");
+    control
+        .set_param(id(2), 0, Change::Step(0.5), Time::Now)
+        .expect("a live change");
     let out = render_blocks(&mut audio, 8, 2, 2);
     assert_eq!(out[0], vec![0.25; 16]);
     let addr = p.state_addr();

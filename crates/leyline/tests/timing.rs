@@ -13,8 +13,8 @@
 //!   clamped to its adoption point.
 //! - A change follows its instance into a newer plan that displaced the one
 //!   it was sent for.
-//! - A full hold list and a full queue each return `QueueFull`, and are
-//!   counted separately.
+//! - A full room for timed sends returns `RoomFull` and a full queue returns
+//!   `QueueFull`, and each is counted.
 //!
 //! Fades are off in this file, so every switch is a clean step at its exact
 //! frame.
@@ -22,13 +22,24 @@
 mod common;
 
 use common::{Probe, TestNode, config, id, render};
-use leyline::{Audio, Control, Description, ParamError, When};
+use leyline::{Audio, Change, Control, Description, SendError, Time, When};
 
 fn engine(block: u32, queue: u32) -> (Control<TestNode>, Audio<TestNode>) {
     let mut c = config(block);
     c.fade_frames = 0;
-    c.param_queue_len = queue;
+    c.send_queue_len = queue;
     leyline::new::<TestNode>(c).expect("a valid config")
+}
+
+/// Steps parameter 0 of node `node` to `value` at `offset` into the next
+/// block, as version 1's `set_param` did.
+fn set(
+    control: &mut Control<TestNode>,
+    node: u128,
+    value: f64,
+    offset: u32,
+) -> Result<(), SendError> {
+    control.set_param(id(node), 0, Change::Step(value), Time::NowPlus(offset))
 }
 
 /// A constant source `n` at `level`, sent to output 0.
@@ -152,7 +163,7 @@ fn an_offset_past_a_short_call_carries_into_the_next() {
     let (mut control, mut audio) = engine(16, 64);
     control.publish(one(1, 0.5), When::Asap).expect("compiles");
     call(&mut audio, 16);
-    control.set_param(id(1), 0, 1.0, 10).expect("sent");
+    set(&mut control, 1, 1.0, 10).expect("sent");
     assert_eq!(call(&mut audio, 4)[0], vec![0.5; 4]);
     assert_eq!(call(&mut audio, 4)[0], vec![0.5; 4]);
     assert_eq!(
@@ -180,9 +191,7 @@ fn a_change_for_a_waiting_plan_waits_and_is_clamped_to_its_adoption() {
     control
         .publish(two(), When::AtFrame(s + 16 + 5))
         .expect("compiles");
-    control
-        .set_param(id(2), 0, 0.75, 1)
-        .expect("held for its plan");
+    set(&mut control, 2, 0.75, 1).expect("held for its plan");
     assert_eq!(call(&mut audio, 16)[1], vec![0.0; 16], "not yet adopted");
     assert_eq!(
         call(&mut audio, 16)[1],
@@ -190,7 +199,7 @@ fn a_change_for_a_waiting_plan_waits_and_is_clamped_to_its_adoption() {
         "the change holds from the adoption point"
     );
     control.collect();
-    assert_eq!(control.status().params_dropped, 0);
+    assert_eq!(control.status().delivery.params_dropped_gone, 0);
 }
 
 #[test]
@@ -202,7 +211,7 @@ fn a_change_follows_its_instance_into_a_newer_plan() {
     control
         .publish(two(), When::AtFrame(s + 16 + 5))
         .expect("compiles");
-    control.set_param(id(2), 0, 0.75, 1).expect("sent");
+    set(&mut control, 2, 0.75, 1).expect("sent");
     // A newer plan replaces the one the change was sent for, before the
     // audio side has seen it. Node 2 keeps its instance.
     let info = control
@@ -219,13 +228,16 @@ fn a_change_follows_its_instance_into_a_newer_plan() {
         got.plans_freed >= 1,
         "the replaced plan was freed on control"
     );
-    assert_eq!(control.status().params_dropped, 0);
+    assert_eq!(control.status().delivery.params_dropped_gone, 0);
 }
 
 #[test]
-fn a_full_hold_list_returns_queue_full_and_is_counted() {
-    // The queue and the hold list each have room for 2.
-    let (mut control, mut audio) = engine(16, 2);
+fn a_full_room_returns_room_full_and_is_counted() {
+    // Room for 2 timed sends; the queue has room for 64.
+    let mut c = config(16);
+    c.fade_frames = 0;
+    c.timed_send_capacity = 2;
+    let (mut control, mut audio) = leyline::new::<TestNode>(c).expect("a valid config");
     control.publish(one(1, 0.5), When::Asap).expect("compiles");
     call(&mut audio, 16);
     control.collect();
@@ -234,46 +246,34 @@ fn a_full_hold_list_returns_queue_full_and_is_counted() {
         .publish(two(), When::AtFrame(s + 64))
         .expect("compiles");
 
-    assert_eq!(control.set_param(id(2), 0, 0.2, 0), Ok(()));
-    assert_eq!(control.set_param(id(2), 0, 0.3, 0), Ok(()));
-    assert_eq!(
-        control.set_param(id(2), 0, 0.4, 0),
-        Err(ParamError::QueueFull),
-        "no hold credit is left"
-    );
+    let full: Result<(), SendError> = Err(SendError::RoomFull);
+    assert_eq!(set(&mut control, 2, 0.2, 0), Ok(()));
+    assert_eq!(set(&mut control, 2, 0.3, 0), Ok(()));
+    assert_eq!(set(&mut control, 2, 0.4, 0), full, "no credit is left");
+    assert_eq!(set(&mut control, 1, 0.75, 0), full, "a live node too");
     let st = control.status();
-    assert_eq!((st.hold_full, st.queue_full), (1, 0));
+    assert_eq!((st.room_full, st.queue_full), (2, 0));
 
-    // The audio side moves both into the hold list. The ring is now empty,
-    // but the hold list is still full.
+    // The audio side keeps both changes for their plan, with their credits.
     call(&mut audio, 16);
-    assert_eq!(
-        control.set_param(id(2), 0, 0.4, 0),
-        Err(ParamError::QueueFull)
-    );
-    assert_eq!(control.status().hold_full, 2);
-    assert_eq!(
-        control.set_param(id(1), 0, 0.75, 0),
-        Ok(()),
-        "a change for a running node needs no credit, and the ring has room"
-    );
-
-    assert_eq!(call(&mut audio, 16)[0], vec![0.75; 16]);
-    for _ in 0..2 {
+    assert_eq!(set(&mut control, 2, 0.4, 0), full);
+    assert_eq!(control.status().room_full, 3);
+    for _ in 0..3 {
         assert_eq!(call(&mut audio, 16)[1], vec![0.0; 16], "still waiting");
     }
-    // Adopted at the start of this block. The held changes apply in arrival
+    // Adopted at the start of this block. The kept changes apply in send
     // order, so the last one wins.
     let out = call(&mut audio, 16);
     assert_eq!(out[1], vec![0.3; 16]);
-    assert_eq!(
-        control.set_param(id(2), 0, 0.4, 0),
-        Ok(()),
-        "credits came back"
-    );
+    assert_eq!(out[0], vec![0.5; 16]);
+    assert_eq!(set(&mut control, 1, 0.75, 0), Ok(()), "credits came back");
+    assert_eq!(call(&mut audio, 16)[0], vec![0.75; 16]);
     control.collect();
     let st = control.status();
-    assert_eq!(st.params_dropped, 0, "nothing was dropped silently");
+    assert_eq!(
+        st.delivery.params_dropped_gone, 0,
+        "nothing was dropped silently"
+    );
     assert_eq!(st.queue_full, 0);
 }
 
@@ -282,14 +282,11 @@ fn a_full_queue_returns_queue_full_and_is_counted() {
     let (mut control, mut audio) = engine(16, 2);
     control.publish(one(1, 0.5), When::Asap).expect("compiles");
     call(&mut audio, 16);
-    assert_eq!(control.set_param(id(1), 0, 0.1, 0), Ok(()));
-    assert_eq!(control.set_param(id(1), 0, 0.2, 0), Ok(()));
-    assert_eq!(
-        control.set_param(id(1), 0, 0.3, 0),
-        Err(ParamError::QueueFull)
-    );
+    assert_eq!(set(&mut control, 1, 0.1, 0), Ok(()));
+    assert_eq!(set(&mut control, 1, 0.2, 0), Ok(()));
+    assert_eq!(set(&mut control, 1, 0.3, 0), Err(SendError::QueueFull));
     let st = control.status();
-    assert_eq!((st.queue_full, st.hold_full), (1, 0));
+    assert_eq!((st.queue_full, st.room_full), (1, 0));
     assert_eq!(call(&mut audio, 16)[0], vec![0.2; 16]);
-    assert_eq!(control.set_param(id(1), 0, 0.3, 0), Ok(()));
+    assert_eq!(set(&mut control, 1, 0.3, 0), Ok(()));
 }

@@ -6,11 +6,12 @@
 //! [`Core`] is everything shared between [`Control`](crate::Control) and
 //! [`Audio`](crate::Audio) except the runner itself:
 //! - the configuration, the fade table, the ownership word and the mailbox;
-//! - the statistics and the hold credits;
-//! - the [`Tables`] of state, edge and delay-line slots.
+//! - the statistics, the send credits and the seek credits;
+//! - the [`Tables`] of state, edge and delay-line slots;
+//! - the [`EventSlots`] of event connections, with their delay rings.
 //!
-//! Each state slot has two cells: the state with its parameter values, and a
-//! small audio record holding the *released* flag. They are separate cells
+//! Each state slot has two cells: the state with its parameter records, and
+//! a small audio record holding the *released* flag. They are separate cells
 //! because control may drop a released ghost's state while audio still owns
 //! the record.
 //!
@@ -18,7 +19,8 @@
 //!
 //! The *runner role* is held by the callback that entered through the
 //! ownership word, or by control while it holds `Stopped`. Every access to a
-//! cell is justified by one of these rules.
+//! cell is justified by one of these rules. They apply to event-edge slots
+//! exactly as to edge slots.
 //!
 //! - **R1. The runner, by plan.** The runner may access a slot's cells while
 //!   a plan it holds (running or scheduled) refers to the slot. It may access
@@ -42,19 +44,25 @@
 //!   runner through the mailbox: control publishes with Release and the runner
 //!   takes with Acquire. A slot is only ever given to the runner inside a plan.
 //!
+//! **Event rings** move only by ownership: into a fresh slot under R2, into a
+//! continuing slot inside an attach request of a plan, and back to control
+//! through the return ring. The audio thread never allocates or frees one.
+//!
 //! No `&mut` produced by an access outlives the closure it was produced in.
 //! The closures never re-enter the same cell.
 
 use crate::compile::FreshEdge;
 use crate::config::{Config, Env};
+use crate::control::DeliveryStats;
 use crate::delay::{Gain, Line};
+use crate::event::PushTally;
 use crate::fade::{Dir, Fade, FadeKind, FadeTable};
 use crate::ids::PlanId;
 use crate::mailbox::Mailbox;
 use crate::node::Node;
 use crate::owner::Owner;
-use crate::params::HoldCredits;
-use crate::plan::{EdgeStart, NONE, Plan, StartKind};
+use crate::params::Credits;
+use crate::plan::{EdgeStart, EventRingReq, NONE, Plan, RingKind, StartKind};
 use crate::ring::{self, Consumer, Producer};
 use crate::sync::{AtomicU64, Ordering, UnsafeCell};
 
@@ -74,21 +82,49 @@ const GONE: Fade = Fade {
 
 // ===== state slots =====
 
-/// One state slot's data: the node's state and its parameter values.
+/// One state slot's data: the node's state and its parameter records.
 pub(crate) struct SlotData<S> {
     state: Option<S>,
-    /// `max_params_per_node` long, allocated at creation and never replaced.
+    /// Each parameter's target, `max_params_per_node` long, allocated at
+    /// creation and never replaced.
     params: Box<[f64]>,
+    /// Each parameter's last ramp length, as long as `params`.
+    ramps: Box<[u32]>,
+    /// The engine frame of each parameter's last change, as long as `params`.
+    since: Box<[u64]>,
     /// How many of `params` the node has.
     count: u16,
 }
 
+/// Every part of one slot's data, borrowed at once.
+pub(crate) struct SlotParts<'a, S> {
+    pub(crate) state: Option<&'a mut S>,
+    pub(crate) params: &'a mut [f64],
+    pub(crate) ramps: &'a mut [u32],
+    pub(crate) since: &'a mut [u64],
+}
+
 impl<S> SlotData<S> {
-    /// The state, if any, and the node's parameter values.
+    /// The state, if any, and the node's parameter targets.
     #[inline]
     pub(crate) fn split(&mut self) -> (Option<&mut S>, &mut [f64]) {
-        let n = usize::from(self.count).min(self.params.len());
-        (self.state.as_mut(), &mut self.params[..n])
+        let p = self.parts();
+        (p.state, p.params)
+    }
+
+    /// The state, if any, and every parameter record of the node.
+    #[inline]
+    pub(crate) fn parts(&mut self) -> SlotParts<'_, S> {
+        let n = usize::from(self.count)
+            .min(self.params.len())
+            .min(self.ramps.len())
+            .min(self.since.len());
+        SlotParts {
+            state: self.state.as_mut(),
+            params: &mut self.params[..n],
+            ramps: &mut self.ramps[..n],
+            since: &mut self.since[..n],
+        }
     }
 }
 
@@ -310,6 +346,235 @@ impl EdgeSlot {
     }
 }
 
+// ===== event-edge slots =====
+
+/// One delayed event in a ring: its absolute delivery frame and the event.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct RingEntry<E> {
+    pub(crate) frame: u64,
+    pub(crate) event: E,
+}
+
+/// A FIFO of delayed events with a fixed room, allocated and freed by
+/// control only.
+///
+/// Its room is counted in events, not frames, so it never resizes when its
+/// connection's delay changes.
+#[derive(Debug)]
+pub(crate) struct EventRing<E> {
+    items: Box<[Option<RingEntry<E>>]>,
+    head: usize,
+    len: usize,
+}
+
+impl<E> EventRing<E> {
+    /// An empty ring of `entries` entries, at least one. This allocates, so
+    /// only control calls it.
+    pub(crate) fn new(entries: usize) -> Self {
+        EventRing {
+            items: (0..entries.max(1)).map(|_| None).collect(),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// The room in entries.
+    pub(crate) fn capacity(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Whether it holds no event.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+#[allow(dead_code, reason = "used by event delivery")]
+impl<E: Copy> EventRing<E> {
+    /// The events it holds.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The entries still free.
+    pub(crate) fn room(&self) -> usize {
+        self.items.len() - self.len
+    }
+
+    /// Appends an event due at `frame`. Returns `false` if the ring is full.
+    pub(crate) fn push(&mut self, frame: u64, event: E) -> bool {
+        if self.len >= self.items.len() {
+            return false;
+        }
+        let at = (self.head + self.len) % self.items.len();
+        self.items[at] = Some(RingEntry { frame, event });
+        self.len += 1;
+        true
+    }
+
+    /// The oldest event, if any.
+    pub(crate) fn front(&self) -> Option<RingEntry<E>> {
+        if self.len == 0 {
+            return None;
+        }
+        self.items[self.head]
+    }
+
+    /// Removes the oldest event, if any.
+    pub(crate) fn pop(&mut self) -> Option<RingEntry<E>> {
+        if self.len == 0 {
+            return None;
+        }
+        let e = self.items[self.head].take();
+        self.head = (self.head + 1) % self.items.len();
+        self.len -= 1;
+        e
+    }
+
+    /// Discards every event. Returns how many there were.
+    pub(crate) fn clear(&mut self) -> usize {
+        let n = self.len;
+        self.items.fill(None);
+        self.head = 0;
+        self.len = 0;
+        n
+    }
+}
+
+/// The state of one event connection, which survives plan changes.
+pub(crate) struct EventSlot<E> {
+    /// The compensating delay in force.
+    #[allow(dead_code, reason = "read by event delivery")]
+    pub(crate) tap: u32,
+    /// The last delivery frame of an item on this connection.
+    #[allow(dead_code, reason = "read by event delivery")]
+    pub(crate) last: u64,
+    /// The last ring request generation applied.
+    pub(crate) generation: u32,
+    /// The delay ring, for a delayed or draining connection.
+    pub(crate) ring: Option<EventRing<E>>,
+}
+
+impl<E> EventSlot<E> {
+    /// An unused slot.
+    fn empty() -> Self {
+        Self::fresh(0, None)
+    }
+
+    /// A fresh slot with tap `tap` and `ring`. Its request generation and
+    /// last delivery frame start at 0.
+    pub(crate) fn fresh(tap: u32, ring: Option<EventRing<E>>) -> Self {
+        EventSlot {
+            tap,
+            last: 0,
+            generation: 0,
+            ring,
+        }
+    }
+
+    /// Applies ring request `req`, if it is newer than the last one applied.
+    ///
+    /// - An attach moves the request's ring into the slot.
+    /// - A detach moves the slot's ring out, only if it is empty. A ring that
+    ///   still holds events leaves the request unapplied, so a later plan
+    ///   repeats it.
+    ///
+    /// Returns a ring for control, with the request's generation: the ring a
+    /// detach took out, or one an attach displaced. It never frees.
+    pub(crate) fn apply(&mut self, req: &mut EventRingReq<E>) -> Option<(u32, EventRing<E>)> {
+        if !newer(req.generation, self.generation) {
+            return None;
+        }
+        match req.kind {
+            RingKind::Attach => {
+                let ring = req.ring.take()?;
+                self.generation = req.generation;
+                let old = self.ring.replace(ring)?;
+                Some((req.generation, old))
+            }
+            RingKind::Detach => {
+                if self.ring.as_ref().is_some_and(|r| !r.is_empty()) {
+                    return None;
+                }
+                self.generation = req.generation;
+                let ring = self.ring.take()?;
+                Some((req.generation, ring))
+            }
+        }
+    }
+}
+
+/// The event-edge slots, sized at creation.
+pub(crate) struct EventSlots<E> {
+    slots: Box<[UnsafeCell<EventSlot<E>>]>,
+}
+
+// SAFETY: the cells are accessed only under rules R1 and R2 of the module
+// documentation, which make every access exclusive and every hand-over
+// between threads a release/acquire edge. Events and rings move between
+// threads, which needs `E: Send`. No `&E` is used by two threads at once.
+unsafe impl<E: Send> Sync for EventSlots<E> {}
+
+impl<E> EventSlots<E> {
+    /// `count` unused slots. This runs on the control thread, at creation.
+    pub(crate) fn new(count: usize) -> Self {
+        EventSlots {
+            slots: (0..count)
+                .map(|_| UnsafeCell::new(EventSlot::empty()))
+                .collect(),
+        }
+    }
+
+    /// Calls `f` with event-edge slot `slot`.
+    ///
+    /// # Safety
+    ///
+    /// R1 or R2. `f` must not access the same slot.
+    #[inline]
+    pub(crate) unsafe fn with_slot<R>(
+        &self,
+        slot: u32,
+        f: impl FnOnce(&mut EventSlot<E>) -> R,
+    ) -> R {
+        self.slots[slot as usize].with_mut(|p| {
+            // UnsafeCell access: exclusive by the caller's rule. Control
+            // writes a slot only while no plan in flight refers to it (R2).
+            // SAFETY: `p` is valid, and the access is exclusive for the
+            // closure's duration.
+            let s = unsafe { &mut *p };
+            f(s)
+        })
+    }
+
+    /// Stores a fresh slot with tap `tap` and `ring`, if any. Returns the
+    /// ring that was left there, for the caller to free and account.
+    ///
+    /// # Safety
+    ///
+    /// R2.
+    pub(crate) unsafe fn init(
+        &self,
+        slot: u32,
+        tap: u32,
+        ring: Option<EventRing<E>>,
+    ) -> Option<EventRing<E>> {
+        let fresh = EventSlot::fresh(tap, ring);
+        // SAFETY: R2, forwarded from the caller. The closure touches only
+        // this slot.
+        unsafe { self.with_slot(slot, |s| core::mem::replace(s, fresh).ring) }
+    }
+
+    /// Takes the ring out of slot `slot`, for the caller to free and account.
+    ///
+    /// # Safety
+    ///
+    /// R2.
+    pub(crate) unsafe fn take_ring(&self, slot: u32) -> Option<EventRing<E>> {
+        // SAFETY: R2, forwarded from the caller.
+        unsafe { self.with_slot(slot, |s| s.ring.take()) }
+    }
+}
+
 // ===== the tables =====
 
 /// The state, edge and delay-line slots, sized at creation.
@@ -341,6 +606,8 @@ impl<S> Tables<S> {
                     UnsafeCell::new(SlotData {
                         state: None,
                         params: vec![0.0; params].into_boxed_slice(),
+                        ramps: vec![0; params].into_boxed_slice(),
+                        since: vec![0; params].into_boxed_slice(),
                         count: 0,
                     })
                 })
@@ -492,9 +759,9 @@ impl<S> Tables<S> {
 
     // ----- control's accessors -----
 
-    /// Stores a fresh state with its parameter values, and clears the
-    /// released flag. Returns the previous state, if one was left, for the
-    /// caller to drop.
+    /// Stores a fresh state with its parameter values, clears the other
+    /// parameter records and the released flag. Returns the previous state,
+    /// if one was left, for the caller to drop.
     ///
     /// # Safety
     ///
@@ -508,6 +775,8 @@ impl<S> Tables<S> {
             let n = params.len().min(data.params.len());
             data.params[..n].copy_from_slice(&params[..n]);
             data.params[n..].fill(0.0);
+            data.ramps.fill(0);
+            data.since.fill(0);
             data.count = n as u16;
             data.state.replace(state)
         });
@@ -612,6 +881,13 @@ pub(crate) enum Report<N: Node> {
     },
     /// A ring of an abandoned growth.
     RingBack(Box<[f32]>),
+    /// Event-edge slot `slot` handed back `ring`: detached by request
+    /// `generation`, or displaced by an attach of that generation.
+    EventRingBack {
+        slot: u32,
+        generation: u32,
+        ring: EventRing<N::Event>,
+    },
 }
 
 /// The audio thread's end of the return ring.
@@ -637,8 +913,8 @@ impl<N: Node> Reporter<N> {
 /// Creates the return ring.
 ///
 /// **Its room**
-/// - [`Config::return_capacity`] covers adoptions, retirements and ring
-///   hand-backs.
+/// - [`Config::return_capacity`] covers adoptions, retirements, delay-line
+///   ring hand-backs and event rings.
 /// - One more entry per state slot covers ghost reports. A slot reports
 ///   `GhostDone` at most once per incarnation. It is reused only after
 ///   control has processed the retirement of every plan that referred to it,
@@ -651,6 +927,78 @@ pub(crate) fn return_channel<N: Node>(cfg: &Config) -> (Reporter<N>, Consumer<Re
 
 // ===== statistics =====
 
+/// Adds `n` to `counter`, skipping the atomic when there is nothing to add.
+#[inline]
+fn bump(counter: &AtomicU64, n: u64) {
+    if n > 0 {
+        counter.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// The delivery counters, one atomic per field of [`DeliveryStats`].
+struct DeliveryCounters {
+    events_late: AtomicU64,
+    params_late: AtomicU64,
+    events_deferred: AtomicU64,
+    params_deferred: AtomicU64,
+    events_retracted: AtomicU64,
+    params_retracted: AtomicU64,
+    events_dropped_gone: AtomicU64,
+    params_dropped_gone: AtomicU64,
+    events_cut_by_edit: AtomicU64,
+    events_held_for_order: AtomicU64,
+    resets: AtomicU64,
+}
+
+impl DeliveryCounters {
+    fn new() -> Self {
+        DeliveryCounters {
+            events_late: AtomicU64::new(0),
+            params_late: AtomicU64::new(0),
+            events_deferred: AtomicU64::new(0),
+            params_deferred: AtomicU64::new(0),
+            events_retracted: AtomicU64::new(0),
+            params_retracted: AtomicU64::new(0),
+            events_dropped_gone: AtomicU64::new(0),
+            params_dropped_gone: AtomicU64::new(0),
+            events_cut_by_edit: AtomicU64::new(0),
+            events_held_for_order: AtomicU64::new(0),
+            resets: AtomicU64::new(0),
+        }
+    }
+
+    fn add(&self, d: &DeliveryStats) {
+        bump(&self.events_late, d.events_late);
+        bump(&self.params_late, d.params_late);
+        bump(&self.events_deferred, d.events_deferred);
+        bump(&self.params_deferred, d.params_deferred);
+        bump(&self.events_retracted, d.events_retracted);
+        bump(&self.params_retracted, d.params_retracted);
+        bump(&self.events_dropped_gone, d.events_dropped_gone);
+        bump(&self.params_dropped_gone, d.params_dropped_gone);
+        bump(&self.events_cut_by_edit, d.events_cut_by_edit);
+        bump(&self.events_held_for_order, d.events_held_for_order);
+        bump(&self.resets, d.resets);
+    }
+
+    fn load(&self) -> DeliveryStats {
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        DeliveryStats {
+            events_late: get(&self.events_late),
+            params_late: get(&self.params_late),
+            events_deferred: get(&self.events_deferred),
+            params_deferred: get(&self.params_deferred),
+            events_retracted: get(&self.events_retracted),
+            params_retracted: get(&self.params_retracted),
+            events_dropped_gone: get(&self.events_dropped_gone),
+            params_dropped_gone: get(&self.params_dropped_gone),
+            events_cut_by_edit: get(&self.events_cut_by_edit),
+            events_held_for_order: get(&self.events_held_for_order),
+            resets: get(&self.resets),
+        }
+    }
+}
+
 /// Counters that both halves update and control reads.
 ///
 /// Every counter is `Relaxed`, except two:
@@ -662,11 +1010,15 @@ pub(crate) struct Stats {
     current: AtomicU64,
     late_adoptions: AtomicU64,
     late_frames: AtomicU64,
-    params_dropped: AtomicU64,
     silent_callbacks: AtomicU64,
     queue_full: AtomicU64,
-    hold_full: AtomicU64,
+    room_full: AtomicU64,
+    push_full: AtomicU64,
+    push_delay_full: AtomicU64,
+    push_out_of_order: AtomicU64,
+    push_out_of_run: AtomicU64,
     return_overflow: AtomicU64,
+    delivery: DeliveryCounters,
 }
 
 /// A snapshot of [`Stats`].
@@ -676,11 +1028,15 @@ pub(crate) struct Counters {
     pub(crate) current: Option<PlanId>,
     pub(crate) late_adoptions: u64,
     pub(crate) late_frames: u64,
-    pub(crate) params_dropped: u64,
     pub(crate) silent_callbacks: u64,
     pub(crate) queue_full: u64,
-    pub(crate) hold_full: u64,
+    pub(crate) room_full: u64,
+    pub(crate) push_full: u64,
+    pub(crate) push_delay_full: u64,
+    pub(crate) push_out_of_order: u64,
+    pub(crate) push_out_of_run: u64,
     pub(crate) return_overflow: u64,
+    pub(crate) delivery: DeliveryStats,
 }
 
 impl Stats {
@@ -691,11 +1047,15 @@ impl Stats {
             current: AtomicU64::new(0),
             late_adoptions: AtomicU64::new(0),
             late_frames: AtomicU64::new(0),
-            params_dropped: AtomicU64::new(0),
             silent_callbacks: AtomicU64::new(0),
             queue_full: AtomicU64::new(0),
-            hold_full: AtomicU64::new(0),
+            room_full: AtomicU64::new(0),
+            push_full: AtomicU64::new(0),
+            push_delay_full: AtomicU64::new(0),
+            push_out_of_order: AtomicU64::new(0),
+            push_out_of_run: AtomicU64::new(0),
             return_overflow: AtomicU64::new(0),
+            delivery: DeliveryCounters::new(),
         }
     }
 
@@ -735,9 +1095,14 @@ impl Stats {
     /// Counts `n` parameter changes whose node had left.
     #[inline]
     pub(crate) fn add_dropped(&self, n: u32) {
-        if n > 0 {
-            self.params_dropped
-                .fetch_add(u64::from(n), Ordering::Relaxed);
+        bump(&self.delivery.params_dropped_gone, u64::from(n));
+    }
+
+    /// Adds the delivery counts of one block.
+    #[inline]
+    pub(crate) fn add_delivery(&self, d: &DeliveryStats) {
+        if *d != DeliveryStats::default() {
+            self.delivery.add(d);
         }
     }
 
@@ -747,16 +1112,32 @@ impl Stats {
         self.silent_callbacks.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts a `set_param` refused because the queue was full.
+    /// Counts a message refused because the queue was full.
     #[inline]
     pub(crate) fn add_queue_full(&self) {
         self.queue_full.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts a `set_param` refused because the hold list was full.
+    /// Counts a message refused because its room was full: the room for
+    /// timed sends, or the seek queue.
     #[inline]
-    pub(crate) fn add_hold_full(&self) {
-        self.hold_full.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn add_room_full(&self) {
+        self.room_full.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Adds the refused pushes of one block.
+    #[inline]
+    pub(crate) fn add_pushes(&self, t: &PushTally) {
+        if *t == PushTally::default() {
+            return;
+        }
+        self.push_full.fetch_add(t.full, Ordering::Relaxed);
+        self.push_delay_full
+            .fetch_add(t.delay_full, Ordering::Relaxed);
+        self.push_out_of_order
+            .fetch_add(t.out_of_order, Ordering::Relaxed);
+        self.push_out_of_run
+            .fetch_add(t.out_of_run, Ordering::Relaxed);
     }
 
     /// Counts a report leaked because the return ring was full. This should
@@ -773,11 +1154,15 @@ impl Stats {
             current: self.current(),
             late_adoptions: self.late_adoptions.load(Ordering::Relaxed),
             late_frames: self.late_frames.load(Ordering::Relaxed),
-            params_dropped: self.params_dropped.load(Ordering::Relaxed),
             silent_callbacks: self.silent_callbacks.load(Ordering::Relaxed),
             queue_full: self.queue_full.load(Ordering::Relaxed),
-            hold_full: self.hold_full.load(Ordering::Relaxed),
+            room_full: self.room_full.load(Ordering::Relaxed),
+            push_full: self.push_full.load(Ordering::Relaxed),
+            push_delay_full: self.push_delay_full.load(Ordering::Relaxed),
+            push_out_of_order: self.push_out_of_order.load(Ordering::Relaxed),
+            push_out_of_run: self.push_out_of_run.load(Ordering::Relaxed),
             return_overflow: self.return_overflow.load(Ordering::Relaxed),
+            delivery: self.delivery.load(),
         }
     }
 }
@@ -792,8 +1177,12 @@ pub(crate) struct Core<N: Node> {
     pub(crate) owner: Owner,
     pub(crate) mailbox: Mailbox<Plan<N>>,
     pub(crate) stats: Stats,
-    pub(crate) credits: HoldCredits,
+    /// One credit per entry of the audio-side store of timed sends.
+    pub(crate) credits: Credits,
+    /// One credit per place in the runner's seek ring.
+    pub(crate) seek_credits: Credits,
     pub(crate) tables: Tables<N::State>,
+    pub(crate) event_slots: EventSlots<N::Event>,
 }
 
 impl<N: Node> Core<N> {
@@ -806,8 +1195,10 @@ impl<N: Node> Core<N> {
             owner: Owner::new(),
             mailbox: Mailbox::new(),
             stats: Stats::new(),
-            credits: HoldCredits::new(config.hold_capacity() as u32),
+            credits: Credits::new(config.timed_send_capacity),
+            seek_credits: Credits::new(u32::from(config.seek_queue_len)),
             tables: Tables::new(config),
+            event_slots: EventSlots::new(config.event_slot_capacity()),
         }
     }
 }
@@ -919,6 +1310,91 @@ mod tests {
         assert!(!e.prepare(|_| 0, BLOCK, F));
     }
 
+    fn pair(e: Option<RingEntry<u8>>) -> Option<(u64, u8)> {
+        e.map(|e| (e.frame, e.event))
+    }
+
+    #[test]
+    fn an_event_ring_is_a_fifo_of_fixed_room() {
+        let mut r: EventRing<u8> = EventRing::new(2);
+        assert_eq!((r.capacity(), r.len(), r.room()), (2, 0, 2));
+        assert!(r.is_empty());
+        assert!(r.push(1, 10));
+        assert!(r.push(2, 20));
+        assert!(!r.push(3, 30), "full");
+        assert_eq!(pair(r.front()), Some((1, 10)));
+        assert_eq!(pair(r.pop()), Some((1, 10)));
+        assert!(r.push(3, 30), "the place is reused");
+        assert_eq!(pair(r.pop()), Some((2, 20)));
+        assert_eq!(r.clear(), 1);
+        assert!(r.is_empty());
+        assert_eq!(pair(r.pop()), None);
+        assert_eq!(EventRing::<u8>::new(0).capacity(), 1);
+    }
+
+    fn req(generation: u32, kind: RingKind, ring: Option<usize>) -> EventRingReq<u8> {
+        EventRingReq {
+            slot: 0,
+            generation,
+            kind,
+            entries: 4,
+            ring: ring.map(EventRing::new),
+        }
+    }
+
+    #[test]
+    fn ring_requests_attach_and_detach_by_generation() {
+        let mut slot: EventSlot<u8> = EventSlot::fresh(5, None);
+        let mut attach = req(1, RingKind::Attach, Some(4));
+        assert!(slot.apply(&mut attach).is_none());
+        assert!(attach.ring.is_none(), "the ring moved into the slot");
+        assert_eq!(slot.ring.as_ref().map(|r| r.capacity()), Some(4));
+
+        let mut stale = req(1, RingKind::Attach, Some(8));
+        assert!(slot.apply(&mut stale).is_none());
+        assert!(stale.ring.is_some(), "an old generation keeps its ring");
+
+        let pushed = slot.ring.as_mut().is_some_and(|r| r.push(9, 3));
+        assert!(pushed);
+        let mut detach = req(2, RingKind::Detach, None);
+        assert!(
+            slot.apply(&mut detach).is_none(),
+            "not while it holds events"
+        );
+        assert_eq!(slot.generation, 1, "so the request is repeated");
+        let popped = slot.ring.as_mut().and_then(|r| r.pop());
+        assert_eq!(pair(popped), Some((9, 3)));
+        let back = slot.apply(&mut detach).expect("handed back");
+        assert_eq!((back.0, back.1.capacity()), (2, 4));
+        assert!(slot.ring.is_none());
+        assert_eq!(slot.generation, 2);
+    }
+
+    #[test]
+    fn an_attach_to_a_slot_with_a_ring_hands_the_old_one_back() {
+        let mut slot: EventSlot<u8> = EventSlot::fresh(0, Some(EventRing::new(2)));
+        let mut attach = req(1, RingKind::Attach, Some(4));
+        let back = slot.apply(&mut attach).expect("the displaced ring");
+        assert_eq!((back.0, back.1.capacity()), (1, 2));
+        assert_eq!(slot.ring.as_ref().map(|r| r.capacity()), Some(4));
+    }
+
+    #[test]
+    fn event_slots_hold_and_hand_back_rings() {
+        let t: EventSlots<u8> = EventSlots::new(2);
+        // SAFETY: a single thread, and no plan refers to any slot (R2).
+        unsafe {
+            assert!(t.init(1, 7, Some(EventRing::new(4))).is_none());
+            let seen = t.with_slot(1, |s| (s.tap, s.generation, s.ring.is_some()));
+            assert_eq!(seen, (7, 0, true));
+            let old = t.init(1, 3, None);
+            assert_eq!(old.map(|r| r.capacity()), Some(4));
+            assert!(t.take_ring(1).is_none());
+            assert!(t.init(0, 0, Some(EventRing::new(2))).is_none());
+            assert_eq!(t.take_ring(0).map(|r| r.capacity()), Some(2));
+        }
+    }
+
     struct Counted(StdArc<StdAtomicUsize>);
     impl Drop for Counted {
         fn drop(&mut self) {
@@ -953,6 +1429,12 @@ mod tests {
                 assert!(s.is_some());
                 assert_eq!(p, &[0.5, 0.25]);
                 p[0] = 1.0;
+            });
+            t.with_state(1, |d| {
+                let parts = d.parts();
+                assert_eq!(parts.params, &[1.0, 0.25]);
+                assert_eq!((parts.ramps.len(), parts.since.len()), (2, 2));
+                parts.ramps[1] = 9;
             });
             assert!(!t.released(1));
             t.set_released(1);
@@ -995,6 +1477,7 @@ mod tests {
     struct Dummy;
     impl Node for Dummy {
         type State = ();
+        type Event = ();
         fn ports(&self) -> crate::node::Ports<'_> {
             crate::node::Ports::NONE
         }
@@ -1027,12 +1510,27 @@ mod tests {
         s.add_dropped(2);
         s.add_silent();
         s.add_queue_full();
-        s.add_hold_full();
+        s.add_room_full();
+        s.add_pushes(&PushTally {
+            full: 1,
+            delay_full: 2,
+            out_of_order: 3,
+            out_of_run: 4,
+        });
+        let d = DeliveryStats {
+            events_late: 2,
+            resets: 3,
+            ..DeliveryStats::default()
+        };
+        s.add_delivery(&d);
         let c = s.snapshot();
         assert_eq!(c.frame, 256);
         assert_eq!(c.current, Some(PlanId::new(3)));
         assert_eq!((c.late_adoptions, c.late_frames), (1, 10));
-        assert_eq!(c.params_dropped, 2);
-        assert_eq!((c.silent_callbacks, c.queue_full, c.hold_full), (1, 1, 1));
+        assert_eq!(c.delivery.params_dropped_gone, 2);
+        assert_eq!((c.delivery.events_late, c.delivery.resets), (2, 3));
+        assert_eq!((c.silent_callbacks, c.queue_full, c.room_full), (1, 1, 1));
+        assert_eq!((c.push_full, c.push_delay_full), (1, 2));
+        assert_eq!((c.push_out_of_order, c.push_out_of_run), (3, 4));
     }
 }

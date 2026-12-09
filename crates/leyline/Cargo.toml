@@ -21,7 +21,7 @@ missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(loom)',
-    'cfg(leyline_mutant, values("mailbox_publish_relaxed", "mailbox_take_relaxed", "mailbox_take_not_atomic", "ring_publish_before_write", "ring_consume_relaxed", "owner_take_relaxed", "owner_release_early", "owner_skip_check", "retire_push_early", "free_before_pop", "hold_skip_incarnation", "ghost_done_early", "drop_state_on_retire"))',
+    'cfg(leyline_mutant, values("mailbox_publish_relaxed", "mailbox_take_relaxed", "mailbox_take_not_atomic", "ring_publish_before_write", "ring_consume_relaxed", "owner_take_relaxed", "owner_release_early", "owner_skip_check", "retire_push_early", "free_before_pop", "hold_skip_incarnation", "ghost_done_early", "drop_state_on_retire", "send_credit_early", "event_slot_init_while_referenced", "event_ring_attach_relaxed", "heard_uses_running_lead_at_send", "heard_ignores_lead", "lead_ignores_fixed_latency", "unreachable_lead_nonzero", "now_plus_ignores_offset", "merge_feed_order_reversed", "merge_reset_after_events", "event_edge_uncompensated", "delay_skip_order_clamp", "drain_bypasses_ring", "late_dropped", "late_unflagged", "late_uncounted", "deferred_flagged_late", "deferred_uncounted", "retract_ignores_from", "retract_counts_as_loss", "retract_before_earlier_send", "send_skip_incarnation", "send_to_ghost", "reset_skip_connection_removed", "reset_skip_source_replaced", "reset_skip_reorder", "reset_skip_leaving", "seek_unconverted", "ramp_frames_dropped", "push_order_unchecked", "push_refusal_uncounted", "delay_full_unchecked", "event_cycle_unchecked", "event_cap_unchecked", "event_ring_cap_unchecked", "event_ring_detach_nonempty", "event_ring_dropped_on_audio"))',
 ] }
 
 [lints.clippy]

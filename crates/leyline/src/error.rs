@@ -3,7 +3,7 @@
 use core::fmt;
 
 use crate::desc::Description;
-use crate::ids::{Endpoint, NodeId, ParamIndex};
+use crate::ids::{Endpoint, NodeId, ParamIndex, PortRef};
 use crate::node::Node;
 
 /// A [`Config`](crate::Config) cap is out of range.
@@ -44,14 +44,15 @@ impl std::error::Error for ConfigError {}
 pub enum CompileError {
     /// Two nodes share an identity.
     DuplicateNode(NodeId),
-    /// A connection or an initial parameter names a node that is not in the
-    /// description.
+    /// A connection, feed or initial parameter names a node that is not in
+    /// the description.
     UnknownNode(NodeId),
-    /// A connection names a port the node does not have.
+    /// A connection or feed names a port the node does not have. Event ports
+    /// are reported as `EventInput`, `EventOutput` or `SendFeed`.
     NoSuchPort(Endpoint),
     /// A connection reaches past the application's input or output channels.
     AppChannelOutOfRange(Endpoint),
-    /// The two ends of a connection have different channel counts.
+    /// The two ends of an audio connection have different channel counts.
     ChannelMismatch {
         /// The source.
         from: Endpoint,
@@ -62,7 +63,8 @@ pub enum CompileError {
         /// Channels at the destination.
         to_channels: u16,
     },
-    /// The connections form a cycle. One cycle is listed, in order.
+    /// Audio or event connections form a cycle. One cycle is listed, in
+    /// order.
     Cycle(Vec<NodeId>),
     /// More nodes than `max_nodes`.
     TooManyNodes {
@@ -71,14 +73,15 @@ pub enum CompileError {
         /// The cap.
         cap: u32,
     },
-    /// More connections than `max_connections`.
+    /// More audio connections than `max_connections`.
     TooManyConnections {
         /// Connections in the description.
         count: usize,
         /// The cap.
         cap: u32,
     },
-    /// A node has more input or output ports than `max_ports_per_node`.
+    /// A node has more audio input or output ports than
+    /// `max_ports_per_node`.
     TooManyPorts(NodeId),
     /// A port has more channels than `max_channels_per_port`.
     TooManyChannels(Endpoint),
@@ -91,7 +94,8 @@ pub enum CompileError {
         /// The index.
         index: ParamIndex,
     },
-    /// A path needs a longer delay than `max_delay_frames`, and the policy is
+    /// An audio or event connection needs a longer delay than
+    /// `max_delay_frames`, and the policy is
     /// [`DelayOverflow::Refuse`](crate::DelayOverflow::Refuse).
     DelayTooLong {
         /// The input that would need the delay.
@@ -108,22 +112,23 @@ pub enum CompileError {
         /// The fixed latency.
         fixed: u32,
     },
-    /// The fading capacity is full. Publish again after the current fades
-    /// finish and [`collect`](crate::Control::collect) has run.
+    /// The audio fading capacity is full. Publish again after the current
+    /// fades finish and [`collect`](crate::Control::collect) has run.
     FadeCapacity {
         /// Fading nodes this plan would need.
         nodes: u32,
         /// Fading connections this plan would need.
         connections: u32,
     },
-    /// More mono delay lines than `max_delay_lines`, or no free line slot.
+    /// More mono audio delay lines than `max_delay_lines`, or no free line
+    /// slot.
     TooManyDelayLines {
         /// Lines this plan would need.
         count: usize,
         /// The cap.
         cap: u32,
     },
-    /// The delay lines would use more than `max_delay_bytes`.
+    /// The audio delay lines would use more than `max_delay_bytes`.
     DelayMemory {
         /// Bytes this plan would need.
         needed: u64,
@@ -132,6 +137,30 @@ pub enum CompileError {
     },
     /// Every plan place is in flight, even after collecting.
     PlanPoolExhausted,
+    /// A node has more event inputs or outputs than
+    /// `max_event_ports_per_node`.
+    TooManyEventPorts(NodeId),
+    /// More event connections, counting control feeds, than
+    /// `max_event_connections`.
+    TooManyEventConnections {
+        /// Event connections.
+        count: usize,
+        /// The cap.
+        cap: u32,
+    },
+    /// No free event-edge slot, because older plans in flight still hold
+    /// them. Publish again after [`collect`](crate::Control::collect).
+    EventSlotsBusy,
+    /// An event input is fed by control twice.
+    DuplicateSendFeed(PortRef),
+    /// Event delay rings would use more than `max_event_delay_bytes`,
+    /// counting rings that still exist.
+    EventDelayMemory {
+        /// Bytes needed.
+        needed: u64,
+        /// The cap.
+        max: u64,
+    },
 }
 
 impl fmt::Display for CompileError {
@@ -192,6 +221,19 @@ impl fmt::Display for CompileError {
                 write!(f, "delay lines need {needed} bytes; the cap is {max}")
             }
             CompileError::PlanPoolExhausted => write!(f, "every plan place is in flight"),
+            CompileError::TooManyEventPorts(id) => write!(f, "node {id} has too many event ports"),
+            CompileError::TooManyEventConnections { count, cap } => {
+                write!(f, "{count} event connections exceed the cap of {cap}")
+            }
+            CompileError::EventSlotsBusy => {
+                write!(f, "every event-edge slot is held by a plan in flight")
+            }
+            CompileError::DuplicateSendFeed(p) => {
+                write!(f, "{} is fed by control twice", Endpoint::EventInput(*p))
+            }
+            CompileError::EventDelayMemory { needed, max } => {
+                write!(f, "event rings need {needed} bytes; the cap is {max}")
+            }
         }
     }
 }
@@ -229,37 +271,60 @@ impl<N: Node> std::error::Error for PublishError<N> {
     }
 }
 
-/// [`Control::set_param`](crate::Control::set_param) failed. Nothing was sent.
+/// A send, parameter change, retraction, reset or seek failed. Nothing was
+/// sent. **Replaces `ParamError`.**
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum ParamError {
-    /// The latest published plan has no node with this identity.
-    UnknownNode(NodeId),
-    /// The node has no parameter with this index.
-    NoSuchParam(ParamIndex),
-    /// The offset is not below `max_block`.
-    OffsetOutOfRange(u32),
-    /// Either the queue or the hold list for changes that wait for a plan is
-    /// full. Each case is counted in [`Status`](crate::Status). Retry after
-    /// the audio thread has run.
-    QueueFull,
+pub enum SendError {
     /// Nothing has been published yet.
     NoPlan,
+    /// The latest plan has no node with this identity.
+    UnknownNode(NodeId),
+    /// The node has no such event input.
+    NoSuchEventPort {
+        /// The node.
+        node: NodeId,
+        /// The event input.
+        port: u16,
+    },
+    /// The event input is not fed by control in the latest plan.
+    NotFed {
+        /// The node.
+        node: NodeId,
+        /// The event input.
+        port: u16,
+    },
+    /// The node has no such parameter.
+    NoSuchParam(ParamIndex),
+    /// `Time::NowPlus(offset)` with `offset ≥ max_block`.
+    OffsetOutOfRange(u32),
+    /// The message queue is full. Counted in `Status::queue_full`.
+    QueueFull,
+    /// The room for timed sends, or the seek queue, is full. Counted in
+    /// `Status::room_full`.
+    RoomFull,
 }
 
-impl fmt::Display for ParamError {
+impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ParamError::UnknownNode(id) => write!(f, "node {id} is not in the latest plan"),
-            ParamError::NoSuchParam(i) => write!(f, "no parameter {i}"),
-            ParamError::OffsetOutOfRange(o) => write!(f, "offset {o} is not below max_block"),
-            ParamError::QueueFull => write!(f, "the parameter queue or hold list is full"),
-            ParamError::NoPlan => write!(f, "nothing has been published"),
+            SendError::NoPlan => write!(f, "nothing has been published"),
+            SendError::UnknownNode(id) => write!(f, "node {id} is not in the latest plan"),
+            SendError::NoSuchEventPort { node, port } => {
+                write!(f, "node {node} has no event input {port}")
+            }
+            SendError::NotFed { node, port } => {
+                write!(f, "event input {port} of node {node} is not fed")
+            }
+            SendError::NoSuchParam(i) => write!(f, "no parameter {i}"),
+            SendError::OffsetOutOfRange(o) => write!(f, "offset {o} is not below max_block"),
+            SendError::QueueFull => write!(f, "the message queue is full"),
+            SendError::RoomFull => write!(f, "the room for timed sends is full"),
         }
     }
 }
 
-impl std::error::Error for ParamError {}
+impl std::error::Error for SendError {}
 
 /// [`Control::try_take`](crate::Control::try_take) could not take ownership.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

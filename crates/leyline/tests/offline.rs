@@ -24,7 +24,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use common::{TestNode, bits, config, id, render};
-use leyline::{Audio, Config, Control, Description, Offline, When};
+use leyline::{Audio, Change, Config, Control, Description, Offline, Time, When};
 
 fn cfg() -> Config {
     let mut c = config(64);
@@ -203,14 +203,20 @@ fn session<D: Driver>(d: &mut D) -> Vec<Vec<f32>> {
         .publish(stage(1), When::AtFrame(at))
         .expect("stage 1");
     t.run(d, 6);
-    d.control().set_param(id(2), 0, 0.25, 5).expect("a change");
-    d.control().set_param(id(5), 0, 2.0, 30).expect("a change");
+    d.control()
+        .set_param(id(2), 0, Change::Step(0.25), Time::NowPlus(5))
+        .expect("a change");
+    d.control()
+        .set_param(id(5), 0, Change::Step(2.0), Time::NowPlus(30))
+        .expect("a change");
     t.run(d, 6);
     let at = t.frame + 50;
     d.control()
         .publish(stage(2), When::AtFrame(at))
         .expect("stage 2");
-    d.control().set_param(id(6), 0, 0.5, 3).expect("a change");
+    d.control()
+        .set_param(id(6), 0, Change::Step(0.5), Time::NowPlus(3))
+        .expect("a change");
     t.run(d, 10);
     let at = t.frame + 3;
     d.control()
@@ -221,7 +227,9 @@ fn session<D: Driver>(d: &mut D) -> Vec<Vec<f32>> {
     d.control()
         .publish(stage(1), When::AtFrame(at))
         .expect("stage 1 again");
-    d.control().set_param(id(2), 0, 0.75, 63).expect("a change");
+    d.control()
+        .set_param(id(2), 0, Change::Step(0.75), Time::NowPlus(63))
+        .expect("a change");
     t.run(d, 12);
     t.out
 }

@@ -4,10 +4,10 @@
 //!
 //! [`Book`] is the control thread's record of everything the audio thread
 //! shares with it. It never touches audio-private state. It holds:
-//! - which state, edge and line slots are free;
+//! - which state, edge, line and event-edge slots are free;
 //! - how many plans in flight refer to each slot;
 //! - each slot's incarnation;
-//! - which fade and growth requests may still be running;
+//! - which fade, growth and ring requests may still be running;
 //! - a snapshot of the latest published plan, the *base*.
 //!
 //! # The steps
@@ -16,15 +16,19 @@
 //! keeps. Its steps, in order:
 //!
 //! 1. **Caps, identities, ports, channels and parameters**, in description
-//!    order.
-//! 2. **Topological order** of the description (Kahn). A cycle is reported
-//!    with its nodes.
-//! 3. **Delay compensation** of the description alone (`latency.rs`).
+//!    order. Event connections and control feeds are checked after the audio
+//!    connections.
+//! 2. **Topological order** of the description (Kahn), over audio and event
+//!    connections. A cycle is reported with its nodes.
+//! 3. **Delay compensation** of the description alone (`latency.rs`). Event
+//!    connections are timing edges like audio ones. Each node's **lead** is
+//!    then `L - t(v)` if it reaches an application output through audio or
+//!    event connections, and 0 otherwise.
 //! 4. **Matching against the base.**
 //!    - A node whose identity stays and whose new value is compatible keeps
 //!      its slot, and with it its state.
 //!    - Every other node of the base, unless its fade-out is known to be
-//!      complete, is a *ghost candidate*.
+//!      complete, is a *ghost candidate*. A ghost keeps its last live lead.
 //! 5. **Connections.**
 //!    - A connection whose ends both survive is looked up by its key:
 //!      `(source slot, port, destination slot, port, channels, n-th
@@ -43,17 +47,17 @@
 //! 7. **Audibility.** A ghost is kept only if it reaches a surviving node or
 //!    an application output through a fading edge, directly or through other
 //!    ghosts.
-//! 8. **Cuts.** Tarjan's components of the combined graph. Ghost edges inside
-//!    a component are cut, and reported in
+//! 8. **Cuts.** Tarjan's components of the combined graph, event connections
+//!    included. Ghost edges inside a component are cut, and reported in
 //!    [`PlanInfo::cut_edges`](crate::PlanInfo::cut_edges).
 //!    - **Why this suffices.** The description alone is acyclic, so every
 //!      cycle contains at least one ghost edge.
 //!    - Audibility is then recomputed.
 //! 9. **Fading capacity and free slots.** If either is short, the result is
 //!    [`CompileError::FadeCapacity`].
-//! 10. **Levels.** Longest path over the combined graph. Ops run by level,
-//!     then by description order. Ghosts come after the description's nodes,
-//!     in base order.
+//! 10. **Levels.** Longest path over the combined graph, event connections
+//!     included. Ops run by level, then by description order. Ghosts come
+//!     after the description's nodes, in base order.
 //! 11. **Delay lines.**
 //!     - **Which sources get lines:** every source port, and the application
 //!       inputs, that is read with a tap above 0, that already has lines, or
@@ -61,16 +65,22 @@
 //!     - **Ring length:** one per group, and growth only by a request that
 //!       audio completes in bounded steps.
 //!     - **Caps:** lines and bytes are checked here.
-//! 12. **Input ports.**
+//! 12. **Event-edge slots and rings.** Each node-to-node event connection has
+//!     a slot that continues under `(source slot, port, destination slot,
+//!     port, n-th duplicate)`. Only a delayed or draining connection has a
+//!     ring. Fresh slots and new rings are checked here
+//!     ([`CompileError::EventSlotsBusy`], [`CompileError::EventDelayMemory`]).
+//! 13. **Input ports.**
 //!     - **Silent:** nothing is connected.
 //!     - **Direct:** exactly one settled connection with tap 0, read without
 //!       copying.
 //!     - **Mix:** everything else.
-//! 13. **Buffers.** Liveness over levels (`buffers.rs`). The application
+//! 14. **Buffers.** Liveness over levels (`buffers.rs`). The application
 //!     input feeds count as level −1.
 //!
 //! [`Book::build`] then allocates:
-//! - the plan, its arena, fresh rings and grown rings;
+//! - the plan, its arena, its event arena, grown rings and the rings that
+//!   attach requests carry;
 //! - the lists of fresh slots control must initialise.
 //!
 //! [`Build::make_states`] then runs the app's `make_state` for the fresh
@@ -93,31 +103,63 @@
 //! A request whose plan is displaced is repeated, under the same generation,
 //! in every later plan until an adoption confirms it. Audio ignores a
 //! generation it has already applied.
+//!
+//! # Event rings
+//!
+//! - A fresh slot whose connection is delayed gets a fresh ring, stored by
+//!   control before publishing (R2).
+//! - A continuing slot whose delay goes from 0 to above 0 gets an *attach*
+//!   request, repeated with a ring of its own until an adoption confirms it.
+//!   The ring travels inside the request. If the request never applies, the
+//!   ring is freed with its plan.
+//! - A slot whose delay goes to 0 keeps its ring while it *drains*. Once the
+//!   plan that set the delay to 0 is adopted at `a`, every item in it is
+//!   delivered by `a + d + max_block`, where `d` is the longest delay the
+//!   ring served. After that, the next plan carries a *detach* request,
+//!   repeated until the ring comes back.
+//! - Every ring counts against `max_event_delay_bytes` from the commit of the
+//!   plan that brings it until control reports it freed.
 
 mod buffers;
 mod latency;
 mod topo;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::config::{Config, Env};
-use crate::desc::{Description, Sink, Source};
+use crate::desc::{Description, EventSource, Sink, Source};
 use crate::error::CompileError;
+use crate::event::EventIn;
 use crate::fade::Fade;
 use crate::ids::{Endpoint, NodeId, PlanId, PortRef};
 use crate::node::Node;
 use crate::plan::{
-    AppFeed, Edge, EdgeStart, InKind, InPort, LineGrow, NONE, Op, OutPort, Plan, PlanInfo, Refs,
-    SlotRef, Span, StartKind, Watch, When,
+    AppFeed, Edge, EdgeStart, EventEdge, EventFeed, EventInKind, EventInPort, EventOutPort,
+    EventRingReq, InKind, InPort, LineGrow, NONE, Op, OpIndex, OutPort, Plan, PlanInfo, Refs,
+    RingKind, SlotRef, Span, StartKind, Watch, When,
 };
+use crate::shared::EventRing;
+use crate::time;
 
-use self::buffers::Interval;
+use self::buffers::{EventArena, Interval};
 use self::latency::{LatEdge, LatError, Limits};
 use self::topo::Csr;
 
 /// Bytes per sample in a delay ring.
 const SAMPLE_BYTES: u64 = core::mem::size_of::<f32>() as u64;
+
+/// Mutant: event connections do not order nodes, so a cycle through them is
+/// not refused.
+const MUTANT_EVENT_CYCLE_UNCHECKED: bool = cfg!(leyline_mutant = "event_cycle_unchecked");
+/// Mutant: the caps on event ports and event connections are not checked.
+const MUTANT_EVENT_CAP_UNCHECKED: bool = cfg!(leyline_mutant = "event_cap_unchecked");
+/// Mutant: the cap on event delay ring memory is not checked.
+const MUTANT_EVENT_RING_CAP_UNCHECKED: bool = cfg!(leyline_mutant = "event_ring_cap_unchecked");
+/// Mutant: an event-edge slot is freed when any plan referring to it is
+/// released, even while others still do, so control may initialise it while
+/// a plan in flight refers to it.
+const MUTANT_EVENT_SLOT_EARLY: bool = cfg!(leyline_mutant = "event_slot_init_while_referenced");
 
 // ===== keys =====
 
@@ -142,6 +184,18 @@ struct EdgeKey {
     from: SrcKey,
     to: SinkKey,
     channels: u16,
+    /// Which of several identical connections this is, in description order.
+    dup: u32,
+}
+
+/// The key under which an event-edge slot continues across plans, by state
+/// slot, so that a replaced source or destination is a different connection.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+struct EventKey {
+    from_slot: u32,
+    from_port: u16,
+    to_slot: u32,
+    to_port: u16,
     /// Which of several identical connections this is, in description order.
     dup: u32,
 }
@@ -229,6 +283,43 @@ impl EdgeBook {
     }
 }
 
+/// A ring request to an event-edge slot, not yet confirmed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RingPending {
+    /// Confirmed when a plan carrying it is adopted.
+    Attach(u32),
+    /// Confirmed when the ring comes back to control.
+    Detach(u32),
+}
+
+/// Whether an event-edge slot's ring is draining after its delay went to 0.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum DrainState {
+    /// Not draining.
+    #[default]
+    Idle,
+    /// Draining, from an adoption not yet confirmed.
+    Waiting,
+    /// Every item in the ring is delivered by this engine frame.
+    Until(u64),
+}
+
+/// The control thread's record of one event-edge slot.
+#[derive(Copy, Clone, Debug, Default)]
+struct EventBook {
+    refs: u32,
+    /// The tap last requested.
+    tap: u32,
+    /// The slot holds a ring, or will once a pending attach applies.
+    ring: bool,
+    /// The longest tap requested since the ring was attached.
+    max_tap: u32,
+    /// The last ring request's generation.
+    generation: u32,
+    pending: Option<RingPending>,
+    drain: DrainState,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct PendingGrow {
     generation: u32,
@@ -275,6 +366,10 @@ struct BaseNode {
     node: u32,
     ghost: bool,
     params: u16,
+    /// Event inputs.
+    events_in: u16,
+    /// The lead: for a ghost, its last live lead.
+    lead: u64,
 }
 
 /// One edge of the base plan, in summation order.
@@ -298,6 +393,10 @@ struct Base<N: Node> {
     edges: Vec<BaseEdge>,
     edge_by_key: HashMap<EdgeKey, u32>,
     line_by_key: HashMap<LineKey, u32>,
+    /// The slot of each event connection.
+    event_by_key: HashMap<EventKey, u32>,
+    /// The event inputs control feeds.
+    fed: HashSet<(NodeId, u16)>,
 }
 
 // ===== what compiling hands to control =====
@@ -309,6 +408,9 @@ pub(crate) struct Target {
     pub(crate) slot: u32,
     pub(crate) inc: u32,
     pub(crate) params: u16,
+    pub(crate) event_inputs: u16,
+    /// The node's lead in the latest published plan.
+    pub(crate) lead: u64,
 }
 
 /// A fresh state to make with `make_state` and store before publishing.
@@ -342,6 +444,18 @@ pub(crate) struct FreshLine {
     pub(crate) ring: Box<[f32]>,
 }
 
+/// A fresh event-edge slot to initialise before publishing, under R2.
+///
+/// Its request generation starts at 0, and its last delivery frame at 0.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct FreshEventSlot {
+    pub(crate) slot: u32,
+    pub(crate) tap: u32,
+    /// The entries of a fresh ring for a delayed connection, a power of two,
+    /// or 0 for no ring.
+    pub(crate) ring_entries: u32,
+}
+
 /// The fresh slots control initialises before it publishes the plan.
 ///
 /// No plan in flight refers to any of them, so control may write them
@@ -351,6 +465,7 @@ pub(crate) struct Init {
     pub(crate) states: Vec<FreshState>,
     pub(crate) edges: Vec<FreshEdge>,
     pub(crate) lines: Vec<FreshLine>,
+    pub(crate) event_slots: Vec<FreshEventSlot>,
 }
 
 /// A request a plan carries that is not yet confirmed.
@@ -361,12 +476,23 @@ struct PendingRef {
     bound: u64,
 }
 
+/// What a plan's adoption confirms about an event-edge slot.
+#[derive(Copy, Clone, Debug)]
+struct EventRef {
+    slot: u32,
+    /// An attach request of this generation.
+    attach: Option<u32>,
+    /// The slot drains from this plan on.
+    drain: bool,
+}
+
 /// What control keeps per plan in flight, to confirm requests when the plan
 /// is adopted.
 #[derive(Clone, Debug)]
 pub(crate) struct Record {
     pub(crate) id: PlanId,
     edges: Vec<PendingRef>,
+    events: Vec<EventRef>,
 }
 
 /// Slots whose last plan has returned.
@@ -376,6 +502,8 @@ pub(crate) struct Released {
     pub(crate) states: Vec<u32>,
     /// Line slots whose ring control must now drop.
     pub(crate) lines: Vec<u32>,
+    /// Event-edge slots that may hold a ring control must now free.
+    pub(crate) event_rings: Vec<u32>,
 }
 
 /// The book changes that a successful build implies.
@@ -387,6 +515,9 @@ struct Commit<N: Node> {
     lines: Vec<(u32, LineBook)>,
     fresh_lines: usize,
     bytes: u64,
+    events: Vec<(u32, EventBook)>,
+    fresh_events: usize,
+    event_bytes: u64,
 }
 
 /// A compiled plan with everything needed to publish it. Hand it to
@@ -442,6 +573,10 @@ struct CNode {
     outs: Vec<u16>,
     latency: u32,
     params: u16,
+    event_inputs: u16,
+    event_outputs: u16,
+    /// The lead: computed for the description's nodes, carried for ghosts.
+    lead: u64,
     level: u32,
     alive: bool,
 }
@@ -449,6 +584,7 @@ struct CNode {
 impl CNode {
     fn describe<N: Node>(node: &N, id: NodeId, kind: CKind) -> CNode {
         let ports = node.ports();
+        let events = node.event_ports();
         CNode {
             kind,
             id,
@@ -460,6 +596,9 @@ impl CNode {
             outs: ports.outputs.to_vec(),
             latency: node.latency(),
             params: node.param_count(),
+            event_inputs: events.inputs,
+            event_outputs: events.outputs,
+            lead: 0,
             level: 0,
             alive: true,
         }
@@ -469,7 +608,7 @@ impl CNode {
         matches!(self.kind, CKind::Ghost(_))
     }
 
-    /// Checks the caps on ports, channels and parameters.
+    /// Checks the caps on ports, channels, parameters and event ports.
     fn check(&self, cfg: &Config) -> Result<(), CompileError> {
         let max_ports = usize::from(cfg.max_ports_per_node);
         if self.ins.len() > max_ports || self.outs.len() > max_ports {
@@ -491,6 +630,12 @@ impl CNode {
         }
         if self.params > cfg.max_params_per_node {
             return Err(CompileError::TooManyParams(self.id));
+        }
+        let max_events = cfg.max_event_ports_per_node;
+        if !MUTANT_EVENT_CAP_UNCHECKED
+            && (self.event_inputs > max_events || self.event_outputs > max_events)
+        {
+            return Err(CompileError::TooManyEventPorts(self.id));
         }
         Ok(())
     }
@@ -581,6 +726,27 @@ impl CEdge {
     }
 }
 
+/// One event connection of the plan being compiled.
+#[derive(Copy, Clone, Debug)]
+struct PEvent {
+    from_n: u32,
+    from_port: u16,
+    to_n: u32,
+    to_port: u16,
+    key: EventKey,
+    slot: u32,
+    tap: u32,
+    fresh: bool,
+    /// It delivers through a ring: delayed, draining, or detaching.
+    through_ring: bool,
+    /// The ring request this plan carries.
+    req: Option<(u32, RingKind)>,
+    /// The slot drains from this plan on, from an adoption not yet confirmed.
+    drain: bool,
+    /// The book entry after this plan.
+    book: EventBook,
+}
+
 /// One mono delay line of the plan being compiled.
 #[derive(Copy, Clone, Debug)]
 struct PlanLine {
@@ -630,6 +796,15 @@ pub(crate) struct Prepared {
     growth_blocks: u32,
     ghosts: u32,
     ghost_edges: u32,
+    events: Vec<PEvent>,
+    /// Every feed of every event input, in description order: the
+    /// destination node, its port, and the event connection or `NONE` for a
+    /// control feed.
+    ev_feeds: Vec<(u32, u16, u32)>,
+    fresh_events: usize,
+    event_ring_bytes: u64,
+    ring_entries: u32,
+    max_lead: u64,
 }
 
 // ===== small helpers =====
@@ -737,6 +912,59 @@ fn zeros(len: u32) -> Box<[f32]> {
     vec![0.0_f32; len as usize].into_boxed_slice()
 }
 
+/// What a plan does with a continuing event connection whose slot's book
+/// entry is `old`, at tap `tap` and engine frame `now`.
+///
+/// Returns the slot's book entry after this plan, and the ring request the
+/// plan carries, if any:
+/// - an attach not yet confirmed is repeated;
+/// - a delay above 0 without a ring gets an attach under the next
+///   generation;
+/// - a delay of 0 with a ring drains, and gets a detach under the next
+///   generation once the drain is known to be finished;
+/// - a detach not yet confirmed is repeated.
+fn step_event(old: EventBook, tap: u32, now: u64) -> (EventBook, Option<(u32, RingKind)>) {
+    let mut b = old;
+    b.tap = tap;
+    if tap > 0 {
+        b.drain = DrainState::Idle;
+        b.max_tap = b.max_tap.max(tap);
+    } else if b.ring && b.drain == DrainState::Idle {
+        b.drain = DrainState::Waiting;
+    }
+    if let Some(RingPending::Attach(g)) = b.pending {
+        return (b, Some((g, RingKind::Attach)));
+    }
+    if tap > 0 {
+        if b.ring {
+            return (b, None);
+        }
+        let g = b.generation.wrapping_add(1);
+        b.generation = g;
+        b.ring = true;
+        b.pending = Some(RingPending::Attach(g));
+        return (b, Some((g, RingKind::Attach)));
+    }
+    if b.ring {
+        if let DrainState::Until(until) = b.drain
+            && until <= now
+        {
+            let g = b.generation.wrapping_add(1);
+            b.generation = g;
+            b.ring = false;
+            b.pending = Some(RingPending::Detach(g));
+            b.drain = DrainState::Idle;
+            b.max_tap = 0;
+            return (b, Some((g, RingKind::Detach)));
+        }
+        return (b, None);
+    }
+    match b.pending {
+        Some(RingPending::Detach(g)) => (b, Some((g, RingKind::Detach))),
+        _ => (b, None),
+    }
+}
+
 /// Kills every ghost that cannot be heard, and every edge that touches a dead
 /// ghost.
 ///
@@ -799,13 +1027,19 @@ fn prune(nodes: &mut [CNode], edges: &mut [CEdge], n_new: usize) {
 }
 
 /// Cuts every ghost edge that lies inside a strongly connected component of
-/// the combined graph. Returns the cuts as (output port, input port).
-fn cut_cycles(nodes: &[CNode], edges: &mut [CEdge]) -> Vec<(PortRef, PortRef)> {
-    let pairs: Vec<(u32, u32)> = edges
+/// the combined graph, whose edges are the live audio edges plus `extra`
+/// (the event connections). Returns the cuts as (output port, input port).
+fn cut_cycles(
+    nodes: &[CNode],
+    edges: &mut [CEdge],
+    extra: &[(u32, u32)],
+) -> Vec<(PortRef, PortRef)> {
+    let mut pairs: Vec<(u32, u32)> = edges
         .iter()
         .filter(|e| e.alive)
         .filter_map(CEdge::node_pair)
         .collect();
+    pairs.extend_from_slice(extra);
     let g = Csr::from_edges(nodes.len(), &pairs);
     let comp = topo::scc(&g);
     let mut cut = Vec::new();
@@ -900,6 +1134,9 @@ pub(crate) struct Book<N: Node> {
     lines: Vec<LineBook>,
     free_lines: Vec<u32>,
     delay_bytes: u64,
+    events: Vec<EventBook>,
+    free_events: Vec<u32>,
+    event_delay_bytes: u64,
     base: Option<Base<N>>,
     next_id: u64,
 }
@@ -917,6 +1154,7 @@ impl<N: Node> Book<N> {
         let slots = config.slot_capacity();
         let edges = config.edge_capacity();
         let lines = config.line_capacity();
+        let events = config.event_slot_capacity();
         Book {
             cfg: config.clone(),
             slots: vec![SlotBook::default(); slots],
@@ -926,6 +1164,9 @@ impl<N: Node> Book<N> {
             lines: vec![LineBook::EMPTY; lines],
             free_lines: (0..lines as u32).rev().collect(),
             delay_bytes: 0,
+            events: vec![EventBook::default(); events],
+            free_events: (0..events as u32).rev().collect(),
+            event_delay_bytes: 0,
             base: None,
             next_id: 1,
         }
@@ -940,7 +1181,17 @@ impl<N: Node> Book<N> {
             slot: bn.slot,
             inc: bn.inc,
             params: bn.params,
+            event_inputs: bn.events_in,
+            lead: bn.lead,
         })
+    }
+
+    /// Whether control feeds event input `port` of node `id` in the latest
+    /// published plan.
+    pub(crate) fn fed_by_sends(&self, id: NodeId, port: u16) -> bool {
+        self.base
+            .as_ref()
+            .is_some_and(|b| b.fed.contains(&(id, port)))
     }
 
     /// The latest published plan.
@@ -952,6 +1203,12 @@ impl<N: Node> Book<N> {
     /// and in the return ring.
     pub(crate) fn delay_bytes(&self) -> u64 {
         self.delay_bytes
+    }
+
+    /// Bytes of event delay rings that exist anywhere: in slots, in plans in
+    /// flight and in the return ring.
+    pub(crate) fn event_delay_bytes(&self) -> u64 {
+        self.event_delay_bytes
     }
 
     /// Runs every check on `desc` against the latest published plan, at
@@ -966,6 +1223,7 @@ impl<N: Node> Book<N> {
         let cfg = &self.cfg;
         let n = desc.nodes.len();
         let m = desc.conns.len();
+        let ne = desc.events.len();
         if n > cfg.max_nodes as usize {
             return Err(CompileError::TooManyNodes {
                 count: n,
@@ -976,6 +1234,12 @@ impl<N: Node> Book<N> {
             return Err(CompileError::TooManyConnections {
                 count: m,
                 cap: cfg.max_connections,
+            });
+        }
+        if !MUTANT_EVENT_CAP_UNCHECKED && ne > cfg.max_event_connections as usize {
+            return Err(CompileError::TooManyEventConnections {
+                count: ne,
+                cap: cfg.max_event_connections,
             });
         }
 
@@ -993,8 +1257,8 @@ impl<N: Node> Book<N> {
 
         // 2. Connections.
         let mut conn_ch: Vec<u16> = Vec::with_capacity(m);
-        let mut lat_edges: Vec<LatEdge> = Vec::with_capacity(m);
-        let mut node_pairs: Vec<(u32, u32)> = Vec::with_capacity(m);
+        let mut lat_edges: Vec<LatEdge> = Vec::with_capacity(m + ne);
+        let mut node_pairs: Vec<(u32, u32)> = Vec::with_capacity(m + ne);
         for c in &desc.conns {
             let from = match c.from {
                 Source::Node(p) => {
@@ -1064,6 +1328,53 @@ impl<N: Node> Book<N> {
             });
         }
 
+        // 2b. Event connections and control feeds, in description order.
+        // Each event connection is a timing edge after the audio ones.
+        let mut ev_conns: Vec<(u32, u16, u32, u16)> = Vec::new();
+        let mut ev_feeds: Vec<(u32, u16, u32)> = Vec::with_capacity(ne);
+        let mut fed: HashSet<(u32, u16)> = HashSet::new();
+        for c in &desc.events {
+            let to = c.to;
+            match c.from {
+                EventSource::Node(p) => {
+                    let u = *index
+                        .get(&p.node)
+                        .ok_or(CompileError::UnknownNode(p.node))?;
+                    if p.port >= nodes[u as usize].event_outputs {
+                        return Err(CompileError::NoSuchPort(Endpoint::EventOutput(p)));
+                    }
+                    let v = *index
+                        .get(&to.node)
+                        .ok_or(CompileError::UnknownNode(to.node))?;
+                    if to.port >= nodes[v as usize].event_inputs {
+                        return Err(CompileError::NoSuchPort(Endpoint::EventInput(to)));
+                    }
+                    ev_feeds.push((v, to.port, ev_conns.len() as u32));
+                    ev_conns.push((u, p.port, v, to.port));
+                    if !MUTANT_EVENT_CYCLE_UNCHECKED {
+                        node_pairs.push((u, v));
+                    }
+                    lat_edges.push(LatEdge {
+                        from: Some(u),
+                        to: Some(v),
+                    });
+                }
+                EventSource::Sends => {
+                    let v = *index
+                        .get(&to.node)
+                        .ok_or(CompileError::UnknownNode(to.node))?;
+                    if to.port >= nodes[v as usize].event_inputs {
+                        return Err(CompileError::NoSuchPort(Endpoint::SendFeed(to)));
+                    }
+                    if !fed.insert((v, to.port)) {
+                        return Err(CompileError::DuplicateSendFeed(to));
+                    }
+                    ev_feeds.push((v, to.port, NONE));
+                }
+            }
+        }
+        let ev_pairs: Vec<(u32, u32)> = ev_conns.iter().map(|&(u, _, v, _)| (u, v)).collect();
+
         // 3. Initial parameters.
         for p in &desc.params {
             let u = *index.get(&p.id).ok_or(CompileError::UnknownNode(p.id))?;
@@ -1075,7 +1386,7 @@ impl<N: Node> Book<N> {
             }
         }
 
-        // 4. Order and cycles.
+        // 4. Order and cycles, over audio and event connections.
         let graph = Csr::from_edges(n, &node_pairs);
         let new_order = match topo::kahn(&graph) {
             Ok(o) => o,
@@ -1096,16 +1407,39 @@ impl<N: Node> Book<N> {
         };
         let timing =
             latency::compute(&lat, &new_order, &lat_edges, limits).map_err(|e| match e {
-                LatError::TooLong { edge, needed } => CompileError::DelayTooLong {
-                    to: desc.conns[edge].to.endpoint(),
-                    needed,
-                    max: cfg.max_delay_frames,
-                },
+                LatError::TooLong { edge, needed } => {
+                    let to = if edge < m {
+                        desc.conns[edge].to.endpoint()
+                    } else {
+                        let (_, _, v, port) = ev_conns[edge - m];
+                        Endpoint::EventInput(PortRef::new(nodes[v as usize].id, port))
+                    };
+                    CompileError::DelayTooLong {
+                        to,
+                        needed,
+                        max: cfg.max_delay_frames,
+                    }
+                }
                 LatError::Fixed { needed } => CompileError::FixedLatencyExceeded {
                     needed,
                     fixed: cfg.fixed_latency.unwrap_or(0),
                 },
             })?;
+
+        // 5b. Leads: `L - t(v)` for a node that reaches an application output
+        // through audio or event connections, and 0 for any other.
+        let mut seeds = vec![false; n];
+        for e in &lat_edges[..m] {
+            if let (Some(u), None) = (e.from, e.to) {
+                seeds[u as usize] = true;
+            }
+        }
+        let reach = topo::reaching(&graph, &seeds);
+        let mut max_lead = 0_u64;
+        for (i, x) in nodes.iter_mut().enumerate() {
+            x.lead = time::lead(timing.total, timing.arrival[i], reach[i]);
+            max_lead = max_lead.max(x.lead);
+        }
 
         // 6. Matching against the base.
         let base = self.base.as_ref();
@@ -1146,6 +1480,7 @@ impl<N: Node> Book<N> {
                 x.slot = bn.slot;
                 x.inc = bn.inc;
                 x.fresh = false;
+                x.lead = bn.lead;
                 slot_cn.insert(bn.slot, nodes.len() as u32);
                 nodes.push(x);
             }
@@ -1274,7 +1609,7 @@ impl<N: Node> Book<N> {
 
         // 9. Audibility, cuts, audibility again.
         prune(&mut nodes, &mut edges, n);
-        let cut = cut_cycles(&nodes, &mut edges);
+        let cut = cut_cycles(&nodes, &mut edges, &ev_pairs);
         if !cut.is_empty() {
             prune(&mut nodes, &mut edges, n);
         }
@@ -1312,13 +1647,14 @@ impl<N: Node> Book<N> {
             e.key = Some(edge_key(&nodes, e.from, e.to, e.channels, &mut dups));
         }
 
-        // 12. Levels of the combined graph.
+        // 12. Levels of the combined graph, event connections included.
         let total = nodes.len();
-        let pairs: Vec<(u32, u32)> = edges
+        let mut pairs: Vec<(u32, u32)> = edges
             .iter()
             .filter(|e| e.alive)
             .filter_map(CEdge::node_pair)
             .collect();
+        pairs.extend_from_slice(&ev_pairs);
         let combined = Csr::from_edges(total, &pairs);
         let corder = topo::kahn(&combined)
             .expect("leyline: internal error: the combined graph has a cycle after the cuts");
@@ -1481,6 +1817,85 @@ impl<N: Node> Book<N> {
                 max: cfg.max_delay_bytes,
             });
         }
+
+        // 13b. Event-edge slots and rings.
+        let ring_entries = cfg.delayed_events_per_connection.max(1).next_power_of_two();
+        let ring_bytes = cfg.event_ring_bytes(core::mem::size_of::<N::Event>());
+        let no_events: HashMap<EventKey, u32> = HashMap::new();
+        let event_by_key = base.map_or(&no_events, |b| &b.event_by_key);
+        let mut ev_dups: HashMap<EventKey, u32> = HashMap::with_capacity(ev_conns.len());
+        let mut events: Vec<PEvent> = Vec::with_capacity(ev_conns.len());
+        let mut fresh_events = 0_usize;
+        let mut event_ring_bytes = 0_u64;
+        for (j, &(u, from_port, v, to_port)) in ev_conns.iter().enumerate() {
+            let tap = timing.taps[m + j];
+            let (nu, nv) = (&nodes[u as usize], &nodes[v as usize]);
+            let mut key = EventKey {
+                from_slot: nu.slot,
+                from_port,
+                to_slot: nv.slot,
+                to_port,
+                dup: 0,
+            };
+            let count = ev_dups.entry(key).or_insert(0);
+            key.dup = *count;
+            *count += 1;
+            let old = if nu.fresh || nv.fresh {
+                None
+            } else {
+                event_by_key.get(&key).copied()
+            };
+            let (slot, fresh, book, req) = match old {
+                Some(slot) => {
+                    let (book, req) = step_event(self.events[slot as usize], tap, now);
+                    (slot, false, book, req)
+                }
+                None => {
+                    let book = EventBook {
+                        tap,
+                        ring: tap > 0,
+                        max_tap: tap,
+                        ..EventBook::default()
+                    };
+                    (NONE, true, book, None)
+                }
+            };
+            if fresh {
+                fresh_events += 1;
+            }
+            if (fresh && tap > 0) || matches!(req, Some((_, RingKind::Attach))) {
+                event_ring_bytes += ring_bytes;
+            }
+            let detaching = matches!(book.pending, Some(RingPending::Detach(_)));
+            events.push(PEvent {
+                from_n: u,
+                from_port,
+                to_n: v,
+                to_port,
+                key,
+                slot,
+                tap,
+                fresh,
+                through_ring: book.ring || detaching,
+                req,
+                drain: book.drain == DrainState::Waiting,
+                book,
+            });
+        }
+        if fresh_events > self.free_events.len() {
+            return Err(CompileError::EventSlotsBusy);
+        }
+        let needed = self.event_delay_bytes + event_ring_bytes;
+        if !MUTANT_EVENT_RING_CAP_UNCHECKED && needed > cfg.max_event_delay_bytes {
+            return Err(CompileError::EventDelayMemory {
+                needed,
+                max: cfg.max_event_delay_bytes,
+            });
+        }
+        for (k, e) in events.iter_mut().filter(|e| e.fresh).enumerate() {
+            e.slot = self.free_events[self.free_events.len() - 1 - k];
+        }
+
         for (k, l) in plan_lines.iter_mut().filter(|l| l.fresh).enumerate() {
             l.slot = self.free_lines[self.free_lines.len() - 1 - k];
         }
@@ -1688,6 +2103,12 @@ impl<N: Node> Book<N> {
             growth_blocks: max_growth,
             ghosts: ghosts as u32,
             ghost_edges: ghost_edges as u32,
+            events,
+            ev_feeds,
+            fresh_events,
+            event_ring_bytes,
+            ring_entries,
+            max_lead,
         })
     }
 
@@ -1788,9 +2209,10 @@ impl<N: Node> Book<N> {
     /// Builds the plan from a successful [`prepare`](Self::prepare), taking
     /// the node values out of `desc`.
     ///
-    /// It allocates the arena and the rings, and it runs `Plan::validate`,
-    /// so a bug in the compiler panics here, on the control thread. Call it
-    /// with the same, unchanged book that prepared.
+    /// It allocates the arenas and the rings, including the ring each attach
+    /// request carries, and it runs `Plan::validate`, so a bug in the
+    /// compiler panics here, on the control thread. Call it with the same,
+    /// unchanged book that prepared.
     pub(crate) fn build(&self, p: Prepared, desc: Description<N>, when: When) -> Build<N> {
         let cfg = &self.cfg;
         let id = PlanId::new(self.next_id);
@@ -1828,6 +2250,12 @@ impl<N: Node> Book<N> {
             growth_blocks: growth,
             ghosts,
             ghost_edges,
+            events,
+            ev_feeds,
+            fresh_events: fresh_event_count,
+            event_ring_bytes,
+            ring_entries,
+            max_lead,
         } = p;
 
         // Fresh parameter values, before the node values move.
@@ -1912,6 +2340,99 @@ impl<N: Node> Book<N> {
                 line,
             });
         }
+
+        // Event ports, numbered in run order, with their feeds and regions.
+        let m_out = u64::from(cfg.max_events_per_output);
+        let mut ein_base = vec![NONE; nodes.len()];
+        let mut eout_base = vec![NONE; nodes.len()];
+        let (mut n_ein, mut n_eout) = (0_usize, 0_usize);
+        for &cn in &order {
+            let x = &nodes[cn as usize];
+            ein_base[cn as usize] = n_ein as u32;
+            eout_base[cn as usize] = n_eout as u32;
+            n_ein += usize::from(x.event_inputs);
+            n_eout += usize::from(x.event_outputs);
+        }
+        let mut in_feeds: Vec<Vec<u32>> = vec![Vec::new(); n_ein];
+        let mut feed_pos = vec![0_u32; events.len()];
+        for &(v, port, j) in &ev_feeds {
+            let g = (ein_base[v as usize] + u32::from(port)) as usize;
+            if j != NONE {
+                feed_pos[j as usize] = in_feeds[g].len() as u32;
+            }
+            in_feeds[g].push(j);
+        }
+        let mut out_of: Vec<Vec<u32>> = vec![Vec::new(); n_eout];
+        for (j, e) in events.iter().enumerate() {
+            let g = (eout_base[e.from_n as usize] + u32::from(e.from_port)) as usize;
+            out_of[g].push(j as u32);
+        }
+        let direct_ok = |e: &PEvent| e.tap == 0 && !e.through_ring && e.req.is_none();
+        let through = |j: u32| j == NONE || events[j as usize].through_ring;
+        let mut arena = EventArena::default();
+        let mut ev_ins: Vec<EventInPort> = Vec::with_capacity(n_ein);
+        let mut ev_outs: Vec<EventOutPort> = Vec::with_capacity(n_eout);
+        let mut ev_feed_list: Vec<EventFeed> = Vec::with_capacity(ev_feeds.len());
+        let mut ev_out_edges: Vec<u32> = Vec::with_capacity(events.len());
+        let mut op_ev: Vec<(Span, Span)> = Vec::with_capacity(order.len());
+        for &cn in &order {
+            let x = &nodes[cn as usize];
+            let out_first = ev_outs.len();
+            for p in 0..x.event_outputs {
+                let edges_of = &out_of[(eout_base[cn as usize] + u32::from(p)) as usize];
+                let es = ev_out_edges.len();
+                ev_out_edges.extend_from_slice(edges_of);
+                ev_outs.push(EventOutPort {
+                    region: arena.take(m_out),
+                    edges: Span::new(es, edges_of.len()),
+                });
+            }
+            let in_first = ev_ins.len();
+            for p in 0..x.event_inputs {
+                let feeds = &in_feeds[(ein_base[cn as usize] + u32::from(p)) as usize];
+                let node_feeds = feeds.iter().filter(|&&j| !through(j)).count();
+                let waiting = feeds.iter().any(|&j| through(j));
+                let kind = match feeds.as_slice() {
+                    [] => EventInKind::Unfed,
+                    [j] if *j != NONE && direct_ok(&events[*j as usize]) => EventInKind::Direct,
+                    _ => EventInKind::Mixed,
+                };
+                let room = buffers::event_input_room(
+                    node_feeds,
+                    waiting,
+                    cfg.max_events_per_output,
+                    cfg.max_events_per_input,
+                    cfg.seek_queue_len,
+                );
+                let fs = ev_feed_list.len();
+                for &j in feeds {
+                    let slot = events.get(j as usize).map_or(NONE, |e| e.slot);
+                    ev_feed_list.push(EventFeed { edge: j, slot });
+                }
+                ev_ins.push(EventInPort {
+                    kind,
+                    region: arena.take(room),
+                    feeds: Span::new(fs, feeds.len()),
+                });
+            }
+            let ins = Span::new(in_first, usize::from(x.event_inputs));
+            let outs = Span::new(out_first, usize::from(x.event_outputs));
+            op_ev.push((ins, outs));
+        }
+        let mut event_edges: Vec<EventEdge> = Vec::with_capacity(events.len());
+        for (e, &feed) in events.iter().zip(&feed_pos) {
+            event_edges.push(EventEdge {
+                slot: e.slot,
+                tap: e.tap,
+                ring: e.through_ring,
+                from: eout_base[e.from_n as usize] + u32::from(e.from_port),
+                to: ein_base[e.to_n as usize] + u32::from(e.to_port),
+                feed,
+            });
+        }
+        let arena_len = arena.total();
+        let event_arena = Box::<[EventIn<N::Event>]>::new_uninit_slice(arena_len);
+        let item_bytes = core::mem::size_of::<EventIn<N::Event>>() as u64;
 
         let mut ops: Vec<Op> = Vec::with_capacity(order.len());
         let mut level_starts: Vec<u32> = Vec::with_capacity(level_count as usize);
@@ -2012,6 +2533,7 @@ impl<N: Node> Book<N> {
                 }
             }
 
+            let (event_ins, event_outs) = op_ev[oi];
             ops.push(Op {
                 table,
                 node,
@@ -2022,6 +2544,12 @@ impl<N: Node> Book<N> {
                 app_out: Span::new(app_first, plan_edges.len() - app_first),
                 watch: Span::new(watch_first, watches.len() - watch_first),
                 ghost: x.is_ghost(),
+                event_inputs: x.event_inputs,
+                event_outputs: x.event_outputs,
+                params: x.params,
+                lead: x.lead,
+                event_ins,
+                event_outs,
             });
             base_nodes.push(BaseNode {
                 id: x.id,
@@ -2031,6 +2559,8 @@ impl<N: Node> Book<N> {
                 node,
                 ghost: x.is_ghost(),
                 params: x.params,
+                events_in: x.event_inputs,
+                lead: x.lead,
             });
         }
 
@@ -2082,6 +2612,67 @@ impl<N: Node> Book<N> {
             });
         }
 
+        // Event-edge slots: fresh slots, ring requests with the rings attach
+        // requests carry, records and keys.
+        let mut event_refs: Vec<u32> = Vec::with_capacity(events.len());
+        let mut event_updates: Vec<(u32, EventBook)> = Vec::with_capacity(events.len());
+        let mut fresh_event_slots: Vec<FreshEventSlot> = Vec::with_capacity(fresh_event_count);
+        let mut event_rings: Vec<EventRingReq<N::Event>> = Vec::new();
+        let mut event_records: Vec<EventRef> = Vec::new();
+        let mut event_by_key: HashMap<EventKey, u32> = HashMap::with_capacity(events.len());
+        for e in &events {
+            event_refs.push(e.slot);
+            event_updates.push((e.slot, e.book));
+            event_by_key.insert(e.key, e.slot);
+            if e.fresh {
+                let entries = if e.through_ring { ring_entries } else { 0 };
+                fresh_event_slots.push(FreshEventSlot {
+                    slot: e.slot,
+                    tap: e.tap,
+                    ring_entries: entries,
+                });
+            }
+            if let Some((generation, kind)) = e.req {
+                // An attach brings its own ring, allocated here on the
+                // control thread. It is freed with the plan if the request
+                // never applies.
+                let ring =
+                    (kind == RingKind::Attach).then(|| EventRing::new(ring_entries as usize));
+                event_rings.push(EventRingReq {
+                    slot: e.slot,
+                    generation,
+                    kind,
+                    entries: ring_entries,
+                    ring,
+                });
+            }
+            let attach = match e.req {
+                Some((g, RingKind::Attach)) => Some(g),
+                _ => None,
+            };
+            if attach.is_some() || e.drain {
+                event_records.push(EventRef {
+                    slot: e.slot,
+                    attach,
+                    drain: e.drain,
+                });
+            }
+        }
+        #[cfg(leyline_mutant = "event_ring_attach_relaxed")]
+        crate::mailbox::ATTACH_PENDING.store(
+            event_rings.iter().any(|r| r.kind == RingKind::Attach),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let rings_used = events.iter().filter(|e| e.through_ring).count() as u32;
+        let mut send_feeds = 0_u32;
+        let mut fed: HashSet<(NodeId, u16)> = HashSet::new();
+        for &(v, port, j) in &ev_feeds {
+            if j == NONE {
+                send_feeds += 1;
+                fed.insert((nodes[v as usize].id, port));
+            }
+        }
+
         // Lines: fresh rings, grown rings and the base's lines.
         let mut line_slots: Vec<u32> = Vec::with_capacity(lines.len());
         let mut line_updates: Vec<(u32, LineBook)> = Vec::with_capacity(lines.len());
@@ -2115,6 +2706,16 @@ impl<N: Node> Book<N> {
             })
             .collect();
         slot_refs.sort_unstable();
+        let mut op_index: Vec<OpIndex> = base_nodes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| OpIndex {
+                slot: b.slot,
+                inc: b.inc,
+                op: i as u32,
+            })
+            .collect();
+        op_index.sort_unstable_by_key(|o| (o.slot, o.inc));
         let by_id: HashMap<NodeId, u32> = base_nodes
             .iter()
             .enumerate()
@@ -2140,6 +2741,12 @@ impl<N: Node> Book<N> {
             clamped_delays: clamped,
             grown_lines: grown,
             growth_blocks: growth,
+            event_connections: events.len() as u32,
+            ring_event_connections: rings_used,
+            send_feeds,
+            max_lead,
+            event_bytes: arena_len as u64 * item_bytes,
+            event_delay_bytes: self.event_delay_bytes + event_ring_bytes,
         };
         let stride = cfg.max_block as usize;
         let plan = Plan {
@@ -2162,6 +2769,15 @@ impl<N: Node> Book<N> {
                 edges: edge_slots.into(),
                 lines: line_slots.into(),
             },
+            event_ins: ev_ins.into(),
+            event_outs: ev_outs.into(),
+            event_edges: event_edges.into(),
+            event_feeds: ev_feed_list.into(),
+            event_out_edges: ev_out_edges.into(),
+            event_rings: event_rings.into(),
+            event_refs: event_refs.into(),
+            op_index: op_index.into(),
+            event_arena,
             silent_buf: silent,
             buffer_count,
             stride,
@@ -2178,8 +2794,13 @@ impl<N: Node> Book<N> {
                 states: fresh_states,
                 edges: fresh_edges,
                 lines: fresh_lines,
+                event_slots: fresh_event_slots,
             },
-            record: Record { id, edges: pending },
+            record: Record {
+                id,
+                edges: pending,
+                events: event_records,
+            },
             commit: Commit {
                 base: Base {
                     id,
@@ -2189,6 +2810,8 @@ impl<N: Node> Book<N> {
                     edges: base_edges,
                     edge_by_key,
                     line_by_key,
+                    event_by_key,
+                    fed,
                 },
                 fresh_slots,
                 edges: edge_updates,
@@ -2196,6 +2819,9 @@ impl<N: Node> Book<N> {
                 lines: line_updates,
                 fresh_lines: fresh_line_count,
                 bytes: new_bytes,
+                events: event_updates,
+                fresh_events: fresh_event_count,
+                event_bytes: event_ring_bytes,
             },
         }
     }
@@ -2245,6 +2871,13 @@ impl<N: Node> Book<N> {
             let refs = l.refs;
             *l = LineBook { refs, ..book };
         }
+        self.free_events
+            .truncate(self.free_events.len() - commit.fresh_events);
+        for &(slot, book) in &commit.events {
+            let e = &mut self.events[slot as usize];
+            let refs = e.refs;
+            *e = EventBook { refs, ..book };
+        }
         for r in plan.refs.slots.iter() {
             self.slots[r.slot as usize].refs += 1;
         }
@@ -2254,18 +2887,22 @@ impl<N: Node> Book<N> {
         for &l in plan.refs.lines.iter() {
             self.lines[l as usize].refs += 1;
         }
+        for &e in plan.event_refs.iter() {
+            self.events[e as usize].refs += 1;
+        }
         self.delay_bytes += commit.bytes;
+        self.event_delay_bytes += commit.event_bytes;
         self.next_id += 1;
         self.base = Some(commit.base);
         (plan, init, record)
     }
 
     /// Drops one plan's references, for a plan that has returned or been
-    /// displaced.
+    /// displaced. `events` is the plan's event-edge slots.
     ///
     /// Returns the slots that no plan refers to any more. Control drops their
     /// states and rings before it compiles again.
-    pub(crate) fn release(&mut self, refs: &Refs) -> Released {
+    pub(crate) fn release(&mut self, refs: &Refs, events: &[u32]) -> Released {
         let mut out = Released::default();
         for r in refs.slots.iter() {
             let s = &mut self.slots[r.slot as usize];
@@ -2296,13 +2933,31 @@ impl<N: Node> Book<N> {
                 out.lines.push(slot);
             }
         }
+        for &slot in events {
+            let e = &mut self.events[slot as usize];
+            e.refs = if MUTANT_EVENT_SLOT_EARLY {
+                e.refs.saturating_sub(1)
+            } else {
+                e.refs - 1
+            };
+            if e.refs == 0 || MUTANT_EVENT_SLOT_EARLY {
+                if e.ring || e.pending.is_some() {
+                    out.event_rings.push(slot);
+                }
+                *e = EventBook::default();
+                self.free_events.push(slot);
+            }
+        }
         out
     }
 
     /// The plan of `record` was adopted at engine frame `frame`.
     ///
-    /// Each request it carried is now known to be finished by
-    /// `frame + bound`.
+    /// - Each edge request it carried is now known to be finished by
+    ///   `frame + bound`.
+    /// - Each event ring it attaches is now in its slot.
+    /// - Each event ring that drains from it is empty by `frame` plus the
+    ///   longest delay the ring served plus one block.
     pub(crate) fn on_adopted(&mut self, record: &Record, frame: u64) {
         for r in &record.edges {
             let e = &mut self.edges[r.slot as usize];
@@ -2313,6 +2968,37 @@ impl<N: Node> Book<N> {
                 e.busy_until = e.busy_until.max(frame.saturating_add(r.bound));
             }
         }
+        let block = u64::from(self.cfg.max_block);
+        for r in &record.events {
+            let e = &mut self.events[r.slot as usize];
+            if let Some(g) = r.attach
+                && e.pending == Some(RingPending::Attach(g))
+            {
+                e.pending = None;
+            }
+            if r.drain && e.drain == DrainState::Waiting {
+                let until = frame.saturating_add(u64::from(e.max_tap));
+                e.drain = DrainState::Until(until.saturating_add(block));
+            }
+        }
+    }
+
+    /// The audio thread handed back a ring of event-edge slot `slot`, under
+    /// request `generation`: detached by it, or displaced by an attach of
+    /// that generation. A detach of that generation is now confirmed.
+    ///
+    /// The ring's bytes are freed separately, with
+    /// [`event_ring_freed`](Self::event_ring_freed).
+    pub(crate) fn on_event_ring_back(&mut self, slot: u32, generation: u32) {
+        let e = &mut self.events[slot as usize];
+        if e.pending == Some(RingPending::Detach(generation)) {
+            e.pending = None;
+        }
+    }
+
+    /// An event ring of `bytes` bytes was freed on the control thread.
+    pub(crate) fn event_ring_freed(&mut self, bytes: u64) {
+        self.event_delay_bytes = self.event_delay_bytes.saturating_sub(bytes);
     }
 
     /// Audio reported the ghost in `slot` released. It will never touch that
@@ -2353,9 +3039,11 @@ impl<N: Node> Book<N> {
 #[cfg(all(test, not(loom), not(miri)))] // no unsafe code here, and too slow under Miri
 mod tests {
     use super::*;
+    use crate::config::DelayOverflow;
     use crate::desc::ConnectOptions;
-    use crate::node::Ports;
+    use crate::node::{EventPorts, Ports};
     use crate::process::Process;
+    use crate::time::Time;
 
     #[derive(Clone)]
     struct T {
@@ -2363,6 +3051,8 @@ mod tests {
         outs: &'static [u16],
         lat: u32,
         kind: u8,
+        ev_in: u16,
+        ev_out: u16,
     }
 
     const SRC: T = T {
@@ -2370,22 +3060,70 @@ mod tests {
         outs: &[1],
         lat: 0,
         kind: 0,
+        ev_in: 0,
+        ev_out: 0,
     };
     const FX: T = T {
         ins: &[1],
         outs: &[1],
         lat: 0,
         kind: 1,
+        ev_in: 0,
+        ev_out: 0,
+    };
+    /// Events in and out, no audio.
+    const SEQ: T = T {
+        ins: &[],
+        outs: &[],
+        lat: 0,
+        kind: 2,
+        ev_in: 1,
+        ev_out: 1,
+    };
+    /// Events in, audio out.
+    const SYNTH: T = T {
+        ins: &[],
+        outs: &[1],
+        lat: 0,
+        kind: 3,
+        ev_in: 1,
+        ev_out: 0,
+    };
+    /// Audio and events in, audio out.
+    const MIX: T = T {
+        ins: &[1],
+        outs: &[1],
+        lat: 0,
+        kind: 4,
+        ev_in: 1,
+        ev_out: 0,
+    };
+    /// Audio and events in and out.
+    const PROC: T = T {
+        ins: &[1],
+        outs: &[1],
+        lat: 0,
+        kind: 5,
+        ev_in: 1,
+        ev_out: 1,
     };
 
     fn src_lat(lat: u32) -> T {
         T { lat, ..SRC }
     }
 
+    fn fx_lat(lat: u32) -> T {
+        T { lat, ..FX }
+    }
+
     impl Node for T {
         type State = ();
+        type Event = ();
         fn ports(&self) -> Ports<'_> {
             Ports::new(self.ins, self.outs)
+        }
+        fn event_ports(&self) -> EventPorts {
+            EventPorts::new(self.ev_in, self.ev_out)
         }
         fn latency(&self) -> u32 {
             self.lat
@@ -2413,6 +3151,10 @@ mod tests {
         Book::new(&Config::new(48_000, 128))
     }
 
+    fn book_with(cfg: Config) -> Book<T> {
+        Book::new(&cfg)
+    }
+
     fn publish(book: &mut Book<T>, desc: Description<T>, now: u64) -> (Box<Plan<T>>, Init, Record) {
         let prepared = book.prepare(&desc, now).expect("compiles");
         let build = book.build(prepared, desc, When::Asap);
@@ -2430,6 +3172,36 @@ mod tests {
         d
     }
 
+    fn lead_of(b: &Book<T>, n: u128) -> Option<u64> {
+        b.resolve(id(n)).map(|t| t.lead)
+    }
+
+    /// Event input `port` of node `n`'s op in `plan`.
+    fn event_in<'p>(plan: &'p Plan<T>, b: &Book<T>, n: u128, port: u16) -> &'p EventInPort {
+        let slot = b.resolve(id(n)).expect("a live node").slot;
+        let op = plan
+            .ops
+            .iter()
+            .find(|o| o.slot == slot && !o.ghost)
+            .expect("an op");
+        &plan.event_ins[op.event_ins.start as usize + usize::from(port)]
+    }
+
+    /// A ring request as plain data: slot, generation, kind, entries and the
+    /// capacity of the ring it carries.
+    type ReqView = (u32, u32, RingKind, u32, Option<usize>);
+
+    /// The ring requests of `plan`.
+    fn reqs(plan: &Plan<T>) -> Vec<ReqView> {
+        plan.event_rings
+            .iter()
+            .map(|r| {
+                let ring = r.ring.as_ref().map(|g| g.capacity());
+                (r.slot, r.generation, r.kind, r.entries, ring)
+            })
+            .collect()
+    }
+
     #[test]
     fn a_chain_compiles_into_levels_and_buffers() {
         let mut b = book();
@@ -2441,6 +3213,7 @@ mod tests {
         assert_eq!(plan.info.buffers, 4, "fading edges mix through scratch");
         assert!(plan.in_ports.iter().all(|p| p.kind == InKind::Mix));
         assert_eq!(b.resolve(id(2)).map(|t| t.params), Some(1));
+        assert!(plan.ops.iter().all(|o| o.params == 1));
     }
 
     #[test]
@@ -2582,6 +3355,24 @@ mod tests {
     }
 
     #[test]
+    fn a_ghost_edge_that_closes_a_cycle_with_events_is_cut() {
+        let mut b = book();
+        let mut d = Description::new();
+        d.add(id(1), PROC)
+            .add(id(2), PROC)
+            .connect(id(1).port(0), id(2).port(0))
+            .connect_output(id(2).port(0), 0);
+        publish(&mut b, d, 0);
+        let mut d = Description::new();
+        d.add(id(1), PROC)
+            .add(id(2), PROC)
+            .connect_events(id(2).port(0), id(1).port(0))
+            .connect_output(id(2).port(0), 0);
+        let (plan, _, _) = publish(&mut b, d, 0);
+        assert_eq!(plan.info.cut_edges, vec![(id(1).port(0), id(2).port(0))]);
+    }
+
+    #[test]
     fn full_fading_capacity_refuses() {
         let mut cfg = Config::new(48_000, 128);
         cfg.max_fading_nodes = 0;
@@ -2619,13 +3410,427 @@ mod tests {
         let mut b = book();
         let (p1, _, _) = publish(&mut b, chain(), 0);
         let (p2, _, _) = publish(&mut b, chain(), 0);
-        let r = b.release(&p1.refs);
+        let r = b.release(&p1.refs, &p1.event_refs);
         assert!(
             r.states.is_empty(),
             "the next plan still refers to every slot"
         );
         let (_p3, _, _) = publish(&mut b, Description::new(), 0);
-        let r = b.release(&p2.refs);
+        let r = b.release(&p2.refs, &p2.event_refs);
         assert!(r.states.is_empty(), "the ghosts still hold their slots");
+    }
+
+    // ===== events =====
+
+    /// The worked example: `seq -> synth -> fx (64) -> out`, and optionally
+    /// `verb (32)` after `fx`. Control feeds the sequencer.
+    fn song(verb: bool) -> Description<T> {
+        let mut d = Description::new();
+        d.add(id(1), SEQ)
+            .add(id(2), SYNTH)
+            .add(id(3), fx_lat(64))
+            .connect_sends(id(1).port(0))
+            .connect_events(id(1).port(0), id(2).port(0))
+            .connect(id(2).port(0), id(3).port(0));
+        if verb {
+            d.add(id(4), fx_lat(32))
+                .connect(id(3).port(0), id(4).port(0))
+                .connect_output(id(4).port(0), 0);
+        } else {
+            d.connect_output(id(3).port(0), 0);
+        }
+        d
+    }
+
+    #[test]
+    fn the_worked_example_of_leads() {
+        let mut b = book();
+        let (p1, _, _) = publish(&mut b, song(false), 0);
+        assert_eq!(p1.info.latency, 64);
+        assert_eq!(lead_of(&b, 2), Some(64));
+        assert_eq!(lead_of(&b, 3), Some(64));
+        assert_eq!(
+            lead_of(&b, 1),
+            Some(64),
+            "the sequencer reaches the output through events"
+        );
+        assert_eq!(p1.info.max_lead, 64);
+        let synth = b.resolve(id(2)).expect("live").slot;
+        let op = p1.ops.iter().find(|o| o.slot == synth).expect("an op");
+        assert_eq!(op.lead, 64, "the plan carries the lead to the node");
+        assert_eq!(Time::Heard(1_000).processing_frame(64), Some(936));
+
+        let (p2, _, _) = publish(&mut b, song(true), 0);
+        assert_eq!(p2.info.latency, 96);
+        let lead = lead_of(&b, 2).expect("live");
+        assert_eq!(lead, 96);
+        assert_eq!(Time::Heard(1_000).processing_frame(lead), Some(904));
+        assert_eq!(lead_of(&b, 3), Some(96));
+        assert_eq!(lead_of(&b, 4), Some(32));
+        assert_eq!(p2.info.max_lead, 96);
+        assert_eq!(p2.info.event_connections, 1);
+        assert_eq!(p2.info.send_feeds, 1);
+    }
+
+    #[test]
+    fn a_node_that_reaches_no_output_has_no_lead() {
+        let mut b = book();
+        let mut d = Description::new();
+        d.add(id(1), SRC)
+            .add(id(2), fx_lat(64))
+            .add(id(3), SEQ)
+            .add(id(4), SYNTH)
+            .add(id(5), FX)
+            .connect(id(1).port(0), id(2).port(0))
+            .connect_output(id(2).port(0), 0)
+            .connect_events(id(3).port(0), id(4).port(0))
+            .connect(id(1).port(0), id(5).port(0));
+        let (plan, _, _) = publish(&mut b, d, 0);
+        assert_eq!(plan.info.latency, 64);
+        assert_eq!(lead_of(&b, 1), Some(64));
+        assert_eq!(lead_of(&b, 2), Some(64));
+        for n in [3, 4, 5] {
+            assert_eq!(lead_of(&b, n), Some(0), "node {n}");
+        }
+        assert_eq!(plan.info.max_lead, 64);
+    }
+
+    #[test]
+    fn a_fixed_latency_sets_every_lead() {
+        let mut cfg = Config::new(48_000, 128);
+        cfg.fixed_latency = Some(100);
+        let mut b = book_with(cfg);
+        let mut d = song(false);
+        d.add(id(5), SEQ);
+        let (plan, _, _) = publish(&mut b, d, 0);
+        assert_eq!(plan.info.latency, 100);
+        assert_eq!(lead_of(&b, 1), Some(100));
+        assert_eq!(lead_of(&b, 2), Some(100));
+        assert_eq!(lead_of(&b, 3), Some(100));
+        assert_eq!(lead_of(&b, 5), Some(0));
+    }
+
+    #[test]
+    fn an_event_connection_raises_the_arrival_time() {
+        let mut b = book();
+        let seq = T { lat: 20, ..SEQ };
+        let mut d = Description::new();
+        d.add(id(1), seq)
+            .add(id(2), SRC)
+            .add(id(3), MIX)
+            .connect(id(2).port(0), id(3).port(0))
+            .connect_events(id(1).port(0), id(3).port(0))
+            .connect_output(id(3).port(0), 0);
+        let (plan, _, _) = publish(&mut b, d, 0);
+        assert_eq!(plan.info.latency, 20);
+        assert!(
+            plan.edges.iter().any(|e| e.tap == 20),
+            "the audio connection waits for the events"
+        );
+        let e = plan.event_edges[0];
+        assert_eq!((e.tap, e.ring), (0, false));
+        assert_eq!(lead_of(&b, 1), Some(20));
+        assert_eq!(lead_of(&b, 2), Some(20));
+        assert_eq!(lead_of(&b, 3), Some(0));
+    }
+
+    /// `a (lat) -> c` in audio, `b -> c` in events, `c -> out`. The event
+    /// connection is delayed by `lat`.
+    fn delayed(lat: u32) -> Description<T> {
+        let mut d = Description::new();
+        d.add(id(1), src_lat(lat))
+            .add(id(2), SEQ)
+            .add(id(3), MIX)
+            .connect(id(1).port(0), id(3).port(0))
+            .connect_events(id(2).port(0), id(3).port(0))
+            .connect_output(id(3).port(0), 0);
+        d
+    }
+
+    #[test]
+    fn a_delayed_event_connection_gets_a_ring() {
+        let mut b = book();
+        let ring = Config::new(48_000, 128).event_ring_bytes(0);
+        let (plan, init, _) = publish(&mut b, delayed(10), 0);
+        let e = plan.event_edges[0];
+        assert_eq!((e.tap, e.ring), (10, true));
+        assert_eq!(plan.info.event_connections, 1);
+        assert_eq!(plan.info.ring_event_connections, 1);
+        assert_eq!(init.event_slots.len(), 1);
+        assert_eq!(init.event_slots[0].ring_entries, 256);
+        assert_eq!(plan.info.event_delay_bytes, ring);
+        assert_eq!(b.event_delay_bytes(), ring);
+        assert!(plan.event_rings.is_empty(), "a fresh ring needs no request");
+        let port = event_in(&plan, &b, 3, 0);
+        assert_eq!(port.kind, EventInKind::Mixed);
+        assert_eq!(port.region.len, 1_024 + 1 + 8);
+
+        let mut b = book();
+        let (plan, init, _) = publish(&mut b, delayed(0), 0);
+        assert!(
+            !plan.event_edges[0].ring,
+            "an undelayed connection has none"
+        );
+        assert_eq!(init.event_slots[0].ring_entries, 0);
+        assert_eq!(plan.info.ring_event_connections, 0);
+        assert_eq!(plan.info.event_delay_bytes, 0);
+        assert_eq!(event_in(&plan, &b, 3, 0).kind, EventInKind::Direct);
+    }
+
+    #[test]
+    fn feeds_keep_description_order_and_inputs_get_their_room() {
+        let mut b = book();
+        let mut d = Description::new();
+        d.add(id(1), SEQ)
+            .add(id(2), SEQ)
+            .add(id(3), SYNTH)
+            .connect_events(id(1).port(0), id(3).port(0))
+            .connect_sends(id(3).port(0))
+            .connect_events(id(2).port(0), id(3).port(0));
+        let (plan, _, _) = publish(&mut b, d, 0);
+        assert_eq!(plan.info.send_feeds, 1);
+        assert_eq!(plan.info.event_connections, 2);
+        let port = *event_in(&plan, &b, 3, 0);
+        assert_eq!(port.kind, EventInKind::Mixed);
+        let feeds = &plan.event_feeds[port.feeds.range()];
+        let order: Vec<u32> = feeds.iter().map(|f| f.edge).collect();
+        assert_eq!(
+            order,
+            vec![0, NONE, 1],
+            "the control feed sits where it was added"
+        );
+        assert_eq!(feeds[0].slot, plan.event_edges[0].slot);
+        assert_eq!(feeds[1].slot, NONE);
+        assert_eq!(feeds[2].slot, plan.event_edges[1].slot);
+        assert_eq!(plan.event_edges[0].feed, 0);
+        assert_eq!(plan.event_edges[1].feed, 2);
+        assert_eq!(port.region.len, 2 * 256 + 1_024 + 1 + 8);
+        assert!(b.fed_by_sends(id(3), 0));
+        assert!(!b.fed_by_sends(id(1), 0));
+        let seq_in = event_in(&plan, &b, 1, 0);
+        assert_eq!(seq_in.kind, EventInKind::Unfed);
+        assert_eq!(seq_in.region.len, 1 + 8, "room for resets only");
+
+        let mut b = book();
+        let mut d = Description::new();
+        d.add(id(1), SEQ)
+            .add(id(3), SYNTH)
+            .connect_events(id(1).port(0), id(3).port(0));
+        let (plan, _, _) = publish(&mut b, d, 0);
+        let port = event_in(&plan, &b, 3, 0);
+        assert_eq!(port.kind, EventInKind::Direct);
+        assert_eq!(port.region.len, 256 + 1 + 8);
+    }
+
+    #[test]
+    fn the_event_arena_is_sized_from_the_caps() {
+        let mut b = book();
+        let (plan, _, _) = publish(&mut b, song(false), 0);
+        // The sequencer's output (256), its control-fed input (1,024 + 9) and
+        // the synthesizer's direct input (256 + 9).
+        assert_eq!(plan.event_arena.len(), 256 + 1_033 + 265);
+        let item = core::mem::size_of::<EventIn<()>>() as u64;
+        assert_eq!(plan.info.event_bytes, 1_554 * item);
+        let mut b = book();
+        let (plan, _, _) = publish(&mut b, chain(), 0);
+        assert!(plan.event_arena.is_empty());
+        assert_eq!(plan.info.event_bytes, 0);
+    }
+
+    #[test]
+    fn a_ring_drains_after_its_delay_goes_to_zero_then_detaches() {
+        let mut b = book();
+        let ring = Config::new(48_000, 128).event_ring_bytes(0);
+        let (p1, init, r1) = publish(&mut b, delayed(10), 0);
+        let slot = p1.event_edges[0].slot;
+        assert_eq!(init.event_slots[0].ring_entries, 256);
+        b.on_adopted(&r1, 0);
+
+        let (p2, init, r2) = publish(&mut b, delayed(0), 50);
+        assert!(init.event_slots.is_empty(), "the slot continues");
+        let e = p2.event_edges[0];
+        assert_eq!((e.slot, e.tap, e.ring), (slot, 0, true), "it drains");
+        assert_eq!(p2.info.ring_event_connections, 1);
+        assert!(p2.event_rings.is_empty());
+        assert_eq!(event_in(&p2, &b, 3, 0).kind, EventInKind::Mixed);
+        b.on_adopted(&r2, 100);
+        let drain = b.events[slot as usize].drain;
+        assert_eq!(drain, DrainState::Until(100 + 10 + 128));
+
+        let (p3, _, _) = publish(&mut b, delayed(0), 200);
+        assert!(p3.event_rings.is_empty(), "not drained yet");
+        assert!(p3.event_edges[0].ring);
+
+        let (p4, _, _) = publish(&mut b, delayed(0), 300);
+        let detach: ReqView = (slot, 1, RingKind::Detach, 256, None);
+        assert_eq!(reqs(&p4), vec![detach], "a detach carries no ring");
+        assert!(p4.event_edges[0].ring, "until the detach applies");
+        assert_eq!(event_in(&p4, &b, 3, 0).kind, EventInKind::Mixed);
+
+        let (p5, _, _) = publish(&mut b, delayed(0), 400);
+        assert_eq!(reqs(&p5), vec![detach], "the detach is repeated");
+
+        b.on_event_ring_back(slot, 1);
+        let (p6, _, _) = publish(&mut b, delayed(0), 500);
+        assert!(p6.event_rings.is_empty());
+        assert!(!p6.event_edges[0].ring);
+        assert_eq!(p6.info.ring_event_connections, 0);
+        assert_eq!(event_in(&p6, &b, 3, 0).kind, EventInKind::Direct);
+        assert_eq!(p6.info.event_delay_bytes, ring, "no ring was freed yet");
+        b.event_ring_freed(ring);
+        assert_eq!(b.event_delay_bytes(), 0);
+
+        let (p7, _, r7) = publish(&mut b, delayed(20), 600);
+        let attach: ReqView = (slot, 2, RingKind::Attach, 256, Some(256));
+        assert_eq!(reqs(&p7), vec![attach], "the attach carries its ring");
+        assert!(p7.event_edges[0].ring);
+        assert_eq!(p7.info.event_delay_bytes, ring);
+        let (p8, _, _) = publish(&mut b, delayed(20), 650);
+        assert_eq!(
+            reqs(&p8),
+            vec![attach],
+            "a repeat carries a ring of its own"
+        );
+        assert_eq!(p8.info.event_delay_bytes, 2 * ring);
+        b.on_adopted(&r7, 700);
+        assert_eq!(b.events[slot as usize].pending, None, "attached");
+    }
+
+    #[test]
+    fn event_descriptions_are_checked() {
+        let b = book();
+        let check = |d: Description<T>| b.prepare(&d, 0).err();
+
+        let mut d = Description::new();
+        d.add(id(1), SEQ)
+            .add(id(2), SEQ)
+            .connect_events(id(1).port(0), id(2).port(0))
+            .connect_events(id(2).port(0), id(1).port(0));
+        assert_eq!(check(d), Some(CompileError::Cycle(vec![id(1), id(2)])));
+
+        let mut d = Description::new();
+        d.add(id(1), PROC)
+            .add(id(2), PROC)
+            .connect(id(1).port(0), id(2).port(0))
+            .connect_events(id(2).port(0), id(1).port(0));
+        assert_eq!(check(d), Some(CompileError::Cycle(vec![id(1), id(2)])));
+
+        let mut d = Description::new();
+        d.add(id(1), SEQ)
+            .connect_events(id(1).port(0), id(7).port(0));
+        assert_eq!(check(d), Some(CompileError::UnknownNode(id(7))));
+
+        let mut d = Description::new();
+        d.add(id(1), SEQ)
+            .add(id(2), SYNTH)
+            .connect_events(id(2).port(0), id(1).port(0));
+        let out = Endpoint::EventOutput(id(2).port(0));
+        assert_eq!(check(d), Some(CompileError::NoSuchPort(out)));
+
+        let mut d = Description::new();
+        d.add(id(1), SEQ)
+            .add(id(2), SYNTH)
+            .connect_events(id(1).port(0), id(2).port(1));
+        let input = Endpoint::EventInput(id(2).port(1));
+        assert_eq!(check(d), Some(CompileError::NoSuchPort(input)));
+
+        let mut d = Description::new();
+        d.add(id(1), SEQ).connect_sends(id(1).port(1));
+        let feed = Endpoint::SendFeed(id(1).port(1));
+        assert_eq!(check(d), Some(CompileError::NoSuchPort(feed)));
+
+        let mut d = Description::new();
+        d.add(id(1), SEQ)
+            .connect_sends(id(1).port(0))
+            .connect_sends(id(1).port(0));
+        let twice = CompileError::DuplicateSendFeed(id(1).port(0));
+        assert_eq!(check(d), Some(twice));
+        assert!(b.latest().is_none());
+    }
+
+    #[test]
+    fn event_caps_are_checked() {
+        let mut cfg = Config::new(48_000, 128);
+        cfg.max_event_connections = 1;
+        let b = book_with(cfg);
+        let mut d = Description::new();
+        d.add(id(1), SEQ)
+            .add(id(2), SEQ)
+            .connect_sends(id(1).port(0))
+            .connect_events(id(1).port(0), id(2).port(0));
+        assert_eq!(
+            b.prepare(&d, 0).err(),
+            Some(CompileError::TooManyEventConnections { count: 2, cap: 1 })
+        );
+
+        let mut cfg = Config::new(48_000, 128);
+        cfg.max_event_ports_per_node = 0;
+        let b = book_with(cfg);
+        let mut d = Description::new();
+        d.add(id(1), SEQ);
+        let err = CompileError::TooManyEventPorts(id(1));
+        assert_eq!(b.prepare(&d, 0).err(), Some(err));
+
+        let mut cfg = Config::new(48_000, 128);
+        cfg.max_event_delay_bytes = 1_000;
+        let b = book_with(cfg);
+        assert_eq!(
+            b.prepare(&delayed(10), 0).err(),
+            Some(CompileError::EventDelayMemory {
+                needed: 2_048,
+                max: 1_000
+            })
+        );
+        assert!(b.prepare(&delayed(0), 0).is_ok(), "no ring, no memory");
+
+        let mut cfg = Config::new(48_000, 128);
+        cfg.max_delay_frames = 5;
+        let b = book_with(cfg.clone());
+        assert_eq!(
+            b.prepare(&delayed(10), 0).err(),
+            Some(CompileError::DelayTooLong {
+                to: Endpoint::EventInput(id(3).port(0)),
+                needed: 10,
+                max: 5
+            })
+        );
+        cfg.delay_overflow = DelayOverflow::Clamp;
+        let mut b = book_with(cfg);
+        let (plan, _, _) = publish(&mut b, delayed(10), 0);
+        assert_eq!(plan.info.clamped_delays, 1);
+        assert_eq!(plan.event_edges[0].tap, 5);
+    }
+
+    #[test]
+    fn event_slots_held_by_plans_in_flight_are_busy() {
+        let mut cfg = Config::new(48_000, 128);
+        cfg.max_event_connections = 1;
+        let mut b = book_with(cfg);
+        let pair = |src: u128| {
+            let mut d = Description::new();
+            d.add(id(src), SEQ)
+                .add(id(9), SYNTH)
+                .connect_events(id(src).port(0), id(9).port(0));
+            d
+        };
+        let (p1, _, _) = publish(&mut b, pair(1), 0);
+        publish(&mut b, pair(2), 0);
+        let busy = b.prepare(&pair(3), 0).err();
+        assert_eq!(busy, Some(CompileError::EventSlotsBusy));
+        let released = b.release(&p1.refs, &p1.event_refs);
+        assert!(released.event_rings.is_empty(), "the slot had no ring");
+        publish(&mut b, pair(3), 0);
+    }
+
+    #[test]
+    fn a_released_slot_with_a_ring_is_handed_to_control() {
+        let mut b = book();
+        let (p1, _, _) = publish(&mut b, delayed(10), 0);
+        let slot = p1.event_edges[0].slot;
+        let mut d = Description::new();
+        d.add(id(1), src_lat(10));
+        publish(&mut b, d, 0);
+        let released = b.release(&p1.refs, &p1.event_refs);
+        assert_eq!(released.event_rings, vec![slot]);
     }
 }

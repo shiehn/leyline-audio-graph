@@ -1,0 +1,21 @@
+[package]
+name = "leyline-notes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A standard note event for leyline graphs, so nodes from different authors interoperate."
+categories = ["multimedia::audio", "no-std"]
+publish.workspace = true
+
+[features]
+default = ["midi1"]
+# MIDI 1.0 channel-message conversion. It adds no dependency; disable it to
+# drop the code.
+midi1 = []
+
+[dependencies]
+
+[dev-dependencies]
+leyline = { path = "../leyline" } # the example only; leyline does not depend on this crate

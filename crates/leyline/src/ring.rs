@@ -137,6 +137,20 @@ impl<T> Producer<T> {
         }
         Ok(())
     }
+
+    /// The places free for pushing.
+    ///
+    /// Only the consumer frees places, so the room can only grow until this
+    /// producer pushes again: pushes up to the room returned all succeed.
+    pub(crate) fn room(&self) -> usize {
+        let inner = &*self.inner;
+        // Only this producer stores `tail`.
+        let tail = inner.tail.load(Ordering::Relaxed);
+        // Acquire: as in `push`, the consumer's reads of the freed places
+        // happen-before any later reuse of them.
+        let head = inner.head.load(Ordering::Acquire);
+        inner.cap.saturating_sub(tail.wrapping_sub(head))
+    }
 }
 
 impl<T> Consumer<T> {
@@ -205,6 +219,20 @@ mod tests {
         assert_eq!(c.pop(), Some(3));
         assert_eq!(c.pop(), Some(4));
         assert_eq!(c.pop(), None);
+    }
+
+    #[test]
+    fn room_counts_the_free_places() {
+        let (mut p, mut c) = channel::<u32>(3);
+        assert_eq!(p.room(), 3);
+        assert!(p.push(1).is_ok());
+        assert!(p.push(2).is_ok());
+        assert_eq!(p.room(), 1);
+        assert_eq!(c.pop(), Some(1));
+        assert_eq!(p.room(), 2, "a pop frees a place");
+        assert!(p.push(3).is_ok());
+        assert!(p.push(4).is_ok());
+        assert_eq!(p.room(), 0);
     }
 
     #[test]

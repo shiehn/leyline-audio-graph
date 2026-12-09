@@ -1,5 +1,5 @@
 //! The compiled plan: immutable data the audio thread follows, plus the
-//! buffer arena it renders into.
+//! buffer arenas it renders into.
 //!
 //! **Ownership.** A plan is owned by exactly one side at a time. Control
 //! builds it and hands it over through the mailbox. Audio owns it while it
@@ -11,25 +11,35 @@
 //!   `compatible_with` without touching a plan that audio owns.
 //! - Audio only reads through the `Arc`. It never clones or drops one.
 //!
-//! **What a plan does not hold.** Node states, edge fade states and delay
-//! rings live in shared slot tables (`shared.rs`). A plan holds only their
-//! indices, so replacing a plan never moves or drops state.
+//! **What a plan does not hold.** Node states, edge fade states, event-edge
+//! slots and delay rings live in shared slot tables (`shared.rs`). A plan
+//! holds only their indices, so replacing a plan never moves or drops state.
 //!
 //! **Requests.** Changes to slots that older plans also use are carried as
-//! requests with a generation number: `EdgeStart` for edges and `LineGrow`
-//! for lines.
+//! requests with a generation number: `EdgeStart` for edges, `LineGrow` for
+//! lines and `EventRingReq` for event rings.
 //! - Audio applies a request only if its generation is newer than the one the
 //!   slot last applied.
 //! - Control can therefore repeat a request in later plans, until it knows
 //!   the request took effect.
 //! - Fresh slots are not requests: control initialises them before publish,
 //!   because no plan in flight refers to them.
+//! - A request that brings memory (a grown line, an attached event ring)
+//!   carries it. If it never applies, the memory is freed with the plan.
+//!
+//! **Events.** Each event output has a region of `max_events_per_output`
+//! items in the plan's event arena, and each event input a region of its own
+//! (see `EventInPort`). No two regions overlap. Each event input lists its
+//! feeds in merge order: the feed's position is `EventIn::feed`.
 
+use core::mem::MaybeUninit;
 use core::ops::Range;
 use std::sync::Arc;
 
+use crate::event::EventIn;
 use crate::ids::{PlanId, PortRef};
 use crate::node::Node;
+use crate::shared::EventRing;
 
 /// "No index" in the `u32` index fields.
 pub(crate) const NONE: u32 = u32::MAX;
@@ -78,11 +88,11 @@ pub struct PlanInfo {
     pub levels: u32,
     /// Nodes from the description.
     pub nodes: u32,
-    /// Mono buffers in the arena, counting the silent buffer.
+    /// Mono audio buffers in the arena, counting the silent buffer.
     pub buffers: u32,
-    /// Mono delay lines the plan uses.
+    /// Mono audio delay lines the plan uses.
     pub delay_lines: u32,
-    /// Bytes of delay-line memory in use when this plan was published,
+    /// Bytes of audio delay-line memory in use when this plan was published,
     /// counting rings still being grown.
     pub delay_bytes: u64,
     /// Nodes that kept their state from the previous plan.
@@ -91,17 +101,18 @@ pub struct PlanInfo {
     pub fresh_states: u32,
     /// Ghosts: nodes kept only to fade out.
     pub fading_nodes: u32,
-    /// Connections kept only to fade out.
+    /// Audio connections kept only to fade out.
     pub fading_connections: u32,
-    /// Ghost connections cut because keeping them would have made a cycle.
+    /// Ghost audio connections cut because keeping them would have made a
+    /// cycle.
     pub cut_connections: u32,
     /// The ghost connections that were cut, as (output port, input port).
     pub cut_edges: Vec<(PortRef, PortRef)>,
-    /// Inputs whose delay was clamped under
+    /// Audio and event inputs whose delay was clamped under
     /// [`DelayOverflow::Clamp`](crate::DelayOverflow::Clamp), and so are
     /// misaligned.
     pub clamped_delays: u32,
-    /// Delay lines that must grow, copying history on the audio thread.
+    /// Audio delay lines that must grow, copying history on the audio thread.
     pub grown_lines: u32,
     /// The most blocks any of those copies can take, counting the first block
     /// at or after the adoption point as block 1.
@@ -110,6 +121,21 @@ pub struct PlanInfo {
     /// [`Config::worst_case_growth_blocks`](crate::Config::worst_case_growth_blocks),
     /// and it is 0 when nothing grows.
     pub growth_blocks: u32,
+    /// Event connections, not counting control feeds.
+    pub event_connections: u32,
+    /// Event connections that deliver through a ring (delayed, or draining
+    /// after their delay went to 0).
+    pub ring_event_connections: u32,
+    /// Event inputs fed by control.
+    pub send_feeds: u32,
+    /// The largest lead of any node. Timeline sends should be at least this
+    /// far ahead.
+    pub max_lead: u64,
+    /// Bytes of this plan's event buffers.
+    pub event_bytes: u64,
+    /// Bytes of event delay rings in use when this plan was published,
+    /// counting rings still on their way back.
+    pub event_delay_bytes: u64,
 }
 
 /// A range into one of the plan's flat arrays.
@@ -234,6 +260,123 @@ pub(crate) struct Op {
     pub(crate) watch: Span,
     /// Whether this op is a ghost.
     pub(crate) ghost: bool,
+    /// Its event inputs.
+    pub(crate) event_inputs: u16,
+    /// Its event outputs.
+    pub(crate) event_outputs: u16,
+    /// Its parameter count in this plan, read on the control thread at
+    /// compile time. A timed change of a higher index is dropped at
+    /// adoption.
+    pub(crate) params: u16,
+    /// Its lead in this plan: heard frame `h` reaches it at processing frame
+    /// `h - lead`. A ghost keeps its last live lead.
+    pub(crate) lead: u64,
+    /// Its event inputs, in `Plan::event_ins`.
+    pub(crate) event_ins: Span,
+    /// Its event outputs, in `Plan::event_outs`.
+    pub(crate) event_outs: Span,
+}
+
+/// How an event input gets its items in a run.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EventInKind {
+    /// Nothing feeds it. Its region holds only resets.
+    Unfed,
+    /// One undelayed node feed, with no ring and no ring request. The node
+    /// reads the source's output region directly, unless resets fall in the
+    /// run, when the items are merged into the region.
+    Direct,
+    /// Everything else: the feeds are merged into the region.
+    Mixed,
+}
+
+/// One event input of one op.
+///
+/// **Its region**, in order: `max_events_per_output` items for each
+/// undelayed node feed, in feed order; `max_events_per_input` items for the
+/// waiting sources if it has any; then `1 + seek_queue_len` items for resets.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "read by event delivery")]
+pub(crate) struct EventInPort {
+    pub(crate) kind: EventInKind,
+    /// Its region in `Plan::event_arena`.
+    pub(crate) region: Span,
+    /// Its feeds, in `Plan::event_feeds`, in merge order.
+    pub(crate) feeds: Span,
+}
+
+/// One feed of an event input.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "read by event delivery and edit resets")]
+pub(crate) struct EventFeed {
+    /// The event connection, in `Plan::event_edges`, or `NONE` for control's
+    /// feed.
+    pub(crate) edge: u32,
+    /// Its event-edge slot, or `NONE` for control's feed. Two plans' feed
+    /// lists are equal exactly when these lists are.
+    pub(crate) slot: u32,
+}
+
+/// One event output of one op.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "read by event delivery")]
+pub(crate) struct EventOutPort {
+    /// Its region in `Plan::event_arena`.
+    pub(crate) region: Span,
+    /// The event connections it feeds, in `Plan::event_out_edges`.
+    pub(crate) edges: Span,
+}
+
+/// One event connection.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "read by event delivery")]
+pub(crate) struct EventEdge {
+    /// The event-edge slot: tap, last delivery frame and ring.
+    pub(crate) slot: u32,
+    /// The compensating delay this plan wants, from the adoption frame on.
+    pub(crate) tap: u32,
+    /// It delivers through the slot's ring: delayed, draining or detaching.
+    pub(crate) ring: bool,
+    /// The source output, in `Plan::event_outs`.
+    pub(crate) from: u32,
+    /// The destination input, in `Plan::event_ins`.
+    pub(crate) to: u32,
+    /// Its position among the destination's feeds.
+    pub(crate) feed: u32,
+}
+
+/// What an event ring request does.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RingKind {
+    /// Gives the slot a ring of `entries` entries, allocated by control.
+    Attach,
+    /// Takes the slot's ring out if it is empty, and hands it back.
+    Detach,
+}
+
+/// A ring request to an event-edge slot that older plans also use.
+#[derive(Debug)]
+pub(crate) struct EventRingReq<E> {
+    pub(crate) slot: u32,
+    /// Applied only if newer than the slot's last applied generation.
+    pub(crate) generation: u32,
+    pub(crate) kind: RingKind,
+    /// For `Attach`, the ring's entries: a power of two.
+    pub(crate) entries: u32,
+    /// For `Attach`, the ring, allocated on the control thread.
+    ///
+    /// Audio moves it into the slot when the request applies. If the request
+    /// never applies, the ring stays here and is freed with the plan.
+    pub(crate) ring: Option<EventRing<E>>,
+}
+
+/// Where an instance runs in a plan, for finding it by binary search.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpIndex {
+    pub(crate) slot: u32,
+    pub(crate) inc: u32,
+    /// Its op, in `Plan::ops`.
+    pub(crate) op: u32,
 }
 
 /// One application input channel, copied into a buffer at the start of each
@@ -328,7 +471,7 @@ pub(crate) struct Plan<N: Node> {
     pub(crate) tables: Box<[Arc<[N]>]>,
     /// The ops in run order: by level, then by description order.
     pub(crate) ops: Box<[Op]>,
-    /// The first op of each level. Version 1 runs them in order.
+    /// The first op of each level. They run in order.
     pub(crate) levels: Box<[u32]>,
     pub(crate) in_ports: Box<[InPort]>,
     pub(crate) out_ports: Box<[OutPort]>,
@@ -342,6 +485,26 @@ pub(crate) struct Plan<N: Node> {
     pub(crate) starts: Box<[EdgeStart]>,
     pub(crate) grows: Box<[LineGrow]>,
     pub(crate) refs: Refs,
+    /// Event inputs of every op, in run order.
+    pub(crate) event_ins: Box<[EventInPort]>,
+    /// Event outputs of every op, in run order.
+    pub(crate) event_outs: Box<[EventOutPort]>,
+    /// Event connections, in description order.
+    pub(crate) event_edges: Box<[EventEdge]>,
+    /// Feed lists, referred to by event inputs.
+    pub(crate) event_feeds: Box<[EventFeed]>,
+    /// Event connection lists, referred to by event outputs.
+    pub(crate) event_out_edges: Box<[u32]>,
+    /// Ring requests to continuing event-edge slots, with the rings that
+    /// attach requests bring.
+    pub(crate) event_rings: Box<[EventRingReq<N::Event>]>,
+    /// The event-edge slots this plan refers to, one per event connection.
+    /// Control holds one count per plan in flight on each.
+    pub(crate) event_refs: Box<[u32]>,
+    /// The ops by `(slot, incarnation)`.
+    pub(crate) op_index: Box<[OpIndex]>,
+    /// The event regions. Only initialised prefixes are ever read.
+    pub(crate) event_arena: Box<[MaybeUninit<EventIn<N::Event>>]>,
     /// The buffer that is always zero and never written.
     pub(crate) silent_buf: u32,
     pub(crate) buffer_count: u32,
@@ -402,6 +565,8 @@ impl<N: Node> Plan<N> {
     ///
     /// Application-output edges read the op's own outputs after the op has
     /// run, so they are excluded from that check.
+    ///
+    /// **Events:** see `validate_events`.
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         let count = self.buffer_count as usize;
         if self.stride == 0 {
@@ -515,6 +680,163 @@ impl<N: Node> Plan<N> {
         if self.refs.slots.windows(2).any(|w| w[0] >= w[1]) {
             return Err("slot references not sorted");
         }
+        self.validate_events()
+    }
+
+    /// Checks the event ports, connections and regions:
+    /// - every index is in range, and each event connection sits at its
+    ///   feed position in its destination's list;
+    /// - every region lies in the event arena, and no two regions overlap,
+    ///   so the regions an op writes are disjoint and none is read by the
+    ///   same op;
+    /// - a direct input reads the output of another op;
+    /// - every slot named is one the plan refers to, once;
+    /// - every attach request carries its ring, and no detach request does;
+    /// - the op index is sorted and points at the right ops.
+    fn validate_events(&self) -> Result<(), &'static str> {
+        let mut refs: Vec<u32> = self.event_refs.to_vec();
+        refs.sort_unstable();
+        if refs.windows(2).any(|w| w[0] == w[1]) {
+            return Err("an event slot is referred to twice");
+        }
+        let mut regions: Vec<(usize, usize)> = Vec::new();
+        for (i, p) in self.event_outs.iter().enumerate() {
+            let r = p.region.range();
+            regions.push((r.start, r.end));
+            let edges = self
+                .event_out_edges
+                .get(p.edges.range())
+                .ok_or("event output edges")?;
+            for &e in edges {
+                let edge = self.event_edges.get(e as usize).ok_or("event edge index")?;
+                if edge.from as usize != i {
+                    return Err("an event edge listed on the wrong output");
+                }
+            }
+        }
+        for p in self.event_ins.iter() {
+            let r = p.region.range();
+            regions.push((r.start, r.end));
+            let feeds = self.event_feeds.get(p.feeds.range()).ok_or("event feeds")?;
+            for f in feeds {
+                if f.edge != NONE && f.edge as usize >= self.event_edges.len() {
+                    return Err("event feed edge out of range");
+                }
+            }
+            match p.kind {
+                EventInKind::Unfed => {
+                    if !feeds.is_empty() {
+                        return Err("an unfed event input with feeds");
+                    }
+                }
+                EventInKind::Direct => {
+                    let [only] = feeds else {
+                        return Err("a direct event input without exactly one feed");
+                    };
+                    let e = self
+                        .event_edges
+                        .get(only.edge as usize)
+                        .ok_or("a direct event input fed by control")?;
+                    if e.ring {
+                        return Err("a direct event input through a ring");
+                    }
+                }
+                EventInKind::Mixed => {
+                    if feeds.is_empty() {
+                        return Err("a mixed event input without feeds");
+                    }
+                }
+            }
+        }
+        regions.retain(|r| r.0 < r.1);
+        regions.sort_unstable();
+        if regions.last().is_some_and(|r| r.1 > self.event_arena.len()) {
+            return Err("an event region lies outside the arena");
+        }
+        if regions.windows(2).any(|w| w[0].1 > w[1].0) {
+            return Err("event regions overlap");
+        }
+        for (j, e) in self.event_edges.iter().enumerate() {
+            if e.from as usize >= self.event_outs.len() {
+                return Err("event edge source out of range");
+            }
+            let port = self
+                .event_ins
+                .get(e.to as usize)
+                .ok_or("event edge destination out of range")?;
+            let feeds = self
+                .event_feeds
+                .get(port.feeds.range())
+                .ok_or("event feeds")?;
+            match feeds.get(e.feed as usize) {
+                Some(f) if f.edge == j as u32 && f.slot == e.slot => {}
+                _ => return Err("event edge feed position"),
+            }
+            if refs.binary_search(&e.slot).is_err() {
+                return Err("an event edge slot is not referred to");
+            }
+            if e.tap > 0 && !e.ring {
+                return Err("a delayed event edge without a ring");
+            }
+        }
+        for r in self.event_rings.iter() {
+            if refs.binary_search(&r.slot).is_err() {
+                return Err("a ring request to a slot not referred to");
+            }
+            let ring = r.ring.as_ref().map(|g| g.capacity());
+            match r.kind {
+                RingKind::Attach => {
+                    if !r.entries.is_power_of_two() {
+                        return Err("an attached ring is not a power of two");
+                    }
+                    if ring != Some(r.entries as usize) {
+                        return Err("an attach request without its ring");
+                    }
+                }
+                RingKind::Detach => {
+                    if ring.is_some() {
+                        return Err("a detach request with a ring");
+                    }
+                }
+            }
+        }
+        for op in self.ops.iter() {
+            if op.event_ins.len != u32::from(op.event_inputs)
+                || op.event_outs.len != u32::from(op.event_outputs)
+            {
+                return Err("event port counts");
+            }
+            let outs = op.event_outs.range();
+            if outs.end > self.event_outs.len() {
+                return Err("event outputs");
+            }
+            let ins = self
+                .event_ins
+                .get(op.event_ins.range())
+                .ok_or("event inputs")?;
+            for p in ins.iter().filter(|p| p.kind == EventInKind::Direct) {
+                let f = self.event_feeds[p.feeds.start as usize];
+                let e = self.event_edges[f.edge as usize];
+                if outs.contains(&(e.from as usize)) {
+                    return Err("an event region is read and written by one op");
+                }
+            }
+        }
+        if self.op_index.len() != self.ops.len() {
+            return Err("op index length");
+        }
+        let unsorted = self
+            .op_index
+            .windows(2)
+            .any(|w| (w[0].slot, w[0].inc) >= (w[1].slot, w[1].inc));
+        if unsorted {
+            return Err("op index not sorted");
+        }
+        for o in self.op_index.iter() {
+            if self.ops.get(o.op as usize).map(|op| op.slot) != Some(o.slot) {
+                return Err("op index entry");
+            }
+        }
         Ok(())
     }
 }
@@ -530,6 +852,7 @@ mod tests {
 
     impl Node for Pass {
         type State = ();
+        type Event = ();
         fn ports(&self) -> Ports<'_> {
             Ports::new(&[1], &[1])
         }
@@ -561,6 +884,12 @@ mod tests {
             clamped_delays: 0,
             grown_lines: 0,
             growth_blocks: 0,
+            event_connections: 0,
+            ring_event_connections: 0,
+            send_feeds: 0,
+            max_lead: 0,
+            event_bytes: 0,
+            event_delay_bytes: 0,
         }
     }
 
@@ -582,6 +911,12 @@ mod tests {
                 app_out: Span::EMPTY,
                 watch: Span::EMPTY,
                 ghost: false,
+                event_inputs: 0,
+                event_outputs: 0,
+                params: 0,
+                lead: 0,
+                event_ins: Span::EMPTY,
+                event_outs: Span::EMPTY,
             }]
             .into(),
             levels: vec![0].into(),
@@ -615,6 +950,20 @@ mod tests {
                 edges: Box::new([]),
                 lines: Box::new([]),
             },
+            event_ins: Box::new([]),
+            event_outs: Box::new([]),
+            event_edges: Box::new([]),
+            event_feeds: Box::new([]),
+            event_out_edges: Box::new([]),
+            event_rings: Box::new([]),
+            event_refs: Box::new([]),
+            op_index: vec![OpIndex {
+                slot: 0,
+                inc: 1,
+                op: 0,
+            }]
+            .into(),
+            event_arena: Box::new([]),
             silent_buf: 0,
             buffer_count: 3,
             stride: 4,
@@ -641,6 +990,49 @@ mod tests {
         );
         assert_eq!(plan(1, 0).validate(), Err("the silent buffer is written"));
         assert_eq!(plan(1, 3).validate(), Err("buffer index out of range"));
+    }
+
+    #[test]
+    fn event_regions_must_lie_in_the_arena() {
+        let mut p = plan(1, 2);
+        p.ops[0].event_outputs = 1;
+        p.ops[0].event_outs = Span::new(0, 1);
+        p.event_outs = vec![EventOutPort {
+            region: Span::new(0, 4),
+            edges: Span::EMPTY,
+        }]
+        .into();
+        assert_eq!(p.validate(), Err("an event region lies outside the arena"));
+        p.event_arena = Box::new([MaybeUninit::uninit(); 4]);
+        assert_eq!(p.validate(), Ok(()));
+    }
+
+    #[test]
+    fn ring_requests_must_carry_their_rings() {
+        let mut p = plan(1, 2);
+        p.event_refs = vec![5].into();
+        let attach = |ring: Option<usize>| EventRingReq {
+            slot: 5,
+            generation: 1,
+            kind: RingKind::Attach,
+            entries: 4,
+            ring: ring.map(EventRing::new),
+        };
+        p.event_rings = vec![attach(None)].into();
+        assert_eq!(p.validate(), Err("an attach request without its ring"));
+        p.event_rings = vec![attach(Some(8))].into();
+        assert_eq!(p.validate(), Err("an attach request without its ring"));
+        p.event_rings = vec![attach(Some(4))].into();
+        assert_eq!(p.validate(), Ok(()));
+        let detach = EventRingReq {
+            slot: 5,
+            generation: 2,
+            kind: RingKind::Detach,
+            entries: 4,
+            ring: Some(EventRing::new(4)),
+        };
+        p.event_rings = vec![detach].into();
+        assert_eq!(p.validate(), Err("a detach request with a ring"));
     }
 
     #[test]

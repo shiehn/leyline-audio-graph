@@ -8,14 +8,21 @@
 //! - `FadeCapacity` is refused, and a running fade is never cut short.
 //! - The delay caps: length, fixed latency, number of lines and bytes.
 //! - The plan pool.
+//! - The event caps: ports, connections, cycles through events, duplicate
+//!   control feeds, event ports that do not exist, event delays, event delay
+//!   memory and busy event-edge slots.
+//! - Sends over their caps.
 //!
 //! **Ghost-edge cuts** are visible in `PlanInfo`.
 
 mod common;
 
-use common::{Kind, TestNode, config, id, render_blocks};
+use common::{
+    EvNode, Kind, Log, SINK, TestNode, config, delayed, ev, ev_blocks, ev_config, id, render_blocks,
+};
 use leyline::{
-    Audio, CompileError, Config, ConfigError, Control, Description, Endpoint, Offline, When,
+    Audio, CompileError, Config, ConfigError, Control, Description, Endpoint, Node, Offline,
+    SendError, Time, When,
 };
 
 /// The fade length of `common::config`.
@@ -30,9 +37,13 @@ fn engine(cfg: Config) -> (Control<TestNode>, Audio<TestNode>) {
     leyline::new::<TestNode>(cfg).expect("a valid config")
 }
 
+fn ev_engine(cfg: Config) -> (Control<EvNode>, Audio<EvNode>) {
+    leyline::new::<EvNode>(cfg).expect("a valid config")
+}
+
 /// Publishes `d`, expects a refusal, checks that nothing changed and that
 /// `check` agrees, and returns the error.
-fn refused(control: &mut Control<TestNode>, d: Description<TestNode>) -> CompileError {
+fn refused<N: Node>(control: &mut Control<N>, d: Description<N>) -> CompileError {
     control.collect();
     let before = control.latest().map(|i| i.id);
     let checked = control.check(&d).err();
@@ -382,4 +393,197 @@ fn ghost_edges_that_would_close_a_cycle_are_cut_and_reported() {
     let out = render_blocks(&mut audio, 16, 4, 1);
     assert!(out[0].iter().all(|s| s.is_finite()));
     assert_eq!(&out[0][F..], &[0.5; 64 - F][..], "the new route settles");
+}
+
+// ===== event caps =====
+
+#[test]
+fn event_descriptions_over_their_caps_are_refused_and_change_nothing() {
+    let mut cfg = ev_config(16);
+    cfg.max_event_ports_per_node = 1;
+    cfg.max_event_connections = 2;
+    let (mut control, mut audio) = ev_engine(cfg);
+    let log = Log::new(64);
+    let (a, b) = (id(1), id(2));
+    let mut good = Description::new();
+    good.add(a, EvNode::relay())
+        .add(b, EvNode::sink(&log))
+        .connect_sends(a.port(0))
+        .connect_events(a.port(0), b.port(0))
+        .connect_output(b.port(0), 0);
+    control.publish(good, When::Asap).expect("compiles");
+    ev_blocks(&mut audio, 16, 1);
+
+    let mut d = Description::new();
+    d.add(a, EvNode::relay().with_event_ports(2, 1));
+    assert_eq!(refused(&mut control, d), CompileError::TooManyEventPorts(a));
+
+    let mut d = Description::new();
+    d.add(a, EvNode::relay())
+        .add(b, EvNode::relay())
+        .connect_sends(a.port(0))
+        .connect_sends(b.port(0))
+        .connect_events(a.port(0), b.port(0));
+    assert_eq!(
+        refused(&mut control, d),
+        CompileError::TooManyEventConnections { count: 3, cap: 2 }
+    );
+
+    let mut d = Description::new();
+    d.add(a, EvNode::relay())
+        .add(b, EvNode::relay())
+        .connect_events(a.port(0), b.port(0))
+        .connect_events(b.port(0), a.port(0));
+    assert_eq!(refused(&mut control, d), CompileError::Cycle(vec![a, b]));
+
+    let mut d = Description::new();
+    d.add(a, EvNode::fx(0).with_event_ports(1, 1))
+        .add(b, EvNode::fx(0).with_event_ports(1, 1))
+        .connect(a.port(0), b.port(0))
+        .connect_events(b.port(0), a.port(0));
+    assert_eq!(
+        refused(&mut control, d),
+        CompileError::Cycle(vec![a, b]),
+        "a cycle through audio and events"
+    );
+
+    let mut d = Description::new();
+    d.add(a, EvNode::relay())
+        .connect_sends(a.port(0))
+        .connect_sends(a.port(0));
+    assert_eq!(
+        refused(&mut control, d),
+        CompileError::DuplicateSendFeed(a.port(0))
+    );
+
+    let mut d = Description::new();
+    d.add(a, EvNode::relay())
+        .add(b, EvNode::sink(&log))
+        .connect_events(b.port(0), a.port(0));
+    assert_eq!(
+        refused(&mut control, d),
+        CompileError::NoSuchPort(Endpoint::EventOutput(b.port(0)))
+    );
+
+    let mut d = Description::new();
+    d.add(a, EvNode::relay())
+        .add(b, EvNode::sink(&log))
+        .connect_events(a.port(0), b.port(1));
+    assert_eq!(
+        refused(&mut control, d),
+        CompileError::NoSuchPort(Endpoint::EventInput(b.port(1)))
+    );
+
+    let mut d = Description::new();
+    d.add(a, EvNode::relay()).connect_sends(a.port(1));
+    assert_eq!(
+        refused(&mut control, d),
+        CompileError::NoSuchPort(Endpoint::SendFeed(a.port(1)))
+    );
+
+    let mut d = Description::new();
+    d.add(a, EvNode::relay())
+        .connect_events(a.port(0), id(9).port(0));
+    assert_eq!(refused(&mut control, d), CompileError::UnknownNode(id(9)));
+
+    // The running plan still delivers: sent at 20 after one block of 16.
+    control.send(a, 0, 7, Time::Processing(20)).expect("queued");
+    ev_blocks(&mut audio, 16, 1);
+    assert_eq!(log.take(), vec![ev(20, 7)]);
+}
+
+#[test]
+fn event_delays_over_their_caps_are_refused() {
+    let log = Log::new(16);
+    let mut cfg = ev_config(16);
+    cfg.max_delay_frames = 5;
+    let (mut control, _audio) = ev_engine(cfg);
+    // t(sink) = 10 from the source, so the event connection needs 10 > 5.
+    assert_eq!(
+        refused(&mut control, delayed(10, EvNode::relay(), &log, true)),
+        CompileError::DelayTooLong {
+            to: Endpoint::EventInput(id(SINK).port(0)),
+            needed: 10,
+            max: 5,
+        }
+    );
+
+    let mut cfg = ev_config(16);
+    cfg.max_event_delay_bytes = 1_000;
+    // 256 entries of 8 + 8 bytes (a 4-byte event padded to 8).
+    let ring = cfg.event_ring_bytes(core::mem::size_of::<u32>());
+    assert_eq!(ring, 4_096);
+    let (mut control, _audio) = ev_engine(cfg);
+    assert_eq!(
+        refused(&mut control, delayed(10, EvNode::relay(), &log, true)),
+        CompileError::EventDelayMemory {
+            needed: ring,
+            max: 1_000
+        }
+    );
+    let info = control
+        .publish(delayed(10, EvNode::relay(), &log, false), When::Asap)
+        .expect("no event connection, no ring");
+    assert_eq!(info.event_delay_bytes, 0);
+}
+
+#[test]
+fn event_slots_held_by_plans_in_flight_are_busy() {
+    let log = Log::new(16);
+    let mut cfg = ev_config(16);
+    cfg.max_event_connections = 1;
+    let (mut control, mut audio) = ev_engine(cfg);
+    let pair = |src: u128| {
+        let mut d = Description::new();
+        d.add(id(src), EvNode::relay())
+            .add(id(9), EvNode::sink(&log))
+            .connect_events(id(src).port(0), id(9).port(0))
+            .connect_output(id(9).port(0), 0);
+        d
+    };
+    control.publish(pair(1), When::Asap).expect("compiles");
+    ev_blocks(&mut audio, 16, 1);
+    control
+        .publish(pair(2), When::AtFrame(1 << 40))
+        .expect("compiles");
+    // The runner holds both plans: each holds one of the two slots.
+    ev_blocks(&mut audio, 16, 1);
+    assert_eq!(refused(&mut control, pair(3)), CompileError::EventSlotsBusy);
+}
+
+#[test]
+fn sends_over_their_caps_are_refused_and_counted() {
+    let log = Log::new(16);
+    let mut cfg = ev_config(16);
+    cfg.timed_send_capacity = 2;
+    cfg.send_queue_len = 3;
+    let (mut control, _audio) = ev_engine(cfg);
+    let (a, b) = (id(1), id(2));
+    let mut d = Description::new();
+    d.add(a, EvNode::relay())
+        .add(b, EvNode::sink(&log))
+        .connect_events(a.port(0), b.port(0))
+        .connect_sends(b.port(0))
+        .connect_output(b.port(0), 0);
+    control.publish(d, When::Asap).expect("compiles");
+    assert_eq!(
+        control.send(a, 0, 1, Time::Now),
+        Err(SendError::NotFed { node: a, port: 0 })
+    );
+    assert_eq!(
+        control.send(b, 1, 1, Time::Now),
+        Err(SendError::NoSuchEventPort { node: b, port: 1 })
+    );
+    assert_eq!(
+        control.send(b, 0, 1, Time::NowPlus(16)),
+        Err(SendError::OffsetOutOfRange(16))
+    );
+    assert_eq!(control.send(b, 0, 1, Time::Now), Ok(()));
+    assert_eq!(control.send(b, 0, 2, Time::Now), Ok(()));
+    assert_eq!(control.send(b, 0, 3, Time::Now), Err(SendError::RoomFull));
+    let r = leyline::Retract::all(Time::Processing(0));
+    assert_eq!(control.retract(r), Ok(()), "a retraction takes no credit");
+    assert_eq!(control.retract(r), Err(SendError::QueueFull));
+    let s = control.status();
+    assert_eq!((s.room_full, s.queue_full), (1, 1));
 }

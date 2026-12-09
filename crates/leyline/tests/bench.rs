@@ -39,6 +39,7 @@ struct Noop {
 
 impl Node for Noop {
     type State = ();
+    type Event = ();
 
     fn ports(&self) -> Ports<'_> {
         if self.source {

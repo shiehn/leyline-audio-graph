@@ -1,5 +1,5 @@
-//! What a node sees while it processes one run: frames, inputs, outputs and
-//! parameters.
+//! What a node sees while it processes one run: frames, audio and event
+//! ports, and parameters.
 //!
 //! **Buffers**
 //! - All audio buffers live in one arena per plan. Each buffer is mono and
@@ -18,18 +18,53 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 
 use crate::config::Env;
+use crate::event::{EventInputs, EventOutputs};
 use crate::ids::ParamIndex;
 use crate::plan::{InKind, InPort, OutPort};
+use crate::time::Change;
 
 /// A parameter change inside the current run.
+///
+/// **Changed in version 2:** `value` is replaced by `change`, and `late` and
+/// `deferred` are added.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ParamEvent {
-    /// The frame within the run from which the new value holds.
+    /// The frame within the run at which the change starts.
     pub frame: u32,
     /// The parameter.
     pub index: ParamIndex,
-    /// The new value.
-    pub value: f64,
+    /// A step, or a ramp with its target and length.
+    pub change: Change,
+    /// Its frame had passed when it could first be delivered. It sits at
+    /// frame 0 and is counted.
+    pub late: bool,
+    /// It was due in an earlier run but did not fit that run's room. It sits
+    /// at frame 0 and is counted.
+    pub deferred: bool,
+}
+
+/// A parameter's last change, as the engine records it.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ParamValue {
+    /// The step value or ramp target of the last change.
+    pub target: f64,
+    /// The last change's ramp length, 0 for a step.
+    pub ramp_frames: u32,
+    /// The engine frame at which the last change started. With
+    /// [`Process::frame`], a node can resume a ramp across runs.
+    pub since: u64,
+}
+
+/// Everything a node can touch in one run, borrowed at once.
+pub struct Parts<'a, E: Copy + 'static> {
+    /// Audio inputs.
+    pub inputs: Inputs<'a>,
+    /// Audio outputs.
+    pub outputs: Outputs<'a>,
+    /// Event inputs.
+    pub events_in: EventInputs<'a, E>,
+    /// Event outputs.
+    pub events_out: EventOutputs<'a, E>,
 }
 
 /// A view of a plan's buffer arena, handing out slices by buffer index.
@@ -117,7 +152,7 @@ impl<'a> Arena<'a> {
 }
 
 /// The parts from which the runner builds a [`Process`].
-pub(crate) struct ProcessParts<'a> {
+pub(crate) struct ProcessParts<'a, E> {
     /// Frames in this run.
     pub(crate) frames: usize,
     /// The engine frame of the run's first sample.
@@ -132,22 +167,36 @@ pub(crate) struct ProcessParts<'a> {
     pub(crate) outputs: &'a [OutPort],
     /// The plan's buffer index lists.
     pub(crate) bufs: &'a [u32],
-    /// Parameter values at the start of the run.
+    /// Parameter targets at the start of the run.
     pub(crate) params: &'a [f64],
+    /// Parameter ramp lengths at the start of the run.
+    pub(crate) ramps: &'a [u32],
+    /// The engine frames at which the parameters' last changes started.
+    pub(crate) since: &'a [u64],
     /// Parameter changes inside the run, sorted by frame, then arrival.
     pub(crate) events: &'a [ParamEvent],
+    /// The node's lead in the running plan.
+    pub(crate) lead: u64,
+    /// The node's event inputs.
+    pub(crate) events_in: EventInputs<'a, E>,
+    /// The node's event outputs.
+    pub(crate) events_out: EventOutputs<'a, E>,
 }
 
 /// What a node sees while it processes one run.
 ///
 /// It is passed to [`Node::process`](crate::Node::process).
 ///
+/// **Changed in version 2:** it is generic over the event type, which
+/// defaults to `()`. A version 1 node with `type Event = ();` keeps writing
+/// `&mut Process<'_>`.
+///
 /// **Inputs**
 /// - An unconnected input reads silence.
 /// - An input with several connections reads their sum.
 ///
 /// **Outputs** must be written completely.
-pub struct Process<'a> {
+pub struct Process<'a, E: Copy + 'static = ()> {
     frames: usize,
     frame: u64,
     env: &'a Env,
@@ -156,10 +205,15 @@ pub struct Process<'a> {
     outputs: &'a [OutPort],
     bufs: &'a [u32],
     params: &'a [f64],
+    ramps: &'a [u32],
+    since: &'a [u64],
     events: &'a [ParamEvent],
+    lead: u64,
+    events_in: EventInputs<'a, E>,
+    events_out: EventOutputs<'a, E>,
 }
 
-impl<'a> Process<'a> {
+impl<'a, E: Copy + 'static> Process<'a, E> {
     /// Builds the view for one node.
     ///
     /// # Safety
@@ -172,7 +226,7 @@ impl<'a> Process<'a> {
     /// Also, no other code may access any buffer listed by `outputs`, or
     /// write any buffer listed by `inputs`. `Plan::validate` checks the first
     /// two conditions for every op. The runner ensures the last.
-    pub(crate) unsafe fn from_parts(parts: ProcessParts<'a>) -> Self {
+    pub(crate) unsafe fn from_parts(parts: ProcessParts<'a, E>) -> Self {
         Process {
             frames: parts.frames,
             frame: parts.frame,
@@ -182,7 +236,12 @@ impl<'a> Process<'a> {
             outputs: parts.outputs,
             bufs: parts.bufs,
             params: parts.params,
+            ramps: parts.ramps,
+            since: parts.since,
             events: parts.events,
+            lead: parts.lead,
+            events_in: parts.events_in,
+            events_out: parts.events_out,
         }
     }
 
@@ -211,7 +270,7 @@ impl<'a> Process<'a> {
         self.env
     }
 
-    /// The input ports, for reading.
+    /// The audio input ports, for reading.
     #[inline]
     #[must_use]
     pub fn inputs(&self) -> Inputs<'_> {
@@ -223,7 +282,7 @@ impl<'a> Process<'a> {
         }
     }
 
-    /// The output ports, for writing.
+    /// The audio output ports, for writing.
     #[inline]
     pub fn outputs(&mut self) -> Outputs<'_> {
         Outputs {
@@ -234,7 +293,7 @@ impl<'a> Process<'a> {
         }
     }
 
-    /// The inputs and the outputs at once, to read one while writing the
+    /// The audio inputs and outputs at once, to read one while writing the
     /// other.
     #[inline]
     pub fn split(&mut self) -> (Inputs<'_>, Outputs<'_>) {
@@ -253,7 +312,27 @@ impl<'a> Process<'a> {
         (inputs, outputs)
     }
 
-    /// The value of parameter `index` at the start of this run.
+    /// Audio and event ports at once, to read some while writing others.
+    pub fn parts(&mut self) -> Parts<'_, E> {
+        Parts {
+            inputs: Inputs {
+                arena: self.arena,
+                ports: self.inputs,
+                bufs: self.bufs,
+                frames: self.frames,
+            },
+            outputs: Outputs {
+                arena: self.arena,
+                ports: self.outputs,
+                bufs: self.bufs,
+                frames: self.frames,
+            },
+            events_in: self.events_in,
+            events_out: self.events_out.reborrow(),
+        }
+    }
+
+    /// Parameter `index`'s target at the start of this run.
     ///
     /// For an index at or above [`Node::param_count`](crate::Node::param_count),
     /// it returns 0.
@@ -263,26 +342,61 @@ impl<'a> Process<'a> {
         self.params.get(usize::from(index)).copied().unwrap_or(0.0)
     }
 
-    /// Every parameter's value at the start of this run, by index.
+    /// Every parameter's target at the start of this run, by index.
     #[inline]
     #[must_use]
     pub fn params(&self) -> &[f64] {
         self.params
     }
 
-    /// The parameter changes inside this run, sorted by frame, then by
-    /// arrival.
+    /// Parameter `index`'s last change before this run. Past
+    /// [`Node::param_count`](crate::Node::param_count), every field is 0.
+    #[must_use]
+    pub fn param_value(&self, index: ParamIndex) -> ParamValue {
+        let i = usize::from(index);
+        ParamValue {
+            target: self.params.get(i).copied().unwrap_or(0.0),
+            ramp_frames: self.ramps.get(i).copied().unwrap_or(0),
+            since: self.since.get(i).copied().unwrap_or(0),
+        }
+    }
+
+    /// The parameter changes inside this run, sorted by frame, then by send
+    /// order.
     ///
-    /// Smoothing is up to the node. After the run, each parameter keeps the
-    /// value of its last event.
+    /// Smoothing is up to the node. After the run, each parameter records its
+    /// last change.
     #[inline]
     #[must_use]
     pub fn param_events(&self) -> &[ParamEvent] {
         self.events
     }
+
+    /// The node's lead in the running plan.
+    ///
+    /// `frame() + lead()` is the heard frame of this run's first sample. The
+    /// lead is 0 for a node that reaches no output.
+    #[inline]
+    #[must_use]
+    pub fn lead(&self) -> u64 {
+        self.lead
+    }
+
+    /// The event inputs.
+    #[inline]
+    #[must_use]
+    pub fn events_in(&self) -> EventInputs<'_, E> {
+        self.events_in
+    }
+
+    /// The event outputs.
+    #[inline]
+    pub fn events_out(&mut self) -> EventOutputs<'_, E> {
+        self.events_out.reborrow()
+    }
 }
 
-/// A node's input ports.
+/// A node's audio input ports.
 #[derive(Copy, Clone)]
 pub struct Inputs<'a> {
     arena: Arena<'a>,
@@ -331,7 +445,7 @@ impl<'a> Inputs<'a> {
     }
 }
 
-/// One input port.
+/// One audio input port.
 #[derive(Copy, Clone)]
 pub struct Input<'a> {
     arena: Arena<'a>,
@@ -373,7 +487,7 @@ impl<'a> Input<'a> {
     }
 }
 
-/// A node's output ports.
+/// A node's audio output ports.
 pub struct Outputs<'a> {
     arena: Arena<'a>,
     ports: &'a [OutPort],
@@ -423,7 +537,7 @@ impl<'a> Outputs<'a> {
     }
 }
 
-/// One output port.
+/// One audio output port.
 pub struct Output<'a> {
     arena: Arena<'a>,
     bufs: &'a [u32],
@@ -494,7 +608,9 @@ impl<'a> Output<'a> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+    use crate::event::{EventIn, Incoming, OutCursor, PushError, PushTally};
     use crate::plan::{NONE, Span};
+    use core::mem::MaybeUninit;
 
     fn env() -> Env {
         Env {
@@ -531,14 +647,32 @@ mod tests {
         }];
         let bufs = [0_u32, 3, 1, 2];
         let params = [0.5_f64];
+        let ramps = [64_u32];
+        let since = [7_u64];
         let events = [ParamEvent {
             frame: 1,
             index: 0,
-            value: 0.25,
+            change: Change::Step(0.25),
+            late: false,
+            deferred: false,
         }];
+        let items = [EventIn {
+            frame: 2,
+            late: false,
+            deferred: false,
+            feed: 0,
+            kind: Incoming::Event(()),
+        }];
+        let in_ports: [&[EventIn<()>]; 1] = [&items];
+        let fed = [true];
+        let mut tally = PushTally::default();
+        let mut no_items: [MaybeUninit<EventIn<()>>; 0] = [];
+        let mut no_ports: [OutCursor; 0] = [];
         {
             let arena = Arena::new(&mut memory, 4);
             assert_eq!(arena.count(), 4);
+            let events_in = EventInputs::new(2, &in_ports, &fed);
+            let events_out = EventOutputs::new(1, &mut no_items, &mut no_ports, 3, &mut tally);
             // SAFETY: the output buffers 1 and 2 are distinct and are not
             // read as inputs (0 and 3), and nothing else touches `memory`
             // while `cx` lives.
@@ -552,14 +686,28 @@ mod tests {
                     outputs: &outs,
                     bufs: &bufs,
                     params: &params,
+                    ramps: &ramps,
+                    since: &since,
                     events: &events,
+                    lead: 0,
+                    events_in,
+                    events_out,
                 })
             };
             assert_eq!(cx.frames(), 3);
             assert_eq!(cx.frame(), 10);
             assert_eq!(cx.param(0), 0.5);
             assert_eq!(cx.param(9), 0.0);
+            let v = cx.param_value(0);
+            assert_eq!((v.target, v.ramp_frames, v.since), (0.5, 64, 7));
+            assert_eq!(cx.param_value(9).target, 0.0);
             assert_eq!(cx.param_events().len(), 1);
+            assert_eq!(cx.lead(), 0);
+            assert_eq!(cx.events_in().len(), 2);
+            assert_eq!(cx.events_in().port(0).len(), 1);
+            assert!(cx.events_in().is_unfed(1));
+            assert_eq!(cx.events_out().len(), 1);
+            assert_eq!(cx.events_out().port(0).push(0, ()), Err(PushError::Full));
             let gain = cx.param(0) as f32;
             let (inputs, mut outputs) = cx.split();
             assert_eq!(inputs.len(), 2);
@@ -578,6 +726,7 @@ mod tests {
             let collected: usize = inputs.iter().map(|i| i.channels()).sum();
             assert_eq!(collected, 2);
         }
+        assert_eq!(tally.full, 1, "the refused push was counted");
         assert_eq!(&memory[4..8], &[0.5, 1.0, 1.5, 0.0], "frame 4 untouched");
         assert_eq!(&memory[8..12], &[-1.0, -2.0, -3.0, 0.0]);
         assert_eq!(&memory[12..16], &[0.0; 4], "silent buffer untouched");
@@ -600,8 +749,12 @@ mod tests {
             },
         ];
         let bufs = [0_u32, 1, 2];
+        let mut tally = PushTally::default();
+        let mut no_items: [MaybeUninit<EventIn<()>>; 0] = [];
+        let mut no_ports: [OutCursor; 0] = [];
         {
             let arena = Arena::new(&mut memory, 4);
+            let events_out = EventOutputs::new(0, &mut no_items, &mut no_ports, 4, &mut tally);
             // SAFETY: the output buffers 0, 1 and 2 are distinct, there are
             // no inputs, and nothing else touches `memory` while `cx` lives.
             let mut cx = unsafe {
@@ -614,18 +767,24 @@ mod tests {
                     outputs: &outs,
                     bufs: &bufs,
                     params: &[],
+                    ramps: &[],
+                    since: &[],
                     events: &[],
+                    lead: 0,
+                    events_in: EventInputs::new(0, &[], &[]),
+                    events_out,
                 })
             };
-            let mut outputs = cx.outputs();
-            let mut ports: Vec<Output<'_>> = outputs.iter_mut().collect();
+            let mut parts = cx.parts();
+            assert!(parts.events_in.is_empty() && parts.events_out.is_empty());
+            let mut ports: Vec<Output<'_>> = parts.outputs.iter_mut().collect();
             for (n, port) in ports.iter_mut().enumerate() {
                 for (c, ch) in port.iter_mut().enumerate() {
                     ch.fill((10 * n + c) as f32);
                 }
             }
             drop(ports);
-            outputs.port(0).fill(-1.0);
+            parts.outputs.port(0).fill(-1.0);
         }
         assert_eq!(&memory[0..4], &[-1.0; 4]);
         assert_eq!(&memory[4..8], &[10.0; 4]);

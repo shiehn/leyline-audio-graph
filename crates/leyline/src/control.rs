@@ -1,12 +1,30 @@
-//! The control half: compiling and publishing plans, parameter changes,
-//! collecting what the audio thread returns, and taking ownership after the
-//! device stops.
+//! The control half: compiling and publishing plans, timed sends, parameter
+//! changes, retractions and seeks, collecting what the audio thread returns,
+//! and taking ownership after the device stops.
 //!
 //! # Threads
 //!
 //! [`Control`] is `Send` but not `Sync`. It may move between threads, but
-//! only one thread uses it at a time. Node states are created and dropped
-//! only here.
+//! only one thread uses it at a time. Node states and event delay rings are
+//! created and dropped only here.
+//!
+//! # Sends
+//!
+//! Every send, parameter change, retraction and seek goes onto one message
+//! ring to the audio thread (`params.rs`), so they keep their order by
+//! construction:
+//! - an event send or a parameter change takes a credit first, one per entry
+//!   of the audio-side store; with none left it is refused with
+//!   [`SendError::RoomFull`];
+//! - a reset marker takes a seek credit; with none left it is refused with
+//!   [`SendError::RoomFull`];
+//! - a retraction takes no credit;
+//! - a full ring refuses with [`SendError::QueueFull`], and the credit is
+//!   given back.
+//!
+//! Each refusal at the ring or the room is counted in [`Status`]. A send
+//! names an identity, resolved at the call to an instance of the latest
+//! published plan, and carries that plan's id.
 //!
 //! # Freeing, and the access rules
 //!
@@ -14,9 +32,16 @@
 //! ring and is freed here. Each access to a shared cell cites a rule of
 //! `shared.rs`:
 //! - **R2**: control may touch slots that no plan in flight refers to. This
-//!   covers fresh slots before publishing, and released slots.
+//!   covers fresh slots before publishing, and released slots, including
+//!   event-edge slots and their rings.
 //! - **R3**: control may touch the state cell of a ghost whose `GhostDone`
 //!   it has popped.
+//!
+//! **Event rings** are freed here in three cases: a released event-edge slot
+//! still holds one, a ring comes back through the return ring, or a plan
+//! carrying an attach request that never applied is freed. Each frees its
+//! bytes from `Status::event_delay_bytes` and counts in
+//! `Collected::event_rings_freed`.
 //!
 //! The runner itself is touched only through `Engine::with_runner`, while
 //! control holds the ownership word.
@@ -26,24 +51,135 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use crate::audio::{Audio, Io, Processed};
-use crate::compile::{Book, Init, Record, Released};
+use crate::compile::{Book, Init, Record, Released, Target};
 use crate::config::Config;
 use crate::desc::Description;
-use crate::error::{CompileError, ConfigError, ParamError, PublishError, TakeError};
+use crate::error::{CompileError, ConfigError, PublishError, SendError, TakeError};
 use crate::ids::{NodeId, ParamIndex, PlanId};
 use crate::node::Node;
+use crate::params::{Body, Instance, Msg, Retraction, Sender, Timed, message_channel};
+use crate::plan::{Plan, PlanInfo, When};
+use crate::ring::Consumer;
+use crate::runner::{Engine, Runner};
+use crate::shared::{Core, EventRing, Report, return_channel};
+use crate::sync::Arc;
+use crate::time::{Change, Time};
 
 /// Mutant: drop the states of removed nodes at publish, before the plan that
 /// still runs them has come back.
 const MUTANT_FREE_BEFORE_POP: bool = cfg!(leyline_mutant = "free_before_pop");
 /// Mutant: drop every state a returned plan refers to, ignoring the counts.
 const MUTANT_DROP_STATE_ON_RETIRE: bool = cfg!(leyline_mutant = "drop_state_on_retire");
-use crate::params::{Msg, Sender, param_channel};
-use crate::plan::{Plan, PlanInfo, When};
-use crate::ring::Consumer;
-use crate::runner::{Engine, Runner};
-use crate::shared::{Core, Report, return_channel};
-use crate::sync::Arc;
+
+/// What to take back with [`Control::retract`].
+///
+/// ```
+/// # use leyline::{NodeId, Retract, Time};
+/// let seek = Retract::all(Time::Heard(96_000));
+/// let automation = Retract::node(NodeId(7), Time::Heard(48_000)).params_only();
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Retract {
+    /// The node whose instance is targeted, or `None` for every node.
+    node: Option<NodeId>,
+    /// The first time taken back.
+    from: Time,
+    /// Whether events are taken back.
+    events: bool,
+    /// Whether parameter changes are taken back.
+    params: bool,
+}
+
+impl Retract {
+    /// Everything sent to every node, from `from` on.
+    #[must_use]
+    pub const fn all(from: Time) -> Self {
+        Retract {
+            node: None,
+            from,
+            events: true,
+            params: true,
+        }
+    }
+
+    /// Everything sent to the instance `node` names now, from `from` on.
+    #[must_use]
+    pub const fn node(node: NodeId, from: Time) -> Self {
+        Retract {
+            node: Some(node),
+            from,
+            events: true,
+            params: true,
+        }
+    }
+
+    /// Only events.
+    #[must_use]
+    pub const fn events_only(self) -> Self {
+        Retract {
+            events: true,
+            params: false,
+            ..self
+        }
+    }
+
+    /// Only parameter changes.
+    #[must_use]
+    pub const fn params_only(self) -> Self {
+        Retract {
+            events: false,
+            params: true,
+            ..self
+        }
+    }
+}
+
+/// Delivery counters, all since creation.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeliveryStats {
+    /// Events delivered after their frame, flagged `late`.
+    pub events_late: u64,
+    /// Parameter changes delivered after their frame, flagged `late`.
+    pub params_late: u64,
+    /// Events moved to a later run because an input's room was full, flagged
+    /// `deferred`. These are not counted as late.
+    pub events_deferred: u64,
+    /// Parameter changes moved to a later run for the same reason.
+    pub params_deferred: u64,
+    /// Events taken back by [`Control::retract`]. These are not losses.
+    pub events_retracted: u64,
+    /// Parameter changes taken back. These are not losses.
+    pub params_retracted: u64,
+    /// Sent events whose instance left or became a ghost, or whose port lost
+    /// its control feed, before delivery.
+    pub events_dropped_gone: u64,
+    /// Parameter changes whose instance left, or whose index vanished, before
+    /// delivery.
+    pub params_dropped_gone: u64,
+    /// Events still on their way through an event connection when an edit
+    /// removed it.
+    pub events_cut_by_edit: u64,
+    /// Events held behind earlier events of their connection after its delay
+    /// shrank.
+    pub events_held_for_order: u64,
+    /// Resets delivered, for edits and seeks.
+    pub resets: u64,
+}
+
+/// Counters of refused pushes, all since creation.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PushStats {
+    /// [`PushError::Full`](crate::PushError::Full).
+    pub full: u64,
+    /// [`PushError::DelayFull`](crate::PushError::DelayFull).
+    pub delay_full: u64,
+    /// [`PushError::OutOfOrder`](crate::PushError::OutOfOrder).
+    pub out_of_order: u64,
+    /// [`PushError::OutOfRun`](crate::PushError::OutOfRun).
+    pub out_of_run: u64,
+}
 
 /// A snapshot of the engine's state and counters, from
 /// [`Control::status`].
@@ -60,24 +196,27 @@ pub struct Status {
     pub late_adoptions: u64,
     /// The total lateness of those adoptions, in frames.
     pub late_frames: u64,
-    /// Parameter changes whose node had left the graph before they could
-    /// apply.
-    pub params_dropped: u64,
     /// Callbacks that found control in charge and wrote silence.
     pub silent_callbacks: u64,
-    /// [`Control::set_param`] calls refused because the queue was full.
+    /// Messages of every kind refused because the queue was full.
     pub queue_full: u64,
-    /// [`Control::set_param`] calls refused because the hold list, for
-    /// changes that wait for a plan, was full.
-    pub hold_full: u64,
+    /// Sends and parameter changes refused because the room for timed sends
+    /// was full, and seeks refused because the seek queue was full.
+    pub room_full: u64,
     /// Plans published and not yet freed.
     pub plans_in_flight: u32,
-    /// Bytes of delay-line memory that currently exist.
+    /// Bytes of audio delay-line memory that currently exist.
     pub delay_bytes: u64,
+    /// Bytes of event delay rings that exist.
+    pub event_delay_bytes: u64,
     /// Reports the audio thread could not return because the return ring was
     /// full. Their memory was leaked rather than freed on the audio thread.
     /// This is always 0 unless there is a bug.
     pub return_overflow: u64,
+    /// Delivery counters.
+    pub delivery: DeliveryStats,
+    /// Refused pushes.
+    pub pushes: PushStats,
 }
 
 /// What [`Control::collect`] freed since the previous call.
@@ -91,8 +230,10 @@ pub struct Collected {
     pub plans_freed: u32,
     /// Node states dropped.
     pub states_dropped: u32,
-    /// Delay rings freed.
+    /// Audio delay rings freed.
     pub rings_freed: u32,
+    /// Event delay rings freed.
+    pub event_rings_freed: u32,
     /// The last adoption reported: the plan, and the engine frame at which it
     /// took over.
     pub last_adopted: Option<(PlanId, u64)>,
@@ -101,7 +242,8 @@ pub struct Collected {
 /// The control half of an engine.
 ///
 /// - Build a [`Description`] and [`publish`](Control::publish) it.
-/// - Change parameters with [`set_param`](Control::set_param).
+/// - Change parameters with [`set_param`](Control::set_param), and send
+///   events with [`send`](Control::send).
 /// - Call [`collect`](Control::collect) regularly, for example once per UI
 ///   frame, to free what the audio thread has returned.
 ///
@@ -117,12 +259,9 @@ pub struct Control<N: Node> {
     engine: Arc<Engine<N>>,
     book: Book<N>,
     reports: Consumer<Report<N>>,
-    params: Sender,
+    sender: Sender<N::Event>,
     /// Plans published and not yet adopted, displaced or returned.
     records: Vec<Record>,
-    /// For each state slot, the plan in which its current incarnation was
-    /// born.
-    born: Box<[u64]>,
     /// Plans published and not yet freed.
     in_flight: usize,
     latest: Option<PlanInfo>,
@@ -137,7 +276,7 @@ pub(crate) fn create<N: Node>(config: Config) -> Result<(Control<N>, Audio<N>), 
     config.validate()?;
     let core = Core::<N>::new(&config);
     let (reporter, reports) = return_channel::<N>(&config);
-    let (sender, pipeline) = param_channel(&config);
+    let (sender, pipeline) = message_channel::<N::Event>(&config);
     let runner = Runner::new(&config, reporter, pipeline);
     let engine = Arc::new(Engine::new(core, runner));
     let audio = Audio::new(engine.clone());
@@ -145,9 +284,8 @@ pub(crate) fn create<N: Node>(config: Config) -> Result<(Control<N>, Audio<N>), 
         engine,
         book: Book::new(&config),
         reports,
-        params: sender,
+        sender,
         records: Vec::new(),
-        born: vec![0_u64; config.slot_capacity()].into_boxed_slice(),
         in_flight: 0,
         latest: None,
         unreported: Collected::default(),
@@ -162,6 +300,19 @@ fn free_ring<N: Node>(book: &mut Book<N>, tally: &mut Collected, ring: Box<[f32]
         book.ring_freed(ring.len());
         tally.rings_freed += 1;
     }
+    drop(ring);
+}
+
+/// Frees an event ring of `bytes` bytes on the control thread, and accounts
+/// for it.
+fn free_event_ring<N: Node>(
+    book: &mut Book<N>,
+    tally: &mut Collected,
+    ring: EventRing<N::Event>,
+    bytes: u64,
+) {
+    book.event_ring_freed(bytes);
+    tally.event_rings_freed += 1;
     drop(ring);
 }
 
@@ -258,7 +409,7 @@ impl<N: Node> Control<N> {
             .into_iter()
             .filter(|s| plan.refs.slots.iter().all(|r| r.slot != *s))
             .collect();
-        self.init_slots(&plan, init, states);
+        self.init_slots(init, states);
         self.records.push(record);
         self.in_flight += 1;
         self.latest = Some(info.clone());
@@ -276,27 +427,33 @@ impl<N: Node> Control<N> {
         Ok(info)
     }
 
+    /// The bytes of one event delay ring, as the book counts them.
+    fn event_ring_bytes(&self) -> u64 {
+        let size = core::mem::size_of::<N::Event>();
+        self.engine.core.config.event_ring_bytes(size)
+    }
+
     /// Initialises the fresh slots of a committed, not yet published plan.
     ///
     /// `states` holds the states already made for `init.states`, in the same
     /// order.
-    fn init_slots(&mut self, plan: &Plan<N>, init: Init, states: Vec<N::State>) {
+    fn init_slots(&mut self, init: Init, states: Vec<N::State>) {
         debug_assert_eq!(init.states.len(), states.len());
+        let ring_bytes = self.event_ring_bytes();
         let core = &self.engine.core;
         for (fs, state) in init.states.iter().zip(states) {
             // SAFETY: R2. `commit` took `fs.slot` off the free list, which
             // holds only slots no plan in flight refers to. The only plan
-            // that refers to it is `plan`, which is not published yet.
+            // that refers to it is the one about to be published.
             let old = unsafe { core.tables.init_state(fs.slot, state, &fs.params) };
             if old.is_some() {
                 self.unreported.states_dropped += 1;
             }
             drop(old);
-            self.born[fs.slot as usize] = plan.id.get();
         }
         for fe in &init.edges {
             // SAFETY: R2, as above: a fresh edge slot from the free list,
-            // referred to only by the unpublished `plan`.
+            // referred to only by the unpublished plan.
             unsafe { core.tables.init_edge(fe) };
         }
         for fl in init.lines {
@@ -307,69 +464,219 @@ impl<N: Node> Control<N> {
                 free_ring(&mut self.book, &mut self.unreported, g);
             }
         }
+        for ev in &init.event_slots {
+            let ring = (ev.ring_entries > 0).then(|| EventRing::new(ev.ring_entries as usize));
+            // SAFETY: R2, as above: a fresh event-edge slot from the free
+            // list, referred to only by the unpublished plan. The mailbox's
+            // Release hands the slot and its ring to the runner (R4).
+            let old = unsafe { core.event_slots.init(ev.slot, ev.tap, ring) };
+            if let Some(old) = old {
+                free_event_ring(&mut self.book, &mut self.unreported, old, ring_bytes);
+            }
+        }
     }
 
-    /// Sends a change of parameter `index` of node `node` to `value`, holding
-    /// from frame `offset` of the next block the audio thread renders.
+    /// Refuses a [`Time::NowPlus`] offset at or above `max_block`.
+    fn check_offset(&self, at: Time) -> Result<(), SendError> {
+        let max = self.engine.core.config.max_block;
+        match at.now_offset() {
+            Some(o) if o >= max => Err(SendError::OffsetOutOfRange(o)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The instance `node` names in the latest published plan.
+    fn target(&self, node: NodeId) -> Result<Target, SendError> {
+        if self.book.latest().is_none() {
+            return Err(SendError::NoPlan);
+        }
+        self.book.resolve(node).ok_or(SendError::UnknownNode(node))
+    }
+
+    /// A timed send to `target`, resolved against the latest published plan.
+    fn timed(&self, target: Target, at: Time, body: Body<N::Event>) -> Msg<N::Event> {
+        Msg::Send(Timed {
+            slot: target.slot,
+            inc: target.inc,
+            plan: self.book.latest().map_or(0, PlanId::get),
+            at,
+            body,
+        })
+    }
+
+    /// Sends `event` to event input `port` of node `node`, at `at`.
     ///
-    /// **Which node it reaches.** The identity is resolved now, against the
-    /// latest published plan, to one node *instance*.
-    /// - If that instance is running, the change applies in the next block.
-    /// - If it exists only in a plan that has not taken over yet, the change
-    ///   waits for that plan. It then holds from the adoption point, or from
-    ///   `offset` if that is later.
-    /// - If the instance has left the graph by the time the change would
-    ///   apply, the change is dropped and counted in
-    ///   [`Status::params_dropped`].
+    /// **Which instance.** The identity is resolved now, against the latest
+    /// published plan, to one instance.
+    /// - It never reaches another instance that reuses the place.
+    /// - If the instance exists only in a plan not yet adopted, the send
+    ///   waits for that plan.
+    /// - If the instance leaves or becomes a ghost first, the send is dropped
+    ///   and counted.
     ///
-    /// **Offsets** count from the start of the [`Audio::process`] call that
-    /// receives the change.
+    /// **When.** Sends are kept in order and delivered at their absolute
+    /// frames, whatever the block lengths (under the conditions in the crate
+    /// docs). Sends with the same frame on one port arrive in the order sent.
+    /// A send whose frame has passed is delivered at the first frame of the
+    /// run, flagged late and counted. It is never dropped for being late.
     ///
     /// # Errors
     ///
-    /// - [`ParamError::OffsetOutOfRange`] if `offset` is not below
-    ///   `max_block`.
-    /// - [`ParamError::NoPlan`] before the first publish.
-    /// - [`ParamError::UnknownNode`] if the latest plan has no such node.
-    /// - [`ParamError::NoSuchParam`] if the node has no such parameter.
-    /// - [`ParamError::QueueFull`] if the queue, or the hold list for waiting
-    ///   changes, is full. Nothing was sent. Retry after the audio thread has
-    ///   run.
+    /// - [`SendError::NoPlan`] before the first publish.
+    /// - [`SendError::UnknownNode`].
+    /// - [`SendError::NoSuchEventPort`].
+    /// - [`SendError::NotFed`].
+    /// - [`SendError::OffsetOutOfRange`] for `NowPlus(o)` with
+    ///   `o ≥ max_block`.
+    /// - [`SendError::QueueFull`] or [`SendError::RoomFull`]. Nothing was
+    ///   sent, and the refusal was counted.
+    pub fn send(
+        &mut self,
+        node: NodeId,
+        port: u16,
+        event: N::Event,
+        at: Time,
+    ) -> Result<(), SendError> {
+        self.check_offset(at)?;
+        let target = self.target(node)?;
+        if port >= target.event_inputs {
+            return Err(SendError::NoSuchEventPort { node, port });
+        }
+        if !self.book.fed_by_sends(node, port) {
+            return Err(SendError::NotFed { node, port });
+        }
+        let msg = self.timed(target, at, Body::Event { port, event });
+        let core = &self.engine.core;
+        self.sender.send(msg, Some(&core.credits), &core.stats)
+    }
+
+    /// Sends a parameter change, with the same timing, ordering, lateness,
+    /// deferral, instance rules and retraction as [`send`](Self::send).
+    ///
+    /// **Changed.** Version 1's `set_param(n, i, v, off)` becomes
+    /// `set_param(n, i, Change::Step(v), Time::NowPlus(off))`.
+    ///
+    /// **Which instance.** As [`send`](Self::send). A change for an instance
+    /// that exists only in a plan not yet adopted waits for that plan, and
+    /// holds from the adoption point, or from its offset if that is later.
+    ///
+    /// # Errors
+    ///
+    /// As `send`, with [`SendError::NoSuchParam`] in place of the port
+    /// errors.
     pub fn set_param(
         &mut self,
         node: NodeId,
         index: ParamIndex,
-        value: f64,
-        offset: u32,
-    ) -> Result<(), ParamError> {
-        let core = &self.engine.core;
-        if offset >= core.config.max_block {
-            return Err(ParamError::OffsetOutOfRange(offset));
-        }
-        if self.book.latest().is_none() {
-            return Err(ParamError::NoPlan);
-        }
-        let target = self
-            .book
-            .resolve(node)
-            .ok_or(ParamError::UnknownNode(node))?;
+        change: Change,
+        at: Time,
+    ) -> Result<(), SendError> {
+        self.check_offset(at)?;
+        let target = self.target(node)?;
         if index >= target.params {
-            return Err(ParamError::NoSuchParam(index));
+            return Err(SendError::NoSuchParam(index));
         }
-        // An instance born in a plan the runner has not adopted may have to
-        // wait, so its message carries a hold credit. A stale `current` only
-        // makes this more cautious.
-        let adopted = core.stats.current().map_or(0, PlanId::get);
-        let credit = self.born[target.slot as usize] > adopted;
-        let msg = Msg {
-            slot: target.slot,
-            inc: target.inc,
-            index,
-            offset,
-            value,
-            credit,
+        let msg = self.timed(target, at, Body::Param { index, change });
+        let core = &self.engine.core;
+        self.sender.send(msg, Some(&core.credits), &core.stats)
+    }
+
+    /// Takes back sends not yet delivered.
+    ///
+    /// - **What is taken back.** Sends made before this call whose frame is
+    ///   at or after the retraction's frame. Later sends are untouched.
+    /// - **Mixed kinds of time** are compared through the lead of the latest
+    ///   plan the audio thread holds that contains the instance.
+    /// - **Delivered events cannot be taken back,** including those a node
+    ///   forwarded.
+    /// - **Counting.** What was taken back is counted in [`DeliveryStats`],
+    ///   apart from losses.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::NoPlan`], [`SendError::UnknownNode`] (for
+    /// [`Retract::node`]), [`SendError::OffsetOutOfRange`], or
+    /// [`SendError::QueueFull`].
+    pub fn retract(&mut self, what: Retract) -> Result<(), SendError> {
+        self.check_offset(what.from)?;
+        if self.book.latest().is_none() {
+            return Err(SendError::NoPlan);
+        }
+        let target = match what.node {
+            Some(node) => {
+                let t = self.target(node)?;
+                Some(Instance {
+                    slot: t.slot,
+                    inc: t.inc,
+                })
+            }
+            None => None,
         };
-        self.params.send(msg, &core.credits, &core.stats)
+        let msg = Msg::Retract(Retraction {
+            target,
+            from: what.from,
+            events: what.events,
+            params: what.params,
+        });
+        let core = &self.engine.core;
+        self.sender.send(msg, None, &core.stats)
+    }
+
+    /// Tells every event input of every running node to reset at `at`,
+    /// converted per node, so a heard-time reset lines up with each node's
+    /// audio. Nodes read [`ResetCause::Seek`](crate::ResetCause::Seek).
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::NoPlan`], [`SendError::OffsetOutOfRange`],
+    /// [`SendError::QueueFull`], or [`SendError::RoomFull`] when the seek
+    /// queue is full.
+    pub fn reset_all(&mut self, at: Time) -> Result<(), SendError> {
+        self.check_offset(at)?;
+        if self.book.latest().is_none() {
+            return Err(SendError::NoPlan);
+        }
+        let core = &self.engine.core;
+        let marker = Msg::Reset { at };
+        self.sender
+            .send(marker, Some(&core.seek_credits), &core.stats)
+    }
+
+    /// A seek: `retract(Retract::all(at))` then `reset_all(at)`, both queued
+    /// or neither. Then send what should already sound at the new position.
+    ///
+    /// # Errors
+    ///
+    /// As [`reset_all`](Self::reset_all).
+    pub fn seek(&mut self, at: Time) -> Result<(), SendError> {
+        self.check_offset(at)?;
+        if self.book.latest().is_none() {
+            return Err(SendError::NoPlan);
+        }
+        let retract = Msg::Retract(Retraction {
+            target: None,
+            from: at,
+            events: true,
+            params: true,
+        });
+        let core = &self.engine.core;
+        let reset = Msg::Reset { at };
+        self.sender
+            .seek(retract, reset, &core.seek_credits, &core.stats)
+    }
+
+    /// Node `node`'s lead in the latest published plan: heard frame `h`
+    /// reaches it at processing frame `h - lead`.
+    ///
+    /// It is 0 for a node that reaches no output. A sequencer should send at
+    /// least [`PlanInfo::max_lead`](crate::PlanInfo::max_lead) frames, plus a
+    /// few blocks, ahead.
+    ///
+    /// It is `None` before the first publish, and for an identity the latest
+    /// plan does not hold as a live node.
+    #[must_use]
+    pub fn lead(&self, node: NodeId) -> Option<u64> {
+        self.book.resolve(node).map(|t| t.lead)
     }
 
     /// Frees everything the audio thread has returned, and drops the states
@@ -396,13 +703,20 @@ impl<N: Node> Control<N> {
             frame: c.frame,
             late_adoptions: c.late_adoptions,
             late_frames: c.late_frames,
-            params_dropped: c.params_dropped,
             silent_callbacks: c.silent_callbacks,
             queue_full: c.queue_full,
-            hold_full: c.hold_full,
+            room_full: c.room_full,
             plans_in_flight: u32::try_from(self.in_flight).unwrap_or(u32::MAX),
             delay_bytes: self.book.delay_bytes(),
+            event_delay_bytes: self.book.event_delay_bytes(),
             return_overflow: c.return_overflow,
+            delivery: c.delivery,
+            pushes: PushStats {
+                full: c.push_full,
+                delay_full: c.push_delay_full,
+                out_of_order: c.push_out_of_order,
+                out_of_run: c.push_out_of_run,
+            },
         }
     }
 
@@ -470,6 +784,7 @@ impl<N: Node> Control<N> {
 
     /// Processes every report in the return ring, in order.
     fn drain(&mut self) {
+        let ring_bytes = self.event_ring_bytes();
         while let Some(report) = self.reports.pop() {
             match report {
                 Report::Adopted { id, frame, late: _ } => {
@@ -505,13 +820,21 @@ impl<N: Node> Control<N> {
                     free_ring(&mut self.book, &mut self.unreported, old);
                 }
                 Report::RingBack(ring) => free_ring(&mut self.book, &mut self.unreported, ring),
+                Report::EventRingBack {
+                    slot,
+                    generation,
+                    ring,
+                } => {
+                    self.book.on_event_ring_back(slot, generation);
+                    free_event_ring(&mut self.book, &mut self.unreported, ring, ring_bytes);
+                }
             }
         }
     }
 
     /// Frees a plan the runner will never touch again: returned through the
     /// ring, displaced in the mailbox, or taken from it at shutdown.
-    fn free_plan(&mut self, plan: Box<Plan<N>>) {
+    fn free_plan(&mut self, mut plan: Box<Plan<N>>) {
         if MUTANT_DROP_STATE_ON_RETIRE {
             for r in plan.refs.slots.iter() {
                 // SAFETY: none. This mutant breaks R2 on purpose: newer plans
@@ -519,7 +842,7 @@ impl<N: Node> Control<N> {
                 drop(unsafe { self.engine.core.tables.take_state(r.slot) });
             }
         }
-        let released = self.book.release(&plan.refs);
+        let released = self.book.release(&plan.refs, &plan.event_refs);
         self.drop_released(released);
         for g in plan.grows.iter() {
             if let Some(ring) = &g.ring {
@@ -527,6 +850,14 @@ impl<N: Node> Control<N> {
                 // plan below.
                 self.book.ring_freed(ring.len());
                 self.unreported.rings_freed += 1;
+            }
+        }
+        let ring_bytes = self.event_ring_bytes();
+        for req in plan.event_rings.iter_mut() {
+            // An attach that never applied still holds its ring. It is freed
+            // here, on control.
+            if let Some(ring) = req.ring.take() {
+                free_event_ring(&mut self.book, &mut self.unreported, ring, ring_bytes);
             }
         }
         let id = plan.id;
@@ -538,6 +869,7 @@ impl<N: Node> Control<N> {
 
     /// Drops the states and rings of slots no plan refers to any more.
     fn drop_released(&mut self, released: Released) {
+        let ring_bytes = self.event_ring_bytes();
         let core = &self.engine.core;
         for slot in released.states {
             // SAFETY: R2. The book counts no plan in flight that refers to
@@ -555,6 +887,13 @@ impl<N: Node> Control<N> {
             free_ring(&mut self.book, &mut self.unreported, ring);
             if let Some(g) = grow {
                 free_ring(&mut self.book, &mut self.unreported, g);
+            }
+        }
+        for slot in released.event_rings {
+            // SAFETY: R2, as above, for the event-edge slot.
+            let ring = unsafe { core.event_slots.take_ring(slot) };
+            if let Some(ring) = ring {
+                free_event_ring(&mut self.book, &mut self.unreported, ring, ring_bytes);
             }
         }
     }
@@ -631,6 +970,21 @@ impl<N: Node> Stopped<'_, N> {
         self.control.publish(desc, when)
     }
 
+    /// Sends an event, exactly as [`Control::send`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Control::send`].
+    pub fn send(
+        &mut self,
+        node: NodeId,
+        port: u16,
+        event: N::Event,
+        at: Time,
+    ) -> Result<(), SendError> {
+        self.control.send(node, port, event, at)
+    }
+
     /// Sends a parameter change, exactly as [`Control::set_param`].
     ///
     /// # Errors
@@ -640,10 +994,37 @@ impl<N: Node> Stopped<'_, N> {
         &mut self,
         node: NodeId,
         index: ParamIndex,
-        value: f64,
-        offset: u32,
-    ) -> Result<(), ParamError> {
-        self.control.set_param(node, index, value, offset)
+        change: Change,
+        at: Time,
+    ) -> Result<(), SendError> {
+        self.control.set_param(node, index, change, at)
+    }
+
+    /// Takes back sends, exactly as [`Control::retract`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Control::retract`].
+    pub fn retract(&mut self, what: Retract) -> Result<(), SendError> {
+        self.control.retract(what)
+    }
+
+    /// Resets every event input, exactly as [`Control::reset_all`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Control::reset_all`].
+    pub fn reset_all(&mut self, at: Time) -> Result<(), SendError> {
+        self.control.reset_all(at)
+    }
+
+    /// Seeks, exactly as [`Control::seek`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Control::seek`].
+    pub fn seek(&mut self, at: Time) -> Result<(), SendError> {
+        self.control.seek(at)
     }
 
     /// Frees what was returned, exactly as [`Control::collect`].
@@ -669,7 +1050,7 @@ impl<N: Node> fmt::Debug for Stopped<'_, N> {
 mod tests {
     use super::*;
     use crate::config::Env;
-    use crate::node::Ports;
+    use crate::node::{EventPorts, Ports};
     use crate::process::{ParamEvent, Process};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc as StdArc;
@@ -692,6 +1073,7 @@ mod tests {
 
     impl Node for Dc {
         type State = DcState;
+        type Event = ();
         fn ports(&self) -> Ports<'_> {
             Ports::new(&[], &[1])
         }
@@ -712,7 +1094,9 @@ mod tests {
             let mut evs = [ParamEvent {
                 frame: 0,
                 index: 0,
-                value: 0.0,
+                change: Change::Step(0.0),
+                late: false,
+                deferred: false,
             }; 8];
             let n = cx.param_events().len().min(evs.len());
             evs[..n].copy_from_slice(&cx.param_events()[..n]);
@@ -723,7 +1107,7 @@ mod tests {
             for (i, s) in port.channel(0).iter_mut().enumerate() {
                 while e < n && evs[e].frame as usize <= i {
                     if evs[e].index == 0 {
-                        v = evs[e].value as f32;
+                        v = evs[e].change.target() as f32;
                     }
                     e += 1;
                 }
@@ -740,7 +1124,7 @@ mod tests {
         c.max_fading_nodes = 8;
         c.max_fading_connections = 8;
         c.max_delay_lines = 8;
-        c.param_queue_len = 16;
+        c.send_queue_len = 16;
         c
     }
 
@@ -775,6 +1159,7 @@ mod tests {
         fn send<T: Send>() {}
         send::<Control<Dc>>();
         send::<Audio<Dc>>();
+        send::<Control<Ev>>();
     }
 
     #[test]
@@ -796,7 +1181,9 @@ mod tests {
         assert_eq!(control.status().current, Some(info.id));
         assert_eq!(control.status().pending, None);
 
-        control.set_param(NodeId(1), 0, 1.0, 4).expect("sent");
+        control
+            .set_param(NodeId(1), 0, Change::Step(1.0), Time::NowPlus(4))
+            .expect("sent");
         let (_, out) = render(&mut audio);
         assert_eq!(out, [0.5, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0]);
         let (_, out) = render(&mut audio);
@@ -810,25 +1197,82 @@ mod tests {
         let drops = StdArc::new(StdAtomicUsize::new(0));
         let (mut control, _audio) = create::<Dc>(config()).expect("valid");
         assert_eq!(
-            control.set_param(NodeId(1), 0, 0.0, 0),
-            Err(ParamError::NoPlan)
+            control.set_param(NodeId(1), 0, Change::Step(0.0), Time::Now),
+            Err(SendError::NoPlan)
         );
         control
             .publish(one(1, &drops), When::Asap)
             .expect("compiles");
         assert_eq!(
-            control.set_param(NodeId(1), 0, 0.0, 8),
-            Err(ParamError::OffsetOutOfRange(8))
+            control.set_param(NodeId(1), 0, Change::Step(0.0), Time::NowPlus(8)),
+            Err(SendError::OffsetOutOfRange(8))
         );
         assert_eq!(
-            control.set_param(NodeId(2), 0, 0.0, 0),
-            Err(ParamError::UnknownNode(NodeId(2)))
+            control.set_param(NodeId(2), 0, Change::Step(0.0), Time::Now),
+            Err(SendError::UnknownNode(NodeId(2)))
         );
         assert_eq!(
-            control.set_param(NodeId(1), 3, 0.0, 0),
-            Err(ParamError::NoSuchParam(3))
+            control.set_param(NodeId(1), 3, Change::Step(0.0), Time::Now),
+            Err(SendError::NoSuchParam(3))
         );
-        assert_eq!(control.set_param(NodeId(1), 0, 0.25, 0), Ok(()));
+        assert_eq!(
+            control.set_param(NodeId(1), 0, Change::Step(0.25), Time::Now),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn send_errors_name_the_first_problem() {
+        let drops = StdArc::new(StdAtomicUsize::new(0));
+        let (mut control, _audio) = create::<Dc>(config()).expect("valid");
+        assert_eq!(
+            control.send(NodeId(1), 0, (), Time::Now),
+            Err(SendError::NoPlan)
+        );
+        control
+            .publish(one(1, &drops), When::Asap)
+            .expect("compiles");
+        assert_eq!(
+            control.send(NodeId(1), 0, (), Time::NowPlus(8)),
+            Err(SendError::OffsetOutOfRange(8))
+        );
+        assert_eq!(
+            control.send(NodeId(2), 0, (), Time::Now),
+            Err(SendError::UnknownNode(NodeId(2)))
+        );
+        assert_eq!(
+            control.send(NodeId(1), 0, (), Time::Now),
+            Err(SendError::NoSuchEventPort {
+                node: NodeId(1),
+                port: 0
+            })
+        );
+    }
+
+    #[test]
+    fn the_lead_comes_from_the_latest_plan() {
+        let drops = StdArc::new(StdAtomicUsize::new(0));
+        let (mut control, _audio) = create::<Dc>(config()).expect("valid");
+        assert_eq!(control.lead(NodeId(1)), None, "nothing published yet");
+        control
+            .publish(one(1, &drops), When::Asap)
+            .expect("compiles");
+        assert_eq!(control.lead(NodeId(1)), Some(0), "no latency anywhere");
+        assert_eq!(control.lead(NodeId(2)), None);
+        assert_eq!(control.latest().map(|i| i.max_lead), Some(0));
+        assert_eq!(control.status().event_delay_bytes, 0);
+    }
+
+    #[test]
+    fn retractions_name_what_they_take_back() {
+        let all = Retract::all(Time::Heard(96));
+        assert_eq!((all.node, all.from), (None, Time::Heard(96)));
+        assert!(all.events && all.params);
+        let p = Retract::node(NodeId(7), Time::Now).params_only();
+        assert_eq!(p.node, Some(NodeId(7)));
+        assert!(!p.events && p.params);
+        let e = p.events_only();
+        assert!(e.events && !e.params);
     }
 
     #[test]
@@ -981,5 +1425,292 @@ mod tests {
         );
         drop(control);
         assert_eq!(drops.load(StdOrdering::SeqCst), 2, "node 1's state, once");
+    }
+
+    // ===== sends, refusals and event rings =====
+
+    /// A graph with events: a source of some latency, a sequencer, and a
+    /// mixer that takes audio and events.
+    #[derive(Copy, Clone, Debug, PartialEq)]
+    enum Ev {
+        Src(u32),
+        Seq,
+        Mix,
+    }
+
+    impl Node for Ev {
+        type State = ();
+        type Event = u8;
+        fn ports(&self) -> Ports<'_> {
+            match self {
+                Ev::Src(_) => Ports::new(&[], &[1]),
+                Ev::Seq => Ports::NONE,
+                Ev::Mix => Ports::new(&[1], &[1]),
+            }
+        }
+        fn event_ports(&self) -> EventPorts {
+            match self {
+                Ev::Src(_) => EventPorts::NONE,
+                Ev::Seq => EventPorts::new(1, 1),
+                Ev::Mix => EventPorts::new(1, 0),
+            }
+        }
+        fn latency(&self) -> u32 {
+            match self {
+                Ev::Src(latency) => *latency,
+                _ => 0,
+            }
+        }
+        fn param_count(&self) -> u16 {
+            1
+        }
+        fn compatible_with(&self, older: &Self) -> bool {
+            core::mem::discriminant(self) == core::mem::discriminant(older)
+        }
+        fn make_state(&self, _env: &Env) {}
+        fn process(&self, _state: &mut (), cx: &mut Process<'_, u8>) {
+            let mut outs = cx.outputs();
+            for mut o in outs.iter_mut() {
+                o.fill(0.0);
+            }
+        }
+    }
+
+    fn ev_config() -> Config {
+        let mut c = config();
+        c.timed_send_capacity = 4;
+        c
+    }
+
+    /// Source 1 (of latency `latency`) into mixer 3, which goes to output 0,
+    /// and sequencer 2, fed by sends. With `events`, the sequencer feeds the
+    /// mixer's events, delayed by `latency`.
+    fn delayed(latency: u32, events: bool) -> Description<Ev> {
+        let (src, seq, mix) = (NodeId(1), NodeId(2), NodeId(3));
+        let mut d = Description::new();
+        d.add(src, Ev::Src(latency))
+            .add(seq, Ev::Seq)
+            .add(mix, Ev::Mix)
+            .connect(src.port(0), mix.port(0))
+            .connect_sends(seq.port(0))
+            .connect_output(mix.port(0), 0);
+        if events {
+            d.connect_events(seq.port(0), mix.port(0));
+        }
+        d
+    }
+
+    fn publish(control: &mut Control<Ev>, d: Description<Ev>) -> PlanInfo {
+        control.publish(d, When::Asap).expect("compiles")
+    }
+
+    fn ev_render(audio: &mut Audio<Ev>) -> Processed {
+        let mut left = [0.0_f32; 8];
+        let inputs: [&[f32]; 0] = [];
+        let mut outs: [&mut [f32]; 1] = [&mut left];
+        audio.process(Io::new(8, &inputs, &mut outs))
+    }
+
+    #[test]
+    fn every_send_and_change_takes_a_credit_and_a_full_room_refuses() {
+        let (mut control, _audio) = create::<Ev>(ev_config()).expect("valid");
+        publish(&mut control, delayed(0, true));
+        let seq = NodeId(2);
+        let full: Result<(), SendError> = Err(SendError::RoomFull);
+        let ramp = Change::Ramp {
+            to: 1.0,
+            frames: 64,
+        };
+        let step = Change::Step(0.5);
+        assert_eq!(control.send(seq, 0, 1, Time::Heard(100)), Ok(()));
+        assert_eq!(control.send(seq, 0, 2, Time::Processing(50)), Ok(()));
+        assert_eq!(control.set_param(seq, 0, ramp, Time::Heard(200)), Ok(()));
+        assert_eq!(control.set_param(seq, 0, step, Time::NowPlus(3)), Ok(()));
+        assert_eq!(control.engine.core.credits.available(), 0);
+        assert_eq!(control.send(seq, 0, 3, Time::Now), full);
+        assert_eq!(control.set_param(seq, 0, step, Time::Now), full);
+        let s = control.status();
+        assert_eq!((s.room_full, s.queue_full), (2, 0));
+        let all = Retract::all(Time::Heard(0));
+        assert_eq!(control.retract(all), Ok(()), "no credit");
+        assert_eq!(control.reset_all(Time::Now), Ok(()));
+    }
+
+    #[test]
+    fn a_full_queue_refuses_every_kind_and_keeps_no_credit() {
+        let mut cfg = ev_config();
+        cfg.send_queue_len = 2;
+        let (mut control, _audio) = create::<Ev>(cfg).expect("valid");
+        publish(&mut control, delayed(0, true));
+        let seq = NodeId(2);
+        let full: Result<(), SendError> = Err(SendError::QueueFull);
+        let step = Change::Step(1.0);
+        assert_eq!(control.send(seq, 0, 1, Time::Now), Ok(()));
+        assert_eq!(control.set_param(seq, 0, step, Time::Heard(9)), Ok(()));
+        assert_eq!(control.send(seq, 0, 2, Time::Now), full);
+        assert_eq!(control.set_param(seq, 0, step, Time::Now), full);
+        assert_eq!(control.retract(Retract::node(seq, Time::Now)), full);
+        assert_eq!(control.reset_all(Time::Now), full);
+        assert_eq!(control.seek(Time::Heard(5)), full);
+        let s = control.status();
+        assert_eq!((s.queue_full, s.room_full), (5, 0));
+        let core = &control.engine.core;
+        assert_eq!(core.credits.available(), 2, "held by the queued sends");
+        let seeks = u32::from(core.config.seek_queue_len);
+        assert_eq!(core.seek_credits.available(), seeks);
+    }
+
+    #[test]
+    fn a_seek_queues_both_messages_or_neither() {
+        let mut cfg = ev_config();
+        cfg.send_queue_len = 3;
+        let full: Result<(), SendError> = Err(SendError::QueueFull);
+        let (mut control, _audio) = create::<Ev>(cfg.clone()).expect("valid");
+        publish(&mut control, delayed(0, true));
+        let at = Time::Heard(10);
+        assert_eq!(control.send(NodeId(2), 0, 1, at), Ok(()));
+        assert_eq!(control.send(NodeId(2), 0, 2, at), Ok(()));
+        assert_eq!(control.seek(at), full, "one place is left");
+        assert_eq!(control.engine.core.seek_credits.available(), 8);
+        assert_eq!(control.retract(Retract::all(at)), Ok(()));
+        assert_eq!(control.retract(Retract::all(at)), full);
+
+        cfg.send_queue_len = 2;
+        let (mut control, _audio) = create::<Ev>(cfg).expect("valid");
+        publish(&mut control, delayed(0, true));
+        assert_eq!(control.seek(at), Ok(()));
+        assert_eq!(control.retract(Retract::all(at)), full);
+        assert_eq!(control.engine.core.seek_credits.available(), 7);
+        assert_eq!(control.status().queue_full, 1);
+    }
+
+    #[test]
+    fn a_full_seek_queue_refuses_resets_and_seeks() {
+        let mut cfg = ev_config();
+        cfg.seek_queue_len = 1;
+        let (mut control, _audio) = create::<Ev>(cfg).expect("valid");
+        publish(&mut control, delayed(0, true));
+        let full: Result<(), SendError> = Err(SendError::RoomFull);
+        assert_eq!(control.reset_all(Time::Heard(0)), Ok(()));
+        assert_eq!(control.reset_all(Time::Now), full);
+        assert_eq!(control.seek(Time::Heard(9)), full);
+        let s = control.status();
+        assert_eq!((s.room_full, s.queue_full), (2, 0));
+        assert_eq!(control.send(NodeId(2), 0, 1, Time::Now), Ok(()));
+    }
+
+    #[test]
+    fn sends_retractions_and_seeks_are_checked_in_order() {
+        let (mut control, _audio) = create::<Ev>(ev_config()).expect("valid");
+        let at = Time::Heard(0);
+        let no_plan: Result<(), SendError> = Err(SendError::NoPlan);
+        assert_eq!(control.retract(Retract::all(at)), no_plan);
+        assert_eq!(control.reset_all(at), no_plan);
+        assert_eq!(control.seek(at), no_plan);
+        publish(&mut control, delayed(0, true));
+        let (src, seq, mix) = (NodeId(1), NodeId(2), NodeId(3));
+        let not_fed = SendError::NotFed { node: mix, port: 0 };
+        assert_eq!(control.send(mix, 0, 1, at), Err(not_fed));
+        let no_port = SendError::NoSuchEventPort { node: seq, port: 1 };
+        assert_eq!(control.send(seq, 1, 1, at), Err(no_port));
+        let no_port = SendError::NoSuchEventPort { node: src, port: 0 };
+        assert_eq!(control.send(src, 0, 1, at), Err(no_port));
+        let step = Change::Step(0.0);
+        let no_param: Result<(), SendError> = Err(SendError::NoSuchParam(1));
+        assert_eq!(control.set_param(seq, 1, step, at), no_param);
+        let late = Time::NowPlus(8);
+        let off: Result<(), SendError> = Err(SendError::OffsetOutOfRange(8));
+        assert_eq!(control.send(seq, 0, 1, late), off);
+        assert_eq!(control.retract(Retract::all(late)), off);
+        assert_eq!(control.reset_all(late), off);
+        assert_eq!(control.seek(late), off);
+        let unknown: Result<(), SendError> = Err(SendError::UnknownNode(NodeId(9)));
+        assert_eq!(control.retract(Retract::node(NodeId(9), at)), unknown);
+        assert_eq!(control.send(seq, 0, 1, Time::NowPlus(7)), Ok(()));
+        let s = control.status();
+        assert_eq!((s.queue_full, s.room_full), (0, 0), "not counted");
+    }
+
+    #[test]
+    fn a_send_to_an_instance_waiting_for_its_plan_is_queued() {
+        let (mut control, mut audio) = create::<Ev>(ev_config()).expect("valid");
+        let mut d = Description::new();
+        d.add(NodeId(1), Ev::Src(0))
+            .connect_output(NodeId(1).port(0), 0);
+        publish(&mut control, d);
+        ev_render(&mut audio);
+        control.collect();
+        let unknown: Result<(), SendError> = Err(SendError::UnknownNode(NodeId(2)));
+        assert_eq!(control.send(NodeId(2), 0, 1, Time::Now), unknown);
+        let later = When::AtFrame(1 << 40);
+        let info = control.publish(delayed(0, true), later).expect("compiles");
+        assert_eq!(control.send(NodeId(2), 0, 1, Time::Now), Ok(()));
+        let (mix, step) = (NodeId(3), Change::Step(0.5));
+        assert_eq!(control.set_param(mix, 0, step, Time::Heard(64)), Ok(()));
+        assert_eq!(ev_render(&mut audio), Processed::Rendered);
+        assert_eq!(control.status().pending, Some(info.id), "still waiting");
+        assert_eq!(control.status().room_full, 0);
+    }
+
+    #[test]
+    fn a_removed_connection_frees_its_ring_on_control() {
+        let ring = ev_config().event_ring_bytes(1);
+        let (mut control, mut audio) = create::<Ev>(ev_config()).expect("valid");
+        let info = publish(&mut control, delayed(10, true));
+        assert_eq!(info.ring_event_connections, 1);
+        assert_eq!(info.event_delay_bytes, ring);
+        assert_eq!(control.status().event_delay_bytes, ring);
+        ev_render(&mut audio);
+        assert_eq!(control.collect().event_rings_freed, 0);
+        publish(&mut control, delayed(10, false));
+        assert_eq!(control.status().event_delay_bytes, ring, "still held");
+        ev_render(&mut audio);
+        assert_eq!(control.collect().event_rings_freed, 1);
+        assert_eq!(control.status().event_delay_bytes, 0);
+    }
+
+    #[test]
+    fn a_drained_ring_is_detached_returned_and_freed() {
+        let ring = ev_config().event_ring_bytes(1);
+        let (mut control, mut audio) = create::<Ev>(ev_config()).expect("valid");
+        publish(&mut control, delayed(10, true));
+        ev_render(&mut audio);
+        control.collect();
+        let info = publish(&mut control, delayed(0, true));
+        assert_eq!(info.ring_event_connections, 1, "the ring drains");
+        for _ in 0..4 {
+            ev_render(&mut audio);
+        }
+        assert_eq!(control.collect().event_rings_freed, 0);
+        let info = publish(&mut control, delayed(0, true));
+        assert_eq!(info.ring_event_connections, 1, "until it comes back");
+        assert_eq!(control.status().event_delay_bytes, ring);
+        ev_render(&mut audio);
+        assert_eq!(control.collect().event_rings_freed, 1);
+        assert_eq!(control.status().event_delay_bytes, 0);
+        let info = publish(&mut control, delayed(0, true));
+        assert_eq!(info.ring_event_connections, 0);
+        assert_eq!(info.event_delay_bytes, 0);
+    }
+
+    #[test]
+    fn the_ring_of_an_attach_that_never_applied_is_freed_with_its_plan() {
+        let ring = ev_config().event_ring_bytes(1);
+        let (mut control, mut audio) = create::<Ev>(ev_config()).expect("valid");
+        publish(&mut control, delayed(0, true));
+        ev_render(&mut audio);
+        control.collect();
+        let first = publish(&mut control, delayed(10, true));
+        assert_eq!(first.event_delay_bytes, ring, "an attach carries a ring");
+        let second = publish(&mut control, delayed(10, true));
+        assert_eq!(second.event_delay_bytes, 2 * ring, "so does its repeat");
+        let got = control.collect();
+        assert_eq!((got.plans_freed, got.event_rings_freed), (1, 1));
+        assert_eq!(control.status().event_delay_bytes, ring);
+        ev_render(&mut audio);
+        assert_eq!(control.collect().event_rings_freed, 0, "the ring applied");
+        let third = publish(&mut control, delayed(10, true));
+        assert_eq!(third.event_delay_bytes, ring, "nothing new");
+        assert_eq!(third.ring_event_connections, 1);
     }
 }

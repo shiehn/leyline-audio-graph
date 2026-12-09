@@ -1,5 +1,6 @@
 //! Shared helpers for the integration tests:
-//! - a node type that covers every feature the engine has;
+//! - a node type that covers every audio feature the engine has;
+//! - an event-port node that logs what it sees without allocating;
 //! - counters for checking state survival;
 //! - render helpers that work the same for `Audio`, `Offline` and
 //!   `Stopped`.
@@ -13,8 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use leyline::{
-    Audio, Config, Env, Io, Node, NodeId, Offline, ParamEvent, ParamIndex, Ports, Process,
-    Processed, Stopped,
+    Audio, Change, Config, Description, Env, EventIn, EventPorts, Incoming, Io, Node, NodeId,
+    Offline, ParamEvent, ParamIndex, ParamValue, Ports, Process, Processed, ResetCause, Stopped,
 };
 
 /// Shorthand for a node identity.
@@ -37,7 +38,7 @@ pub fn config(block: u32) -> Config {
     c.max_fading_connections = 256;
     c.max_delay_frames = 4_096;
     c.max_delay_lines = 256;
-    c.param_queue_len = 64;
+    c.send_queue_len = 64;
     c
 }
 
@@ -255,7 +256,7 @@ fn param_curve(values: &mut [f32], start: f64, events: &[ParamEvent]) {
     for (i, s) in values.iter_mut().enumerate() {
         while e < events.len() && events[e].frame as usize <= i {
             if events[e].index == 0 {
-                v = events[e].value;
+                v = events[e].change.target();
             }
             e += 1;
         }
@@ -265,6 +266,7 @@ fn param_curve(values: &mut [f32], start: f64, events: &[ParamEvent]) {
 
 impl Node for TestNode {
     type State = TestState;
+    type Event = ();
 
     fn ports(&self) -> Ports<'_> {
         Ports::new(&self.ins, &self.outs)
@@ -330,7 +332,9 @@ impl Node for TestNode {
         let mut events = [ParamEvent {
             frame: 0,
             index: 0,
-            value: 0.0,
+            change: Change::Step(0.0),
+            late: false,
+            deferred: false,
         }; MAX_EVENTS];
         let count = cx.param_events().len().min(MAX_EVENTS);
         events[..count].copy_from_slice(&cx.param_events()[..count]);
@@ -420,6 +424,499 @@ impl Node for TestNode {
     }
 }
 
+// ===== an event-port node =====
+
+/// The event type of [`EvNode`].
+pub type Ev = u32;
+
+/// What an [`EvNode`] saw on an event input, or a parameter change it got.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum What {
+    /// An event.
+    Event(Ev),
+    /// A reset.
+    Reset(ResetCause),
+    /// A parameter change.
+    Param {
+        /// The parameter.
+        index: ParamIndex,
+        /// The step value or ramp target.
+        target: f64,
+        /// The ramp length, 0 for a step.
+        ramp: u32,
+    },
+}
+
+/// One thing an [`EvNode`] logged.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Item {
+    /// The engine frame: the run's first frame plus the item's frame.
+    pub frame: u64,
+    /// What it was.
+    pub what: What,
+    /// Its feed (0 for a parameter change).
+    pub feed: u16,
+    /// Its `late` flag.
+    pub late: bool,
+    /// Its `deferred` flag.
+    pub deferred: bool,
+}
+
+impl Item {
+    /// The same item, from feed `feed`.
+    #[must_use]
+    pub fn feed(mut self, feed: u16) -> Self {
+        self.feed = feed;
+        self
+    }
+
+    /// The same item, flagged late.
+    #[must_use]
+    pub fn late(mut self) -> Self {
+        self.late = true;
+        self
+    }
+
+    /// The same item, flagged deferred.
+    #[must_use]
+    pub fn deferred(mut self) -> Self {
+        self.deferred = true;
+        self
+    }
+}
+
+fn item(frame: u64, what: What) -> Item {
+    Item {
+        frame,
+        what,
+        feed: 0,
+        late: false,
+        deferred: false,
+    }
+}
+
+/// Event `code` at engine frame `frame`, from feed 0, unflagged.
+#[must_use]
+pub fn ev(frame: u64, code: Ev) -> Item {
+    item(frame, What::Event(code))
+}
+
+/// A reset for `cause` at engine frame `frame`.
+#[must_use]
+pub fn reset(frame: u64, cause: ResetCause) -> Item {
+    item(frame, What::Reset(cause))
+}
+
+/// A parameter change at engine frame `frame`.
+#[must_use]
+pub fn param(frame: u64, index: ParamIndex, target: f64, ramp: u32) -> Item {
+    item(
+        frame,
+        What::Param {
+            index,
+            target,
+            ramp,
+        },
+    )
+}
+
+const TAG_RESET: u64 = 1;
+const TAG_PARAM: u64 = 2;
+
+/// What an [`EvNode`] saw, recorded with atomics only, so the audio thread
+/// never allocates for it.
+pub struct Log {
+    entries: Box<[[AtomicU64; 3]]>,
+    len: AtomicUsize,
+    value: [AtomicU64; 3],
+}
+
+impl Log {
+    /// A log with room for `capacity` items.
+    #[must_use]
+    pub fn new(capacity: usize) -> Arc<Log> {
+        Arc::new(Log {
+            entries: (0..capacity)
+                .map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
+                .collect(),
+            len: AtomicUsize::new(0),
+            value: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+        })
+    }
+
+    fn push(&self, words: [u64; 3]) {
+        let i = self.len.fetch_add(1, Ordering::SeqCst);
+        if let Some(e) = self.entries.get(i) {
+            for (a, w) in e.iter().zip(words) {
+                a.store(w, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn seen(&self, base: u64, e: &EventIn<Ev>) {
+        let (tag, value) = match e.kind {
+            Incoming::Event(v) => (0, u64::from(v)),
+            Incoming::Reset(cause) => (
+                TAG_RESET,
+                match cause {
+                    ResetCause::FeedChanged => 0,
+                    ResetCause::Leaving => 1,
+                    ResetCause::Seek => 2,
+                    _ => 3,
+                },
+            ),
+        };
+        let word = tag
+            | (u64::from(e.late) << 2)
+            | (u64::from(e.deferred) << 3)
+            | (u64::from(e.feed) << 8)
+            | (value << 32);
+        self.push([base + u64::from(e.frame), word, 0]);
+    }
+
+    fn param(&self, base: u64, e: &ParamEvent) {
+        let word = TAG_PARAM
+            | (u64::from(e.late) << 2)
+            | (u64::from(e.deferred) << 3)
+            | (u64::from(e.index) << 8)
+            | (u64::from(e.change.frames()) << 32);
+        self.push([base + u64::from(e.frame), word, e.change.target().to_bits()]);
+    }
+
+    fn set_value(&self, v: ParamValue) {
+        self.value[0].store(v.target.to_bits(), Ordering::SeqCst);
+        self.value[1].store(u64::from(v.ramp_frames), Ordering::SeqCst);
+        self.value[2].store(v.since, Ordering::SeqCst);
+    }
+
+    /// Parameter 0's last change, as the node read it at the start of its
+    /// latest run.
+    #[must_use]
+    pub fn value(&self) -> ParamValue {
+        ParamValue {
+            target: f64::from_bits(self.value[0].load(Ordering::SeqCst)),
+            ramp_frames: self.value[1].load(Ordering::SeqCst) as u32,
+            since: self.value[2].load(Ordering::SeqCst),
+        }
+    }
+
+    /// Everything logged since the last call, in order.
+    ///
+    /// # Panics
+    ///
+    /// If more items were logged than the log holds.
+    pub fn take(&self) -> Vec<Item> {
+        let n = self.len.swap(0, Ordering::SeqCst);
+        assert!(n <= self.entries.len(), "the log overflowed: {n} items");
+        self.entries[..n]
+            .iter()
+            .map(|e| {
+                decode([
+                    e[0].load(Ordering::SeqCst),
+                    e[1].load(Ordering::SeqCst),
+                    e[2].load(Ordering::SeqCst),
+                ])
+            })
+            .collect()
+    }
+}
+
+fn decode(words: [u64; 3]) -> Item {
+    let [frame, word, target] = words;
+    let mid = ((word >> 8) & 0xFFFF) as u16;
+    let hi = (word >> 32) as u32;
+    let what = match word & 3 {
+        0 => What::Event(hi),
+        TAG_RESET => What::Reset(match hi {
+            0 => ResetCause::FeedChanged,
+            1 => ResetCause::Leaving,
+            2 => ResetCause::Seek,
+            _ => panic!("an unknown reset cause"),
+        }),
+        _ => What::Param {
+            index: mid,
+            target: f64::from_bits(target),
+            ramp: hi,
+        },
+    };
+    let is_param = matches!(what, What::Param { .. });
+    Item {
+        frame,
+        what,
+        feed: if is_param { 0 } else { mid },
+        late: (word >> 2) & 1 == 1,
+        deferred: (word >> 3) & 1 == 1,
+    }
+}
+
+const MONO: &[u16] = &[1];
+const NO_PORTS: &[u16] = &[];
+
+/// A node with event ports.
+///
+/// - With a log, it logs every parameter change and every item on every
+///   event input, and parameter 0's last change at each run.
+/// - With a script, it pushes the script to event output 0 in its first
+///   run, ignoring the results.
+/// - Otherwise, with an event output, it forwards every event of input 0,
+///   `copies` times at the same frame (codes `v * 10 + k` when `copies > 1`).
+/// - It writes silence on its audio outputs.
+#[derive(Clone)]
+pub struct EvNode {
+    latency: u32,
+    compat: u32,
+    audio_in: bool,
+    audio_out: bool,
+    events: EventPorts,
+    params: u16,
+    copies: u32,
+    script: Option<&'static [(u32, Ev)]>,
+    log: Option<Arc<Log>>,
+}
+
+/// The state of an [`EvNode`].
+pub struct EvState {
+    ran: bool,
+}
+
+impl EvNode {
+    fn base() -> Self {
+        EvNode {
+            latency: 0,
+            compat: 0,
+            audio_in: false,
+            audio_out: false,
+            events: EventPorts::NONE,
+            params: 0,
+            copies: 1,
+            script: None,
+            log: None,
+        }
+    }
+
+    /// An audio source of latency `latency`, without event ports.
+    #[must_use]
+    pub fn src(latency: u32) -> Self {
+        EvNode {
+            latency,
+            audio_out: true,
+            ..Self::base()
+        }
+    }
+
+    /// An audio effect of latency `latency`, without event ports.
+    #[must_use]
+    pub fn fx(latency: u32) -> Self {
+        EvNode {
+            latency,
+            audio_in: true,
+            audio_out: true,
+            ..Self::base()
+        }
+    }
+
+    /// One event input forwarded to one event output, without audio.
+    #[must_use]
+    pub fn relay() -> Self {
+        EvNode {
+            events: EventPorts::new(1, 1),
+            ..Self::base()
+        }
+    }
+
+    /// One logged event input and one audio output.
+    #[must_use]
+    pub fn sink(log: &Arc<Log>) -> Self {
+        EvNode {
+            events: EventPorts::new(1, 0),
+            audio_out: true,
+            log: Some(log.clone()),
+            ..Self::base()
+        }
+    }
+
+    /// One event output that pushes `script` in its first run.
+    #[must_use]
+    pub fn pusher(script: &'static [(u32, Ev)]) -> Self {
+        EvNode {
+            events: EventPorts::new(0, 1),
+            script: Some(script),
+            ..Self::base()
+        }
+    }
+
+    /// Logs into `log`.
+    #[must_use]
+    pub fn logged(mut self, log: &Arc<Log>) -> Self {
+        self.log = Some(log.clone());
+        self
+    }
+
+    /// Reports `latency`.
+    #[must_use]
+    pub fn with_latency(mut self, latency: u32) -> Self {
+        self.latency = latency;
+        self
+    }
+
+    /// Adds a mono audio input.
+    #[must_use]
+    pub fn with_audio_in(mut self) -> Self {
+        self.audio_in = true;
+        self
+    }
+
+    /// Adds a mono audio output.
+    #[must_use]
+    pub fn with_audio_out(mut self) -> Self {
+        self.audio_out = true;
+        self
+    }
+
+    /// Sets the compatibility tag. A different tag forces a fresh state.
+    #[must_use]
+    pub fn with_compat(mut self, compat: u32) -> Self {
+        self.compat = compat;
+        self
+    }
+
+    /// Declares `params` parameters, each 0 in a fresh state.
+    #[must_use]
+    pub fn with_params(mut self, params: u16) -> Self {
+        self.params = params;
+        self
+    }
+
+    /// Forwards each event `copies` times.
+    #[must_use]
+    pub fn with_copies(mut self, copies: u32) -> Self {
+        self.copies = copies;
+        self
+    }
+
+    /// Declares `inputs` event inputs and `outputs` event outputs.
+    #[must_use]
+    pub fn with_event_ports(mut self, inputs: u16, outputs: u16) -> Self {
+        self.events = EventPorts::new(inputs, outputs);
+        self
+    }
+}
+
+impl Node for EvNode {
+    type State = EvState;
+    type Event = Ev;
+
+    fn ports(&self) -> Ports<'_> {
+        Ports::new(
+            if self.audio_in { MONO } else { NO_PORTS },
+            if self.audio_out { MONO } else { NO_PORTS },
+        )
+    }
+
+    fn event_ports(&self) -> EventPorts {
+        self.events
+    }
+
+    fn latency(&self) -> u32 {
+        self.latency
+    }
+
+    fn param_count(&self) -> u16 {
+        self.params
+    }
+
+    fn compatible_with(&self, older: &Self) -> bool {
+        self.compat == older.compat
+            && self.audio_in == older.audio_in
+            && self.audio_out == older.audio_out
+            && self.script.is_some() == older.script.is_some()
+    }
+
+    fn make_state(&self, _env: &Env) -> EvState {
+        EvState { ran: false }
+    }
+
+    fn process(&self, state: &mut EvState, cx: &mut Process<'_, Ev>) {
+        let base = cx.frame();
+        if let Some(log) = &self.log {
+            for e in cx.param_events() {
+                log.param(base, e);
+            }
+            log.set_value(cx.param_value(0));
+            let ins = cx.events_in();
+            for p in 0..ins.len() {
+                for e in ins.port(p) {
+                    log.seen(base, e);
+                }
+            }
+        }
+        let mut parts = cx.parts();
+        if !parts.events_out.is_empty() {
+            let ins = parts.events_in;
+            let mut out = parts.events_out.port(0);
+            if let Some(script) = self.script {
+                if !state.ran {
+                    for &(frame, code) in script {
+                        let _ = out.push(frame, code);
+                    }
+                }
+            } else if !ins.is_empty() {
+                for e in ins.port(0) {
+                    if let Incoming::Event(v) = e.kind {
+                        for k in 0..self.copies {
+                            let code = if self.copies == 1 { v } else { v * 10 + k };
+                            let _ = out.push(e.frame, code);
+                        }
+                    }
+                }
+            }
+        }
+        for mut port in parts.outputs.iter_mut() {
+            port.fill(0.0);
+        }
+        state.ran = true;
+    }
+}
+
+/// A configuration for event tests: [`config`] with room for events.
+#[must_use]
+pub fn ev_config(block: u32) -> Config {
+    let mut c = config(block);
+    c.max_event_connections = 64;
+    c.max_events_per_output = 64;
+    c.max_events_per_input = 64;
+    c.timed_send_capacity = 256;
+    c.send_queue_len = 256;
+    c.seek_queue_len = 4;
+    c
+}
+
+/// The audio source of [`delayed`].
+pub const SRC: u128 = 1;
+/// The control-fed relay of [`delayed`].
+pub const SEQ: u128 = 2;
+/// The logged sink of [`delayed`].
+pub const SINK: u128 = 3;
+
+/// `src (latency lat)` feeds the audio input of `sink`, which goes to
+/// output 0. Control feeds `seq`. With `events`, `seq` feeds `sink`'s
+/// events, through a connection delayed by `lat`.
+#[must_use]
+pub fn delayed(lat: u32, seq: EvNode, log: &Arc<Log>, events: bool) -> Description<EvNode> {
+    let (src, s, sink) = (id(SRC), id(SEQ), id(SINK));
+    let mut d = Description::new();
+    d.add(src, EvNode::src(lat))
+        .add(s, seq)
+        .add(sink, EvNode::sink(log).with_audio_in())
+        .connect(src.port(0), sink.port(0))
+        .connect_sends(s.port(0))
+        .connect_output(sink.port(0), 0);
+    if events {
+        d.connect_events(s.port(0), sink.port(0));
+    }
+    d
+}
+
 /// Anything that renders a call: a live `Audio`, an `Offline` engine, or a
 /// `Stopped` guard.
 pub trait Renderer {
@@ -428,6 +925,12 @@ pub trait Renderer {
 }
 
 impl Renderer for Audio<TestNode> {
+    fn call(&mut self, io: Io<'_, '_>) -> Processed {
+        self.process(io)
+    }
+}
+
+impl Renderer for Audio<EvNode> {
     fn call(&mut self, io: Io<'_, '_>) -> Processed {
         self.process(io)
     }
@@ -481,6 +984,11 @@ pub fn render_blocks(
         }
     }
     all
+}
+
+/// Renders `blocks` calls of `block` frames of an event engine.
+pub fn ev_blocks(audio: &mut Audio<EvNode>, block: usize, blocks: usize) {
+    let _ = render_blocks(audio, block, blocks, 2);
 }
 
 /// The bit patterns of `samples`, for exact comparisons that also tell

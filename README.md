@@ -2,14 +2,16 @@
 
 # Leyline
 
-**A realtime audio graph: delay compensation, state that survives changes, and lock-free hand-over to the audio thread.**
+**A realtime audio graph: delay compensation, state that survives changes, lock-free hand-over to the audio thread, and events and parameter changes delivered at exact frames.**
 
 Leyline is the component that routes and processes audio through a graph of nodes in realtime, and is part of
 **Signals & Sorcery**, an ecosystem of Rust audio components for building high-performance audio applications and
 DAWs.
 
-**Status: early.** The graph works and is tested; its interface may change. It is not on crates.io. The compiler from an
-edit model to a graph is planned as a separate crate.
+**Status: early, version 2 (0.2).** The graph works and is tested; its interface may change. It is not on crates.io.
+Version 2 adds event ports and timed delivery, and breaks the version 1 interface: [CHANGELOG.md](CHANGELOG.md) lists
+what changed and what a version 1 user must change. The compiler from an edit model to a graph is planned as a separate
+crate.
 
 **Documentation:** [signalsandsorcery.com/components/leyline-audio-graph](https://signalsandsorcery.com/components/leyline-audio-graph/) · [all twelve components](https://signalsandsorcery.com/components/) · [for agents](https://signalsandsorcery.com/#for-agents) · [llms.txt](https://signalsandsorcery.com/llms.txt)
 
@@ -26,7 +28,8 @@ This is a whole `src/main.rs`: a tone through a gain, rendered offline.
 
 ```rust
 use leyline::{
-    Config, Description, Env, Io, Node, NodeId, Offline, ParamIndex, Ports, Process, When,
+    Change, Config, Description, Env, Io, Node, NodeId, Offline, ParamIndex, Ports, Process, Time,
+    When,
 };
 
 enum Synth {
@@ -36,6 +39,7 @@ enum Synth {
 
 impl Node for Synth {
     type State = f32; // the tone's phase, in turns
+    type Event = (); // no event ports
     fn ports(&self) -> Ports<'_> {
         match self {
             Synth::Tone(_) => Ports::new(&[], &[1]),
@@ -89,7 +93,7 @@ fn main() {
         .expect("the graph compiles");
     engine
         .control
-        .set_param(gain, 0, 0.25, 64)
+        .set_param(gain, 0, Change::Step(0.25), Time::NowPlus(64))
         .expect("the change is queued");
     let (mut left, mut right) = ([0.0_f32; 128], [0.0_f32; 128]);
     let mut outputs: [&mut [f32]; 2] = [&mut left, &mut right];
@@ -99,6 +103,14 @@ fn main() {
         left.iter().fold(0.0_f32, |m, s| m.max(s.abs()))
     );
 }
+```
+
+For events, run the step sequencer example from a clone of this repository: a sequencer node sends notes over an event
+connection into a synthesizer node, control sends notes at heard frames and takes one back, and the synthesizer's log is
+printed with its frames.
+
+```sh
+cargo run -p leyline-notes --example sequencer
 ```
 
 ## What it does
@@ -115,13 +127,83 @@ You bring the nodes, usually one enum; Leyline brings the mechanism. It ships no
   compatible. A new or incompatible node fades in; one that leaves fades out first. Connections fade in and out too.
 - **Lock-free hand-over.** A new plan reaches the audio thread through a mailbox, at once or at an exact frame, which
   splits the block there. Plans and states are freed on the control thread only.
-- **Parameters** arrive at a frame offset inside the block and stay with the plan they were meant for, even while a new
-  plan is being handed over.
+- **Event ports.** The application chooses its event type (`Node::Event`: a `Copy` value, never boxed; `()` for none),
+  and each node declares event inputs and outputs beside its audio ports. `connect_events` joins an output to an input,
+  with fan-in and fan-out; `connect_sends` lets control's timed sends feed an input. Event connections order nodes like
+  audio ones, so a cycle is refused, and are delayed by the same compensation, so a node's events stay lined up with its
+  audio. Inside a run a node pushes events at frames in order, and a node downstream reads them in the same run, merged
+  into one slice sorted by frame, then resets first, then feed in description order. A node without event ports behaves
+  exactly as in version 1.
+- **Timed delivery.** Control sends an event or a parameter change at one of three kinds of time:
+  - a **heard** frame, when its effect should reach the output. Each node converts it with its lead (the total latency
+    minus the node's input arrival time, 0 for a node that reaches no output), in the plan running at delivery, so it
+    stays lined up after an edit changes the latency. This is the time for timeline content;
+  - a **processing** frame, for live input;
+  - **now**, the next block, plus an offset inside it.
+
+  Delivery does not depend on how blocks are cut, as long as every send arrives before it is due, no buffer refuses or
+  defers an item, and plans are adopted at exact frames. A late event is always delivered, at the first frame of the
+  run, flagged and counted; an item an input had no room for comes in a later run, flagged `deferred` and counted apart.
+- **Retraction and seek.** `retract` takes back undelivered sends from a frame on, for one node or for all, events,
+  parameters or both, in order with the sends. `seek` retracts everything from a position and tells every event input
+  to reset, each at the frame lined up with its audio; then send what should already sound there. What is taken back is
+  counted apart from losses.
+- **Edits never leave a note hanging.** Audio connections fade; events cannot. When what feeds an event input changes (a
+  connection or control feed removed, a source removed or replaced, the feeds reordered) or its node leaves, the node
+  reads a reset on that input at the adoption frame, and decides what to release.
+- **Parameters are changes:** a step to a value, or a ramp to a value over a number of frames, with the same timing,
+  delivery and retraction as events. Smoothing stays the node's job: it reads the target, the length and where the last
+  change started.
 - **Device stop.** After you stop the device, control takes everything back without waiting, even if the device calls
   once more.
 - **Offline** rendering runs the same plan and node code, and gives the same output, bit for bit.
 
-The audio thread never allocates, frees, locks or makes a system call.
+The audio thread never allocates, frees, locks or makes a system call. Event delay rings are allocated and freed on the
+control thread, like delay lines. Nothing is dropped silently: every refusal, and every late, deferred, retracted, cut
+or dropped item, is counted in `Status`.
+
+```rust,ignore
+control.send(seq, 0, note_on, Time::Heard(96_000))?; // timeline content
+control.set_param(synth, 0, Change::Ramp { to: 0.5, frames: 480 }, Time::Heard(96_000))?;
+control.retract(Retract::node(seq, Time::Heard(100_000)))?; // the user edited what follows
+control.seek(Time::Heard(192_000))?; // take everything back, reset every event input
+```
+
+## Notes between authors: `leyline-notes`
+
+A second, small crate in this repository, `crates/leyline-notes`, defines a standard note event, so that nodes from
+different authors interoperate. Use `NoteEvent` as your `Node::Event`, or wrap it in your own enum beside region,
+transport and other application events.
+
+- `NoteEvent`: note on and off with an id, a channel, a key and a velocity; a choke; per-note expression; channel
+  controllers; pitch bend; all notes off. Values are normalised floats.
+- `NoteId`: a note's handle, separate from its key, so overlapping notes on one key and per-note expression work. Key by
+  `(EventIn::feed, NoteId)` when merging sources.
+- `HeldNotes<N>`: the notes sounding in a node, without allocating, so a reset can release exactly what came through
+  one feed or all of them.
+- MIDI 1.0 channel-message conversion, behind the `midi1` feature, on by default.
+
+It depends on nothing, allocates nothing and needs no `std`. `leyline` does not depend on it.
+
+## Caps
+
+Everything the audio thread touches is sized at creation from `Config`. A description over a cap is refused with a
+typed error, and nothing changes. Version 2 adds these caps (defaults from `Config::new`):
+
+| Cap | Default |
+|---|---|
+| `max_event_ports_per_node` | 8 inputs, and 8 outputs |
+| `max_event_connections`, counting control feeds | 1,024 |
+| `max_events_per_output`, per run | 256 |
+| `max_events_per_input`, per run, for delayed connections and control's sends | 1,024 |
+| `delayed_events_per_connection` | 256 |
+| `max_event_delay_bytes`, all event delay rings | 4 MiB |
+| `timed_send_capacity`, sends not yet delivered | 8,192 |
+| `send_queue_len`, every message from control (replaces `param_queue_len`) | 1,024 |
+| `seek_queue_len` | 8 |
+
+`Config::event_bytes` reports what event delivery allocates at creation, and `PlanInfo::event_bytes` each plan's event
+buffers.
 
 ## Measured
 
@@ -134,6 +216,9 @@ On an Intel i7-7700 (Linux), 1,000 nodes, 128-frame blocks at 48 kHz, from
 | One wide fan-in | 1.29 % | 2.56 % | at most 1.1 ms |
 | A random graph | 2.37 % | 4.19 % | at most 1.5 ms |
 
+These figures are version 1's; version 2 has not been re-measured yet. The benchmark's nodes have no event ports, which
+in version 2 cost one branch per node per run.
+
 ## Platforms
 
 | Platform | Status |
@@ -141,20 +226,42 @@ On an Intel i7-7700 (Linux), 1,000 nodes, 128-frame blocks at 48 kHz, from
 | macOS, Linux and Windows | Tests pass |
 | Web (wasm32), Android, iOS | Builds |
 
-Only `std` is used, with no required CPU feature.
+`leyline` uses only `std`, with no required CPU feature and no dependency. `leyline-notes` needs no `std` and has no
+dependency.
 
 ## Tests
 
 ```text
-cargo test --release                                   # every test
+cargo test --workspace --release                       # every test, both crates
+cargo run -p leyline-notes --example sequencer          # the event example
 RUSTFLAGS="--cfg loom" cargo test --release --lib loom # the concurrency models, each run two ways
-bash crates/leyline/scripts/mutants.sh                 # each deliberate bug must be caught by a model
+bash crates/leyline/scripts/mutants.sh                 # each deliberate bug must be caught
 cargo +nightly miri test --lib --test state --test delay
 ```
 
+- **Delivery** is checked against frames worked out by hand (`tests/sends.rs`): heard and processing times through
+  nodes with latency, before and after an edit that changes the latency, and `Now` and `NowPlus`.
+- **Block cuts** (`tests/reference.rs`): random graphs, sends and retractions under random block cuts give the same
+  delivered events as a small reference model.
+- **Events, resets, retraction and parameters** have a file each (`tests/events.rs`, `tests/resets.rs`,
+  `tests/retract.rs`, `tests/params.rs`): merging, order on one connection across a delay change, rings, refused
+  pushes, late against deferred, every reset cause, seeks, retraction by node, frame and scope, steps and ramps.
+- **Memory** (`tests/alloc.rs`): a counting allocator shows the audio thread never allocates or frees, including across
+  event ring attach and detach.
+- **Caps** (`tests/caps.rs`): every cap, the new event caps included, refuses with a typed error and changes nothing.
+- **Concurrency**: the loom models cover the mailbox, the rings, the ownership word, freeing, and in version 2 the
+  message ring with its credits, sends following their plan, event-slot reuse and ring attach and detach.
+
+The mutant script has two sections, each with its own unmutated baseline. **Loom**: each mutant is built with
+`--cfg loom --cfg leyline_mutant="NAME"` and at least one of its listed models must fail. **Behaviour**: each mutant is
+built with `--cfg leyline_mutant="NAME"` into its own target directory and at least one of its listed integration tests
+must fail. A mutant that survives, or does not compile, fails the script. `LEYLINE_MUTANTS=loom` or `behaviour` runs one
+section; names given as arguments run only those mutants.
+
 ## Not yet
 
-- Event ports (notes, MIDI) between nodes: planned for the next version.
+- Per-parameter or per-port latency: a node's latency applies to its events and parameters as to its audio.
+- Connections from event outputs to parameters.
 - Running the levels of a plan in parallel: the plan keeps its levels for that.
 - The compiler from an edit model to a graph: a separate crate, later.
 

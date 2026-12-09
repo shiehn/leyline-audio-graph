@@ -2,7 +2,8 @@
 //! - Kahn's topological sort [Kahn 1962];
 //! - extraction of one cycle;
 //! - Tarjan's strongly connected components [Tarjan 1972];
-//! - longest-path levels [Sugiyama et al. 1981].
+//! - longest-path levels [Sugiyama et al. 1981];
+//! - reverse reachability.
 //!
 //! All of them are iterative, so a deep graph cannot overflow the stack.
 //! All of them are deterministic: ties go to the lower index, and successors
@@ -215,6 +216,25 @@ pub(crate) fn levels(g: &Csr, order: &[u32]) -> Vec<u32> {
     level
 }
 
+/// The nodes from which some seed can be reached along `g`'s edges, the
+/// seeds included: one reverse search.
+pub(crate) fn reaching(g: &Csr, seeds: &[bool]) -> Vec<bool> {
+    let rev = g.reversed();
+    let mut seen = seeds.to_vec();
+    let mut stack: Vec<u32> = (0..seen.len() as u32)
+        .filter(|&v| seen[v as usize])
+        .collect();
+    while let Some(v) = stack.pop() {
+        for &u in rev.succ(v as usize) {
+            if !seen[u as usize] {
+                seen[u as usize] = true;
+                stack.push(u);
+            }
+        }
+    }
+    seen
+}
+
 #[cfg(all(test, not(loom), not(miri)))] // no unsafe code here, and too slow under Miri
 mod tests {
     use super::*;
@@ -273,5 +293,14 @@ mod tests {
         let g = Csr::from_edges(4, &[(0, 1), (1, 3), (0, 3), (2, 3)]);
         let order = kahn(&g).expect("acyclic");
         assert_eq!(levels(&g, &order), vec![0, 1, 0, 2]);
+    }
+
+    #[test]
+    fn reaching_walks_backwards_from_the_seeds() {
+        // 0 -> 1 -> 2, 3 -> 1, 4 alone, 2 -> 5. Seed: 2.
+        let g = Csr::from_edges(6, &[(0, 1), (1, 2), (3, 1), (2, 5)]);
+        let seeds = [false, false, true, false, false, false];
+        let r = reaching(&g, &seeds);
+        assert_eq!(r, vec![true, true, true, true, false, false]);
     }
 }

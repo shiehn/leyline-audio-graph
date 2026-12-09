@@ -1,46 +1,59 @@
-//! Parameter changes: messages, hold credits, the hold and carry lists, and
-//! the per-block event table.
+//! The message ring from control to audio, its credits, and the runner's end
+//! of it: the timed-send store and the seek ring.
 //!
-//! # The path of a change
+//! # One ring for every message
 //!
-//! 1. **Control** resolves the identity to an instance `(slot, incarnation)`
-//!    and pushes a [`Msg`] on an SPSC ring.
-//!    - A message whose instance may exist only in a plan the runner has not
-//!      adopted yet must carry a **hold credit**. Control takes the credit
-//!      first.
-//!    - With no credit left, `set_param` returns `QueueFull`. So does a full
-//!      ring. Each case is counted.
-//! 2. **At a block start, before the runner takes from the mailbox,**
-//!    [`Pipeline::collect`] pops what is available into an audio-private
-//!    inbox.
-//!    - The Acquire of each pop happens-after control published any plan it
-//!      published before sending.
-//!    - So the take that follows sees that plan, and a message is never
-//!      judged against an older view than the one control had.
-//! 3. **After the adoption decision,** [`Pipeline::route`] places every
-//!    message. It looks at the held messages first, then the carried ones,
-//!    then the inbox. Each message is:
-//!    - delivered into the [`EventTable`] at its frame;
-//!    - delivered at the adoption point, if its instance starts there;
-//!    - kept: *held* while its instance exists only in a plan waiting beyond
-//!      this block, or *carried* while its offset lies past this block (its
-//!      offset is then reduced by the block length);
-//!    - dropped and counted, if its instance is in no plan the runner holds.
+//! Control's event sends, parameter changes, retractions and seek markers
+//! travel on one SPSC ring of `send_queue_len` [`Msg`]s, so they keep their
+//! order by construction.
 //!
-//! Messages keep their arrival order: events are sorted by frame, then by
-//! arrival.
+//! # Credits
 //!
-//! # Bounds
+//! - Every event send and every parameter change takes a **credit** before it
+//!   is pushed. There are `timed_send_capacity` of them, one per entry of the
+//!   store, so the store never overflows. With none left, the message is
+//!   refused with `SendError::RoomFull`.
+//! - Every reset marker takes a **seek credit**, one per place in the seek
+//!   ring. It comes back when every op is past the marker.
+//! - Retractions take none.
+//! - A full ring refuses with `SendError::QueueFull`, and the credit taken
+//!   for the message is given back at once.
+//! - Only control takes credits. The runner gives them back, with Release, at
+//!   the end of each chunk, for every entry that left the store: delivered,
+//!   dropped, retracted or retired.
 //!
-//! Let `Q` be the queue length and `H` the hold capacity (equal to `Q`).
-//! - **Credits.** Every message in the hold list owns a credit, and there are
-//!   `H` credits. So the hold list never overflows.
-//! - **Carry and inbox.** The carry list holds only messages without a
-//!   credit. `collect` stops popping when the inbox plus the carry list reach
-//!   `Q`, so neither overflows. The excess waits in the ring, and control sees
-//!   `QueueFull`.
-//! - **Events.** One block carries at most `Q + H` events. That is within
-//!   `Config::event_capacity`, which is `3 Q`.
+//! # The store
+//!
+//! A slab of `timed_send_capacity` entries, allocated at creation.
+//! - Each state slot has two doubly linked lists: heard-time entries sorted
+//!   by heard frame, and processing-time entries sorted by processing frame.
+//!   A lead change shifts every heard key of a node by the same amount, so
+//!   each list stays sorted under any plan. Equal keys keep arrival order.
+//! - `Now` and `NowPlus` get a processing frame when their instance first
+//!   runs after collection: the start of that chunk plus the offset. An
+//!   instance that takes over inside the chunk takes the later of its
+//!   adoption point and the offset. One that waits for a plan beyond the
+//!   chunk waits in a list of its own, and gets its frame at adoption.
+//! - **Delivery** merges an op's two list heads by (processing frame,
+//!   arrival), up to the end of the run. Heard frames are converted with the
+//!   op's lead in the plan that runs. Only the exact instance takes an entry.
+//! - **Late and deferred.** An entry already past when it can first be
+//!   delivered is late. One that does not fit its run's room stays and is
+//!   deferred. Both sit at frame 0 of the run that takes them, and each is
+//!   counted.
+//! - **Retraction** removes a suffix of each list, walking from the tail.
+//! - **Gone.** At each adoption, an entry whose plan is not newer than the
+//!   adopted one is dropped and counted when that plan does not run its
+//!   instance as a live node, when control no longer feeds its port, or when
+//!   its parameter index no longer exists.
+//!
+//! # The seek ring
+//!
+//! Markers wait in a ring of `seek_queue_len`. Each op takes each marker
+//! once (a per-slot sequence number), at the marker's frame converted with
+//! its lead. A marker retires, and its seek credit comes back, at the end of
+//! the first chunk that ends after its frame: no lead is negative, so every
+//! op that ran took it by then.
 //!
 //! # Why messages address an instance
 //!
@@ -49,45 +62,125 @@
 //! cannot reach the new node that reuses its slot.
 
 use crate::config::Config;
-use crate::error::ParamError;
+use crate::control::DeliveryStats;
+use crate::error::SendError;
+use crate::event::{EventIn, Incoming};
 use crate::ids::ParamIndex;
-use crate::plan::Refs;
 use crate::process::ParamEvent;
 use crate::ring::{self, Consumer, Producer};
 use crate::shared::Stats;
 use crate::sync::{AtomicU32, Ordering};
+use crate::time::{Change, Time};
 
 /// Mutant: match a message to a plan by slot alone, ignoring the incarnation.
-const MUTANT_SKIP_INCARNATION: bool = cfg!(leyline_mutant = "hold_skip_incarnation");
+const MUTANT_SKIP_INCARNATION: bool = cfg!(any(
+    leyline_mutant = "hold_skip_incarnation",
+    leyline_mutant = "send_skip_incarnation"
+));
+/// Mutant: a stored send gives its credit back as soon as it is placed.
+const MUTANT_CREDIT_EARLY: bool = cfg!(leyline_mutant = "send_credit_early");
+/// Mutant: a heard send is converted at collection, with the lead of the
+/// plan running then.
+const MUTANT_HEARD_AT_SEND: bool = cfg!(leyline_mutant = "heard_uses_running_lead_at_send");
+/// Mutant: a heard frame is used as a processing frame.
+const MUTANT_HEARD_IGNORES_LEAD: bool = cfg!(leyline_mutant = "heard_ignores_lead");
+/// Mutant: `NowPlus` drops its offset.
+const MUTANT_NOW_PLUS_NO_OFFSET: bool = cfg!(leyline_mutant = "now_plus_ignores_offset");
+/// Mutant: a late item is taken out of the store and never delivered.
+const MUTANT_LATE_DROPPED: bool = cfg!(leyline_mutant = "late_dropped");
+/// Mutant: a late item is delivered without its flag.
+const MUTANT_LATE_UNFLAGGED: bool = cfg!(leyline_mutant = "late_unflagged");
+/// Mutant: a late item is not counted.
+const MUTANT_LATE_UNCOUNTED: bool = cfg!(leyline_mutant = "late_uncounted");
+/// Mutant: a deferred item is also flagged, and counted, late.
+const MUTANT_DEFERRED_FLAGGED_LATE: bool = cfg!(leyline_mutant = "deferred_flagged_late");
+/// Mutant: a deferred item is not counted.
+const MUTANT_DEFERRED_UNCOUNTED: bool = cfg!(leyline_mutant = "deferred_uncounted");
+/// Mutant: a retraction takes back every entry of its scope, whatever its
+/// frame.
+const MUTANT_RETRACT_IGNORES_FROM: bool = cfg!(leyline_mutant = "retract_ignores_from");
+/// Mutant: a retracted entry is counted as a loss.
+const MUTANT_RETRACT_AS_LOSS: bool = cfg!(leyline_mutant = "retract_counts_as_loss");
+/// Mutant: the retractions collected in a block are applied before the sends
+/// that came before them.
+const MUTANT_RETRACT_FIRST: bool = cfg!(leyline_mutant = "retract_before_earlier_send");
+/// Mutant: a send for an instance that became a ghost is kept as if live.
+const MUTANT_SEND_TO_GHOST: bool = cfg!(leyline_mutant = "send_to_ghost");
+/// Mutant: a heard seek marker reaches every node at its heard frame.
+const MUTANT_SEEK_UNCONVERTED: bool = cfg!(leyline_mutant = "seek_unconverted");
+/// Mutant: a ramp is delivered as a step to its target.
+const MUTANT_RAMP_DROPPED: bool = cfg!(leyline_mutant = "ramp_frames_dropped");
 
-/// One parameter change, as sent by control.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) struct Msg {
+/// "No entry" in the list links.
+const NIL: u32 = u32::MAX;
+
+// ===== messages =====
+
+/// A node instance: a state slot and the incarnation that lives in it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Instance {
     pub(crate) slot: u32,
     pub(crate) inc: u32,
-    pub(crate) index: ParamIndex,
-    /// Frames from the start of the block in which the runner drains it.
-    pub(crate) offset: u32,
-    pub(crate) value: f64,
-    /// Whether the message owns a hold credit.
-    pub(crate) credit: bool,
 }
 
-// ===== hold credits =====
+/// What a timed send carries.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum Body<E> {
+    /// An event for event input `port`.
+    Event { port: u16, event: E },
+    /// A change of parameter `index`.
+    Param { index: ParamIndex, change: Change },
+}
 
-/// The hold list's room, as seen by control.
+/// An event send or a parameter change, addressed to one instance.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct Timed<E> {
+    pub(crate) slot: u32,
+    pub(crate) inc: u32,
+    /// The plan the identity was resolved against: the latest published one
+    /// at the time of the call.
+    pub(crate) plan: u64,
+    pub(crate) at: Time,
+    pub(crate) body: Body<E>,
+}
+
+/// A retraction: from `from` on, for one instance or for all.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct Retraction {
+    /// The instance, or `None` for every node.
+    pub(crate) target: Option<Instance>,
+    pub(crate) from: Time,
+    pub(crate) events: bool,
+    pub(crate) params: bool,
+}
+
+/// One message on the ring from control to audio.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum Msg<E> {
+    /// An event send or a parameter change. It owns a credit.
+    Send(Timed<E>),
+    /// A retraction. It owns no credit.
+    Retract(Retraction),
+    /// A seek marker for every event input. It owns a seek credit.
+    Reset { at: Time },
+}
+
+// ===== credits =====
+
+/// The room of an audio-side table, as seen by control.
 ///
-/// Control takes a credit before sending a message that may wait. The runner
-/// gives it back when the message leaves the pipeline. Only control takes
-/// credits, so a credit it saw cannot vanish before it takes it.
-pub(crate) struct HoldCredits {
+/// Control takes a credit before it sends a message that will occupy the
+/// table. The runner gives it back when the message leaves the table. Only
+/// control takes credits, so a credit it saw cannot vanish before it takes
+/// it.
+pub(crate) struct Credits {
     avail: AtomicU32,
 }
 
-impl HoldCredits {
-    /// `cap` credits: the hold list's capacity.
+impl Credits {
+    /// `cap` credits: the table's capacity.
     pub(crate) fn new(cap: u32) -> Self {
-        HoldCredits {
+        Credits {
             avail: AtomicU32::new(cap),
         }
     }
@@ -112,7 +205,7 @@ impl HoldCredits {
         }
     }
 
-    /// The credits left, for tests and statistics.
+    /// The credits left, for tests.
     #[cfg(test)]
     pub(crate) fn available(&self) -> u32 {
         self.avail.load(Ordering::Acquire)
@@ -121,427 +214,901 @@ impl HoldCredits {
 
 // ===== control's end =====
 
-/// Control's end of the parameter queue.
-pub(crate) struct Sender {
-    tx: Producer<Msg>,
+/// Control's end of the message ring.
+pub(crate) struct Sender<E> {
+    tx: Producer<Msg<E>>,
 }
 
-impl Sender {
-    /// Sends `msg`, taking a hold credit first if `msg.credit` is set.
+impl<E> Sender<E> {
+    /// Sends `msg`, taking one of `credits` first, if given.
     ///
     /// # Errors
     ///
-    /// Returns [`ParamError::QueueFull`] if no credit is left (counted as
-    /// `hold_full`) or the ring is full (counted as `queue_full`). In both
-    /// cases nothing was sent, and no credit is kept.
+    /// - [`SendError::RoomFull`] if no credit is left, counted as
+    ///   `room_full`.
+    /// - [`SendError::QueueFull`] if the ring is full, counted as
+    ///   `queue_full`.
+    ///
+    /// In both cases nothing was sent, and no credit is kept.
     pub(crate) fn send(
         &mut self,
-        msg: Msg,
-        credits: &HoldCredits,
+        msg: Msg<E>,
+        credits: Option<&Credits>,
         stats: &Stats,
-    ) -> Result<(), ParamError> {
-        if msg.credit && !credits.try_reserve() {
-            stats.add_hold_full();
-            return Err(ParamError::QueueFull);
+    ) -> Result<(), SendError> {
+        if !credits.is_none_or(Credits::try_reserve) {
+            stats.add_room_full();
+            return Err(SendError::RoomFull);
         }
         match self.tx.push(msg) {
             Ok(()) => Ok(()),
             Err(_) => {
-                if msg.credit {
-                    credits.give_back(1);
+                if let Some(c) = credits {
+                    c.give_back(1);
                 }
                 stats.add_queue_full();
-                Err(ParamError::QueueFull)
+                Err(SendError::QueueFull)
             }
         }
     }
+
+    /// Sends a retraction and a reset marker back to back, or neither.
+    ///
+    /// The marker takes one of `seeks` first. The ring's room is checked
+    /// before anything is pushed, and only the consumer frees places, so both
+    /// pushes then succeed.
+    ///
+    /// # Errors
+    ///
+    /// As [`send`](Self::send). A refusal is counted once.
+    pub(crate) fn seek(
+        &mut self,
+        retract: Msg<E>,
+        reset: Msg<E>,
+        seeks: &Credits,
+        stats: &Stats,
+    ) -> Result<(), SendError> {
+        if !seeks.try_reserve() {
+            stats.add_room_full();
+            return Err(SendError::RoomFull);
+        }
+        if self.tx.room() < 2 {
+            seeks.give_back(1);
+            stats.add_queue_full();
+            return Err(SendError::QueueFull);
+        }
+        let pushed = self.tx.push(retract).is_ok() && self.tx.push(reset).is_ok();
+        debug_assert!(pushed, "the room checked above cannot shrink");
+        Ok(())
+    }
 }
 
-// ===== the runner's end =====
+// ===== what the store needs to know about plans =====
 
-/// A message in the runner's hands, with its arrival number.
-#[derive(Copy, Clone, Debug)]
-struct Entry {
-    msg: Msg,
-    seq: u64,
+/// What the store needs to know about a plan the runner holds.
+pub(crate) trait Lookup {
+    /// The plan's identity.
+    fn id(&self) -> u64;
+    /// The lead of instance `(slot, inc)`, and whether it is a ghost, if the
+    /// plan runs it.
+    fn find(&self, slot: u32, inc: u32) -> Option<(u64, bool)>;
+    /// As [`find`](Self::find), for whichever instance the plan runs in
+    /// `slot`.
+    fn find_slot(&self, slot: u32) -> Option<(u64, bool)>;
+    /// Whether control feeds event input `port` of instance `(slot, inc)`.
+    fn fed(&self, slot: u32, inc: u32, port: u16) -> bool;
+    /// The parameter count of instance `(slot, inc)` in this plan. The
+    /// default knows no limit.
+    fn param_count(&self, slot: u32, inc: u32) -> u16 {
+        let _ = (slot, inc);
+        u16::MAX
+    }
 }
 
-/// The plans a block runs, as far as parameter routing is concerned.
-#[derive(Copy, Clone)]
-pub(crate) struct View<'a> {
-    /// The plan running from frame 0, if any.
-    pub(crate) first: Option<&'a Refs>,
-    /// A plan taking over inside this block at frame `k`, with
-    /// `0 < k < frames`.
-    pub(crate) second: Option<(&'a Refs, u32)>,
-    /// A plan waiting beyond this block.
-    pub(crate) later: Option<&'a Refs>,
-    /// Frames in this block.
-    pub(crate) frames: u32,
-}
-
-/// Where a message goes this block.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Dest {
-    /// Into the event table, at this frame.
-    Event(u32),
-    /// Kept for later blocks, with this offset.
-    Keep(u32),
-    /// Its instance is in no plan the runner holds.
-    Drop,
-}
-
-#[inline]
-fn has(refs: &Refs, slot: u32, inc: u32) -> bool {
+fn find(l: &dyn Lookup, slot: u32, inc: u32) -> Option<(u64, bool)> {
     if MUTANT_SKIP_INCARNATION {
-        refs.slots.iter().any(|r| r.slot == slot)
+        l.find_slot(slot)
     } else {
-        refs.contains(slot, inc)
+        l.find(slot, inc)
     }
 }
 
-/// Decides where a message for `(slot, inc)` at `offset` goes in a block
-/// described by `v`.
-fn classify(v: &View<'_>, slot: u32, inc: u32, offset: u32) -> Dest {
-    let in_first = v.first.is_some_and(|r| has(r, slot, inc));
-    let in_second = v.second.is_some_and(|(r, _)| has(r, slot, inc));
-    let in_later = v.later.is_some_and(|r| has(r, slot, inc));
-    let k = v.second.map_or(v.frames, |(_, k)| k.min(v.frames));
-    if offset < v.frames {
-        let at = if offset < k {
-            if in_first {
-                Some(offset)
-            } else if in_second {
-                // The instance starts at the adoption point: clamp to it.
-                Some(k)
-            } else {
-                None
-            }
-        } else if in_second {
-            Some(offset)
-        } else {
-            // It was meant for the old plan, after that plan stopped.
-            None
-        };
-        match at {
-            Some(f) => Dest::Event(f),
-            None if in_later => Dest::Keep(0),
-            None => Dest::Drop,
-        }
-    } else {
-        let at_end = if v.second.is_some() {
-            in_second
-        } else {
-            in_first
-        };
-        if at_end || in_later {
-            Dest::Keep(offset - v.frames)
-        } else {
-            Dest::Drop
-        }
+/// Whether plan `l` runs instance `(slot, inc)` live, and can deliver `body`
+/// to it: its port fed by control, or its parameter index in range.
+fn live<E>(l: &dyn Lookup, slot: u32, inc: u32, body: &Body<E>) -> bool {
+    match find(l, slot, inc) {
+        Some((_, true)) => MUTANT_SEND_TO_GHOST,
+        Some((_, false)) => match *body {
+            Body::Event { port, .. } => MUTANT_SKIP_INCARNATION || l.fed(slot, inc, port),
+            Body::Param { index, .. } => index < l.param_count(slot, inc),
+        },
+        None => false,
     }
 }
 
-#[derive(Default)]
-struct Tally {
-    dropped: u32,
-    credits: u32,
+/// The plans of one chunk, as message routing sees them.
+pub(crate) struct Chunk<'a> {
+    /// The plan running from the chunk's start, if any.
+    pub(crate) cur: Option<&'a dyn Lookup>,
+    /// The scheduled plan, if any.
+    pub(crate) next: Option<&'a dyn Lookup>,
+    /// Where `next` takes over inside this chunk, or `None` if it waits
+    /// beyond it.
+    pub(crate) split: Option<u32>,
+    /// The engine frame of the chunk's start.
+    pub(crate) start: u64,
 }
 
-impl Tally {
-    fn lose(&mut self, credit: bool) {
-        self.dropped += 1;
-        if credit {
-            self.credits += 1;
-        }
+/// One op's view of a run, for delivery.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Window {
+    pub(crate) slot: u32,
+    pub(crate) inc: u32,
+    /// The op's lead in the plan that runs.
+    pub(crate) lead: u64,
+    /// The engine frame of the run's first sample.
+    pub(crate) start: u64,
+    /// The engine frame after the run's last sample.
+    pub(crate) end: u64,
+}
+
+// ===== the store =====
+
+/// When an entry is due.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Due {
+    Heard(u64),
+    Proc(u64),
+    /// `Now` or `NowPlus` for an instance that waits for its plan.
+    Unfixed(u32),
+}
+
+/// The processing frame of `due` at a node whose lead is `lead`.
+fn proc_frame(due: Due, lead: u64) -> u64 {
+    match due {
+        Due::Heard(h) if MUTANT_HEARD_IGNORES_LEAD => h,
+        Due::Heard(h) => h.saturating_sub(lead),
+        Due::Proc(p) => p,
+        Due::Unfixed(_) => u64::MAX,
     }
 }
 
-/// Places one entry. Returns `true` if it is kept for a later block.
-fn place(e: &mut Entry, view: &View<'_>, events: &mut EventTable, tally: &mut Tally) -> bool {
-    let m = e.msg;
-    match classify(view, m.slot, m.inc, m.offset) {
-        Dest::Event(frame) => {
-            let ev = ParamEvent {
-                frame,
-                index: m.index,
-                value: m.value,
-            };
-            if !events.push(m.slot, e.seq, ev) {
-                tally.dropped += 1;
-            }
-            if m.credit {
-                tally.credits += 1;
-            }
-            false
-        }
-        Dest::Keep(rest) => {
-            e.msg.offset = rest;
-            true
-        }
-        Dest::Drop => {
-            tally.lose(m.credit);
-            false
-        }
-    }
-}
-
-/// The runner's end of the parameter queue, with its private lists.
-pub(crate) struct Pipeline {
-    rx: Consumer<Msg>,
-    inbox: Vec<Entry>,
-    /// Messages that own a credit and wait: for a plan, or for their offset.
-    held: Vec<Entry>,
-    /// Messages without a credit whose offset lies in a later block.
-    carry: Vec<Entry>,
-    queue_cap: usize,
-    hold_cap: usize,
+/// One send in the store.
+#[derive(Copy, Clone, Debug)]
+struct Entry<E> {
+    slot: u32,
+    inc: u32,
+    plan: u64,
     seq: u64,
+    due: Due,
+    /// `None` for a free entry.
+    body: Option<Body<E>>,
+    late: bool,
+    deferred: bool,
+    prev: u32,
+    next: u32,
 }
 
-impl Pipeline {
+impl<E> Entry<E> {
+    const EMPTY: Self = Entry {
+        slot: 0,
+        inc: 0,
+        plan: 0,
+        seq: 0,
+        due: Due::Unfixed(0),
+        body: None,
+        late: false,
+        deferred: false,
+        prev: NIL,
+        next: NIL,
+    };
+}
+
+/// What delivery does with one entry.
+enum Act {
+    Skip,
+    Take,
+    /// No room: it stays, deferred, late or not.
+    Defer(bool),
+}
+
+/// A list of the store.
+#[derive(Copy, Clone)]
+enum Lst {
+    /// A slot's heard (0) or processing (1) list.
+    Slot(u32, usize),
+    /// Entries waiting for their plan to fix their frame.
+    Pend,
+}
+
+/// The first time a retraction takes back.
+#[derive(Copy, Clone)]
+enum Since {
+    Heard(u64),
+    Proc(u64),
+}
+
+/// Whether an entry due at `due`, for a node whose lead is `lead`, is at or
+/// after `since`.
+fn retracted(due: Due, lead: u64, since: Since, start: u64) -> bool {
+    if MUTANT_RETRACT_IGNORES_FROM {
+        return true;
+    }
+    let (heard, proc) = match due {
+        Due::Heard(h) => (h, h.saturating_sub(lead)),
+        Due::Proc(p) => (p.saturating_add(lead), p),
+        Due::Unfixed(_) => (start.saturating_add(lead), start),
+    };
+    match since {
+        Since::Heard(h) => heard >= h,
+        Since::Proc(p) => proc >= p,
+    }
+}
+
+/// The lead of an instance in the latest plan of the chunk that runs it.
+fn lead_of(c: &Chunk<'_>, slot: u32, inc: u32) -> u64 {
+    c.next
+        .and_then(|l| l.find(slot, inc))
+        .or_else(|| c.cur.and_then(|l| l.find(slot, inc)))
+        .map_or(0, |(lead, _)| lead)
+}
+
+/// The lead of an instance in the plan running at the chunk's start, or in
+/// the scheduled plan if the running one does not hold it.
+fn running_lead(c: &Chunk<'_>, slot: u32, inc: u32) -> u64 {
+    c.cur
+        .and_then(|l| l.find(slot, inc))
+        .or_else(|| c.next.and_then(|l| l.find(slot, inc)))
+        .map_or(0, |(lead, _)| lead)
+}
+
+/// A queued seek marker.
+#[derive(Copy, Clone, Debug, Default)]
+struct Marker {
+    seq: u64,
+    heard: bool,
+    frame: u64,
+}
+
+/// What a retirement drops.
+#[derive(Default)]
+struct Lost {
+    params: u32,
+    events: u32,
+    seeks: u32,
+}
+
+impl Lost {
+    fn body<E>(&mut self, b: &Body<E>) {
+        match b {
+            Body::Param { .. } => self.params += 1,
+            Body::Event { .. } => self.events += 1,
+        }
+    }
+
+    fn count<E>(&mut self, msg: &Msg<E>) {
+        match msg {
+            Msg::Send(t) => self.body(&t.body),
+            Msg::Retract(_) => {}
+            Msg::Reset { .. } => self.seeks += 1,
+        }
+    }
+}
+
+/// The runner's end of the message ring, with the store and the seek ring.
+pub(crate) struct Pipeline<E> {
+    rx: Consumer<Msg<E>>,
+    inbox: Vec<(Msg<E>, u64)>,
+    queue_cap: usize,
+    seq: u64,
+    entries: Box<[Entry<E>]>,
+    free: Vec<u32>,
+    /// Per slot: `[heard, processing]`, each `[head, tail]`.
+    lists: Box<[[[u32; 2]; 2]]>,
+    pend: [u32; 2],
+    markers: Box<[Marker]>,
+    m_head: usize,
+    m_len: usize,
+    m_seq: u64,
+    /// Per slot: the last marker taken.
+    seen: Box<[u64]>,
+    /// Credits to give back at the end of the chunk.
+    owed: u32,
+    seeks_owed: u32,
+}
+
+impl<E: Copy> Pipeline<E> {
     /// Pops the available messages into the inbox. Call it at the block
     /// start, **before** taking from the mailbox.
     ///
-    /// It never allocates: it stops once the inbox plus the carry list reach
-    /// the queue length.
+    /// It never allocates: it stops once the inbox is full.
     pub(crate) fn collect(&mut self) {
-        while self.inbox.len() + self.carry.len() < self.queue_cap {
+        while self.inbox.len() < self.queue_cap {
             let Some(msg) = self.rx.pop() else {
                 break;
             };
-            self.inbox.push(Entry { msg, seq: self.seq });
+            self.inbox.push((msg, self.seq));
             self.seq += 1;
         }
     }
 
-    /// Places every held, carried and newly collected message for the block
-    /// described by `view`, then finishes `events` for the block.
-    ///
-    /// Credits of messages that left the pipeline are given back. Returns the
-    /// number of messages dropped because their instance is gone.
-    ///
-    /// Call [`EventTable::end`] for the previous block first.
-    pub(crate) fn route(
-        &mut self,
-        view: &View<'_>,
-        events: &mut EventTable,
-        credits: &HoldCredits,
-    ) -> u32 {
-        let mut tally = Tally::default();
-        self.held.retain_mut(|e| place(e, view, events, &mut tally));
-        self.carry
-            .retain_mut(|e| place(e, view, events, &mut tally));
-        let Pipeline {
-            inbox,
-            held,
-            carry,
-            queue_cap,
-            hold_cap,
-            ..
-        } = self;
-        for mut e in inbox.drain(..) {
-            if place(&mut e, view, events, &mut tally) {
-                let (list, cap) = if e.msg.credit {
-                    (&mut *held, *hold_cap)
-                } else {
-                    (&mut *carry, *queue_cap)
-                };
-                // By the bounds in the module documentation, there is always
-                // room. The check guards against a bug without allocating.
-                if list.len() < cap {
-                    list.push(e);
-                } else {
-                    tally.lose(e.msg.credit);
+    fn ent(&self, i: u32) -> Entry<E> {
+        self.entries[i as usize]
+    }
+
+    fn ent_mut(&mut self, i: u32) -> &mut Entry<E> {
+        &mut self.entries[i as usize]
+    }
+
+    fn list_of(e: &Entry<E>) -> Lst {
+        match e.due {
+            Due::Heard(_) => Lst::Slot(e.slot, 0),
+            Due::Proc(_) => Lst::Slot(e.slot, 1),
+            Due::Unfixed(_) => Lst::Pend,
+        }
+    }
+
+    fn ends(&mut self, l: Lst) -> &mut [u32; 2] {
+        match l {
+            Lst::Slot(s, k) => &mut self.lists[s as usize][k],
+            Lst::Pend => &mut self.pend,
+        }
+    }
+
+    fn key(&self, i: u32) -> u64 {
+        match self.ent(i).due {
+            Due::Heard(f) | Due::Proc(f) => f,
+            Due::Unfixed(_) => 0,
+        }
+    }
+
+    /// Links entry `i` into its list: after every entry with a key not
+    /// above its own, walking back from the tail.
+    fn insert(&mut self, i: u32) {
+        let e = self.ent(i);
+        let l = Self::list_of(&e);
+        let mut after = self.ends(l)[1];
+        if matches!(l, Lst::Slot(..)) {
+            let key = self.key(i);
+            while after != NIL && self.key(after) > key {
+                after = self.ent(after).prev;
+            }
+        }
+        let next = if after == NIL {
+            self.ends(l)[0]
+        } else {
+            self.ent(after).next
+        };
+        let m = self.ent_mut(i);
+        m.prev = after;
+        m.next = next;
+        if after == NIL {
+            self.ends(l)[0] = i;
+        } else {
+            self.ent_mut(after).next = i;
+        }
+        if next == NIL {
+            self.ends(l)[1] = i;
+        } else {
+            self.ent_mut(next).prev = i;
+        }
+    }
+
+    fn unlink(&mut self, i: u32) {
+        let e = self.ent(i);
+        let l = Self::list_of(&e);
+        if e.prev == NIL {
+            self.ends(l)[0] = e.next;
+        } else {
+            self.ent_mut(e.prev).next = e.next;
+        }
+        if e.next == NIL {
+            self.ends(l)[1] = e.prev;
+        } else {
+            self.ent_mut(e.next).prev = e.prev;
+        }
+    }
+
+    /// Removes entry `i` from the store, owing its credit back.
+    fn release(&mut self, i: u32) {
+        self.unlink(i);
+        *self.ent_mut(i) = Entry::EMPTY;
+        self.free.push(i);
+        self.owed += 1;
+    }
+
+    fn gone(d: &mut DeliveryStats, body: &Body<E>) {
+        match body {
+            Body::Event { .. } => d.events_dropped_gone += 1,
+            Body::Param { .. } => d.params_dropped_gone += 1,
+        }
+    }
+
+    /// Places every newly collected message for the chunk `c`.
+    pub(crate) fn route(&mut self, c: &Chunk<'_>, d: &mut DeliveryStats) {
+        let mut inbox = core::mem::take(&mut self.inbox);
+        if MUTANT_RETRACT_FIRST {
+            for (msg, _) in &inbox {
+                if let Msg::Retract(r) = msg {
+                    self.retract(c, r, d);
                 }
             }
         }
-        events.finish();
-        credits.give_back(tally.credits);
-        tally.dropped
+        for (msg, seq) in inbox.drain(..) {
+            match msg {
+                Msg::Send(t) => self.place(c, t, seq, d),
+                Msg::Retract(r) => {
+                    if !MUTANT_RETRACT_FIRST {
+                        self.retract(c, &r, d);
+                    }
+                }
+                Msg::Reset { at } => self.mark(c, at),
+            }
+        }
+        self.inbox = inbox;
     }
 
-    /// Messages in the hold list.
-    #[cfg(test)]
-    #[cfg(test)]
-    pub(crate) fn held_len(&self) -> usize {
-        self.held.len()
+    fn place(&mut self, c: &Chunk<'_>, t: Timed<E>, seq: u64, d: &mut DeliveryStats) {
+        let in_cur = c.cur.is_some_and(|l| live(l, t.slot, t.inc, &t.body));
+        let in_next = c.next.is_some_and(|l| live(l, t.slot, t.inc, &t.body));
+        let newest = c.next.or(c.cur).map(|l| l.id());
+        let lost = !in_cur && !in_next && newest.is_some_and(|id| id >= t.plan);
+        if lost || t.slot as usize >= self.lists.len() {
+            Self::gone(d, &t.body);
+            self.owed += 1;
+            return;
+        }
+        let due = match t.at {
+            Time::Heard(h) if MUTANT_HEARD_AT_SEND => {
+                Due::Proc(h.saturating_sub(running_lead(c, t.slot, t.inc)))
+            }
+            Time::Heard(h) => Due::Heard(h),
+            Time::Processing(p) => Due::Proc(p),
+            Time::Now | Time::NowPlus(_) => {
+                let o = if MUTANT_NOW_PLUS_NO_OFFSET {
+                    0
+                } else {
+                    t.at.now_offset().unwrap_or(0)
+                };
+                match (in_cur, in_next, c.split) {
+                    (true, _, _) => Due::Proc(c.start + u64::from(o)),
+                    (false, true, Some(k)) => Due::Proc(c.start + u64::from(o.max(k))),
+                    _ => Due::Unfixed(o),
+                }
+            }
+        };
+        let Some(i) = self.free.pop() else {
+            // By the credits, never: a slot is free for every message.
+            Self::gone(d, &t.body);
+            self.owed += 1;
+            return;
+        };
+        *self.ent_mut(i) = Entry {
+            slot: t.slot,
+            inc: t.inc,
+            plan: t.plan,
+            seq,
+            due,
+            body: Some(t.body),
+            late: false,
+            deferred: false,
+            prev: NIL,
+            next: NIL,
+        };
+        self.insert(i);
+        if MUTANT_CREDIT_EARLY {
+            self.owed += 1;
+        }
     }
 
-    /// Messages in the carry list.
+    fn hit(e: &Entry<E>, target: Option<(u32, u32)>, r: &Retraction) -> bool {
+        let who = target.is_none_or(|(s, inc)| s == e.slot && inc == e.inc);
+        let what = match e.body {
+            Some(Body::Event { .. }) => r.events,
+            Some(Body::Param { .. }) => r.params,
+            None => false,
+        };
+        who && what
+    }
+
+    fn take_back(&mut self, i: u32, d: &mut DeliveryStats) {
+        match self.ent(i).body {
+            Some(Body::Event { .. }) if MUTANT_RETRACT_AS_LOSS => d.events_dropped_gone += 1,
+            Some(Body::Param { .. }) if MUTANT_RETRACT_AS_LOSS => d.params_dropped_gone += 1,
+            Some(Body::Event { .. }) => d.events_retracted += 1,
+            Some(Body::Param { .. }) => d.params_retracted += 1,
+            None => return,
+        }
+        self.release(i);
+    }
+
+    fn retract(&mut self, c: &Chunk<'_>, r: &Retraction, d: &mut DeliveryStats) {
+        let since = match r.from {
+            Time::Heard(h) => Since::Heard(h),
+            Time::Processing(p) => Since::Proc(p),
+            t => Since::Proc(c.start + u64::from(t.now_offset().unwrap_or(0))),
+        };
+        let target = r.target.map(|t| (t.slot, t.inc));
+        match target {
+            Some((slot, _)) => {
+                if (slot as usize) < self.lists.len() {
+                    self.retract_slot(c, slot, target, since, r, d);
+                }
+            }
+            None => {
+                for slot in 0..self.lists.len() as u32 {
+                    self.retract_slot(c, slot, None, since, r, d);
+                }
+            }
+        }
+        let mut i = self.pend[0];
+        while i != NIL {
+            let e = self.ent(i);
+            let next = e.next;
+            let lead = lead_of(c, e.slot, e.inc);
+            if Self::hit(&e, target, r) && retracted(e.due, lead, since, c.start) {
+                self.take_back(i, d);
+            }
+            i = next;
+        }
+    }
+
+    /// Takes back the suffix of `slot`'s two lists that `r` covers.
+    fn retract_slot(
+        &mut self,
+        c: &Chunk<'_>,
+        slot: u32,
+        target: Option<(u32, u32)>,
+        since: Since,
+        r: &Retraction,
+        d: &mut DeliveryStats,
+    ) {
+        for k in 0..2 {
+            let mut i = self.lists[slot as usize][k][1];
+            while i != NIL {
+                let e = self.ent(i);
+                let prev = e.prev;
+                if !retracted(e.due, lead_of(c, e.slot, e.inc), since, c.start) {
+                    break;
+                }
+                if Self::hit(&e, target, r) {
+                    self.take_back(i, d);
+                }
+                i = prev;
+            }
+        }
+    }
+
+    fn mark(&mut self, c: &Chunk<'_>, at: Time) {
+        let (heard, frame) = match at {
+            Time::Heard(h) => (true, h),
+            Time::Processing(p) => (false, p),
+            t => (false, c.start + u64::from(t.now_offset().unwrap_or(0))),
+        };
+        let cap = self.markers.len();
+        if self.m_len >= cap {
+            // By the seek credits, never.
+            self.seeks_owed += 1;
+            return;
+        }
+        self.m_seq += 1;
+        let at = (self.m_head + self.m_len) % cap;
+        self.markers[at] = Marker {
+            seq: self.m_seq,
+            heard,
+            frame,
+        };
+        self.m_len += 1;
+    }
+
+    /// Hands `emit` the frame within the run, and lateness, of each marker
+    /// slot `slot` has not taken yet and that falls before `end` at lead
+    /// `lead`, in order. It stops at the first marker not yet due.
+    pub(crate) fn take_seeks(
+        &mut self,
+        slot: u32,
+        lead: u64,
+        start: u64,
+        end: u64,
+        mut emit: impl FnMut(u32, bool),
+    ) {
+        let Some(seen) = self.seen.get_mut(slot as usize) else {
+            return;
+        };
+        let cap = self.markers.len();
+        for k in 0..self.m_len {
+            let m = self.markers[(self.m_head + k) % cap];
+            if m.seq <= *seen {
+                continue;
+            }
+            let f = if m.heard && !MUTANT_SEEK_UNCONVERTED {
+                m.frame.saturating_sub(lead)
+            } else {
+                m.frame
+            };
+            if f >= end {
+                break;
+            }
+            emit(f.saturating_sub(start) as u32, f < start);
+            *seen = m.seq;
+        }
+    }
+
+    /// Ends a chunk that ended at engine frame `end`: retires the markers
+    /// every op is past, and gives back what is owed.
+    pub(crate) fn end_chunk(&mut self, end: u64, credits: &Credits, seeks: &Credits) {
+        let cap = self.markers.len();
+        while self.m_len > 0 && self.markers[self.m_head].frame < end {
+            self.m_head = (self.m_head + 1) % cap;
+            self.m_len -= 1;
+            self.seeks_owed += 1;
+        }
+        credits.give_back(core::mem::take(&mut self.owed));
+        seeks.give_back(core::mem::take(&mut self.seeks_owed));
+    }
+
+    /// Plan `new` takes over at engine frame `frame`, in the chunk that
+    /// starts at `start`: waiting `Now` entries of its instances get their
+    /// frame, and entries it shows gone are dropped and counted.
+    pub(crate) fn adopt(
+        &mut self,
+        new: &dyn Lookup,
+        frame: u64,
+        start: u64,
+        d: &mut DeliveryStats,
+    ) {
+        let id = new.id();
+        for i in 0..self.entries.len() as u32 {
+            let e = self.ent(i);
+            let Some(body) = e.body else {
+                continue;
+            };
+            if live(new, e.slot, e.inc, &body) {
+                if let Due::Unfixed(o) = e.due {
+                    self.unlink(i);
+                    self.ent_mut(i).due = Due::Proc(frame.max(start + u64::from(o)));
+                    self.insert(i);
+                }
+            } else if e.plan <= id {
+                Self::gone(d, &body);
+                self.release(i);
+            }
+        }
+    }
+
+    /// Walks the entries of `w`'s slot due before `w.end`, in (processing
+    /// frame, arrival) order, handing each of its instance to `f`.
+    fn walk(&mut self, w: &Window, mut f: impl FnMut(&Entry<E>, u64) -> Act) {
+        let Some(l) = self.lists.get(w.slot as usize).copied() else {
+            return;
+        };
+        let (mut h, mut p) = (l[0][0], l[1][0]);
+        loop {
+            let hk = (h != NIL).then(|| {
+                let e = self.ent(h);
+                (proc_frame(e.due, w.lead), e.seq)
+            });
+            let pk = (p != NIL).then(|| {
+                let e = self.ent(p);
+                (proc_frame(e.due, w.lead), e.seq)
+            });
+            let (i, frame) = match (hk, pk) {
+                (Some(a), Some(b)) if a <= b => {
+                    let i = h;
+                    h = self.ent(h).next;
+                    (i, a.0)
+                }
+                (Some(a), None) => {
+                    let i = h;
+                    h = self.ent(h).next;
+                    (i, a.0)
+                }
+                (_, Some(b)) => {
+                    let i = p;
+                    p = self.ent(p).next;
+                    (i, b.0)
+                }
+                (None, None) => break,
+            };
+            if frame >= w.end {
+                break;
+            }
+            let e = self.ent(i);
+            if e.inc != w.inc && !MUTANT_SKIP_INCARNATION {
+                continue;
+            }
+            match f(&e, frame) {
+                Act::Skip => {}
+                Act::Defer(late) => {
+                    let m = self.ent_mut(i);
+                    m.deferred = true;
+                    m.late = late || MUTANT_DEFERRED_FLAGGED_LATE;
+                }
+                Act::Take => self.release(i),
+            }
+        }
+    }
+
+    /// The parameter changes of `w`, at most `cap`, into `out`, sorted by
+    /// frame, then arrival. The rest stay, deferred.
+    pub(crate) fn take_params(
+        &mut self,
+        w: &Window,
+        cap: usize,
+        out: &mut Vec<ParamEvent>,
+        d: &mut DeliveryStats,
+    ) {
+        out.clear();
+        let cap = cap.min(out.capacity());
+        let start = w.start;
+        self.walk(w, |e, frame| {
+            let Some(Body::Param { index, change }) = e.body else {
+                return Act::Skip;
+            };
+            let late = e.late || (!e.deferred && frame < start);
+            if out.len() >= cap {
+                return Act::Defer(late);
+            }
+            if late && MUTANT_LATE_DROPPED {
+                return Act::Take;
+            }
+            let change = if MUTANT_RAMP_DROPPED {
+                Change::Step(change.target())
+            } else {
+                change
+            };
+            out.push(ParamEvent {
+                frame: frame.saturating_sub(start) as u32,
+                index,
+                change,
+                late: late && !MUTANT_LATE_UNFLAGGED,
+                deferred: e.deferred,
+            });
+            if !MUTANT_LATE_UNCOUNTED {
+                d.params_late += u64::from(late);
+            }
+            if !MUTANT_DEFERRED_UNCOUNTED {
+                d.params_deferred += u64::from(e.deferred);
+            }
+            Act::Take
+        });
+    }
+
+    /// Hands `emit` the events of `w` for event input `port`, at most
+    /// `room`, as items of feed `feed`. The rest stay, deferred. Returns how
+    /// many it handed.
+    pub(crate) fn take_events(
+        &mut self,
+        w: &Window,
+        port: u16,
+        feed: u16,
+        room: usize,
+        d: &mut DeliveryStats,
+        mut emit: impl FnMut(EventIn<E>),
+    ) -> usize {
+        let mut n = 0;
+        let start = w.start;
+        self.walk(w, |e, frame| {
+            let Some(Body::Event { port: p, event }) = e.body else {
+                return Act::Skip;
+            };
+            if p != port {
+                return Act::Skip;
+            }
+            let late = e.late || (!e.deferred && frame < start);
+            if n >= room {
+                return Act::Defer(late);
+            }
+            if late && MUTANT_LATE_DROPPED {
+                return Act::Take;
+            }
+            emit(EventIn {
+                frame: frame.saturating_sub(start) as u32,
+                late: late && !MUTANT_LATE_UNFLAGGED,
+                deferred: e.deferred,
+                feed,
+                kind: Incoming::Event(event),
+            });
+            n += 1;
+            if !MUTANT_LATE_UNCOUNTED {
+                d.events_late += u64::from(late);
+            }
+            if !MUTANT_DEFERRED_UNCOUNTED {
+                d.events_deferred += u64::from(e.deferred);
+            }
+            Act::Take
+        });
+        n
+    }
+
+    /// Drops every message the pipeline holds or the ring still carries, and
+    /// gives every credit back. Control calls it at shutdown, while it holds
+    /// the runner role.
+    ///
+    /// Returns the parameter changes and the events dropped.
+    pub(crate) fn drop_all(&mut self, credits: &Credits, seeks: &Credits) -> (u32, u32) {
+        let mut lost = Lost::default();
+        for i in 0..self.entries.len() as u32 {
+            if let Some(body) = self.ent(i).body {
+                lost.body(&body);
+                *self.ent_mut(i) = Entry::EMPTY;
+                self.free.push(i);
+            }
+        }
+        for l in self.lists.iter_mut() {
+            *l = [[NIL; 2]; 2];
+        }
+        self.pend = [NIL; 2];
+        for (msg, _) in self.inbox.drain(..) {
+            lost.count(&msg);
+        }
+        while let Some(msg) = self.rx.pop() {
+            lost.count(&msg);
+        }
+        lost.seeks += self.m_len as u32;
+        self.m_len = 0;
+        self.m_head = 0;
+        credits.give_back(lost.params + lost.events + core::mem::take(&mut self.owed));
+        seeks.give_back(lost.seeks + core::mem::take(&mut self.seeks_owed));
+        (lost.params, lost.events)
+    }
+
+    /// Entries in the store.
     #[cfg(test)]
-    #[cfg(test)]
-    pub(crate) fn carry_len(&self) -> usize {
-        self.carry.len()
+    pub(crate) fn stored(&self) -> usize {
+        self.entries.iter().filter(|e| e.body.is_some()).count()
     }
 }
 
-/// Creates the parameter queue with every list allocated from `cfg`.
-pub(crate) fn param_channel(cfg: &Config) -> (Sender, Pipeline) {
-    let q = cfg.param_queue_len as usize;
-    let h = cfg.hold_capacity();
+/// Creates the message ring with every list allocated from `cfg`.
+pub(crate) fn message_channel<E>(cfg: &Config) -> (Sender<E>, Pipeline<E>) {
+    let q = cfg.send_queue_len as usize;
+    let c = cfg.timed_send_capacity as usize;
+    let slots = cfg.slot_capacity();
     let (tx, rx) = ring::channel(q);
     (
         Sender { tx },
         Pipeline {
             rx,
             inbox: Vec::with_capacity(q),
-            held: Vec::with_capacity(h),
-            carry: Vec::with_capacity(q),
             queue_cap: q,
-            hold_cap: h,
             seq: 0,
+            entries: (0..c).map(|_| Entry::EMPTY).collect(),
+            free: (0..c as u32).rev().collect(),
+            lists: vec![[[NIL; 2]; 2]; slots].into_boxed_slice(),
+            pend: [NIL; 2],
+            markers: vec![Marker::default(); usize::from(cfg.seek_queue_len).max(1)]
+                .into_boxed_slice(),
+            m_head: 0,
+            m_len: 0,
+            m_seq: 0,
+            seen: vec![0; slots].into_boxed_slice(),
+            owed: 0,
+            seeks_owed: 0,
         },
     )
 }
 
-// ===== the event table =====
-
-#[derive(Copy, Clone, Debug)]
-struct Staged {
-    slot: u32,
-    seq: u64,
-    ev: ParamEvent,
-}
-
-/// One block's parameter events, grouped by state slot and sorted by frame,
-/// then by arrival.
-///
-/// **The steps of one block**
-/// 1. [`Pipeline::route`] fills it and calls `finish`.
-/// 2. Each run takes its node's events with [`get`](Self::get).
-/// 3. A block split at `k` calls [`advance`](Self::advance)`(k)` between its
-///    two runs. That removes the events the first run used and rebases the
-///    rest to the second run.
-/// 4. [`end`](Self::end) closes the block.
-///
-/// **What is counted as dropped:** events of a node that did not run, for
-///   example because it left the graph at the split.
-///
-/// **Cost.** Reset and lookup take time proportional to the events, not the
-/// slots. Nothing allocates after creation, and the sort is in place.
-pub(crate) struct EventTable {
-    staged: Vec<Staged>,
-    events: Vec<ParamEvent>,
-    start: Box<[u32]>,
-    len: Box<[u32]>,
-    claimed: Box<[bool]>,
-    touched: Vec<u32>,
-    cap: usize,
-}
-
-impl EventTable {
-    /// A table for `slots` state slots and at most `cap` events per block.
-    pub(crate) fn new(slots: usize, cap: usize) -> Self {
-        EventTable {
-            staged: Vec::with_capacity(cap),
-            events: Vec::with_capacity(cap),
-            start: vec![0; slots].into_boxed_slice(),
-            len: vec![0; slots].into_boxed_slice(),
-            claimed: vec![false; slots].into_boxed_slice(),
-            touched: Vec::with_capacity(cap),
-            cap,
-        }
-    }
-
-    /// Adds an event for `slot`. Returns `false` if there is no room.
-    fn push(&mut self, slot: u32, seq: u64, ev: ParamEvent) -> bool {
-        if self.staged.len() >= self.cap || slot as usize >= self.len.len() {
-            return false;
-        }
-        self.staged.push(Staged { slot, seq, ev });
-        true
-    }
-
-    /// Groups and sorts the staged events.
-    fn finish(&mut self) {
-        debug_assert!(self.touched.is_empty(), "EventTable::end was not called");
-        let EventTable {
-            staged,
-            events,
-            start,
-            len,
-            touched,
-            ..
-        } = self;
-        staged.sort_unstable_by_key(|s| (s.slot, s.ev.frame, s.seq));
-        for s in staged.iter() {
-            let slot = s.slot as usize;
-            if len[slot] == 0 {
-                start[slot] = events.len() as u32;
-                touched.push(s.slot);
-            }
-            len[slot] += 1;
-            events.push(s.ev);
-        }
-        staged.clear();
-    }
-
-    /// The events of `slot` before frame `end` of the current run, and marks
-    /// the slot as having run.
-    #[inline]
-    pub(crate) fn get(&mut self, slot: u32, end: u32) -> &[ParamEvent] {
-        let s = slot as usize;
-        if s >= self.len.len() || self.len[s] == 0 {
-            return &[];
-        }
-        self.claimed[s] = true;
-        let begin = self.start[s] as usize;
-        let all = &self.events[begin..begin + self.len[s] as usize];
-        let n = all.partition_point(|e| e.frame < end);
-        &all[..n]
-    }
-
-    /// Moves to the second run of a block split at `k`.
-    ///
-    /// It removes the events before `k` and rebases the rest. Returns how
-    /// many removed events belonged to slots that did not run.
-    pub(crate) fn advance(&mut self, k: u32) -> u32 {
-        let mut dropped = 0_u32;
-        for i in 0..self.touched.len() {
-            let s = self.touched[i] as usize;
-            let begin = self.start[s] as usize;
-            let all = &mut self.events[begin..begin + self.len[s] as usize];
-            let used = all.partition_point(|e| e.frame < k);
-            if !self.claimed[s] {
-                dropped += used as u32;
-            }
-            for e in &mut all[used..] {
-                e.frame -= k;
-            }
-            self.start[s] += used as u32;
-            self.len[s] -= used as u32;
-            self.claimed[s] = false;
-        }
-        dropped
-    }
-
-    /// Closes the block. Returns how many events belonged to slots that did
-    /// not run in the last run.
-    pub(crate) fn end(&mut self) -> u32 {
-        let mut dropped = 0_u32;
-        for &slot in &self.touched {
-            let s = slot as usize;
-            if !self.claimed[s] {
-                dropped += self.len[s];
-            }
-            self.len[s] = 0;
-            self.claimed[s] = false;
-        }
-        self.touched.clear();
-        self.events.clear();
-        self.staged.clear();
-        dropped
-    }
-}
-
-/// Stores each parameter's last event value: the value that holds after the
-/// run.
+/// Records each parameter's last change in a run that started at engine
+/// frame `run_frame`: its target, its ramp length and its start frame.
 #[inline]
-pub(crate) fn apply_events(params: &mut [f64], events: &[ParamEvent]) {
+pub(crate) fn apply_events(
+    params: &mut [f64],
+    ramps: &mut [u32],
+    since: &mut [u64],
+    run_frame: u64,
+    events: &[ParamEvent],
+) {
     for e in events {
-        if let Some(p) = params.get_mut(usize::from(e.index)) {
-            *p = e.value;
+        let i = usize::from(e.index);
+        if let Some(p) = params.get_mut(i) {
+            *p = e.change.target();
+        }
+        if let Some(r) = ramps.get_mut(i) {
+            *r = e.change.frames();
+        }
+        if let Some(s) = since.get_mut(i) {
+            *s = run_frame + u64::from(e.frame);
         }
     }
 }
@@ -549,202 +1116,392 @@ pub(crate) fn apply_events(params: &mut [f64], events: &[ParamEvent]) {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
-    use crate::plan::SlotRef;
 
-    fn refs(slots: &[(u32, u32)]) -> Refs {
-        let mut v: Vec<SlotRef> = slots
-            .iter()
-            .map(|&(slot, inc)| SlotRef { slot, inc })
-            .collect();
-        v.sort_unstable();
-        Refs {
-            slots: v.into_boxed_slice(),
-            edges: Box::new([]),
-            lines: Box::new([]),
+    /// A plan: its id, its live instances `(slot, inc, lead)`, and whether
+    /// control feeds every event input.
+    struct Fake {
+        id: u64,
+        live: &'static [(u32, u32, u64)],
+        fed: bool,
+    }
+
+    impl Lookup for Fake {
+        fn id(&self) -> u64 {
+            self.id
+        }
+        fn find(&self, slot: u32, inc: u32) -> Option<(u64, bool)> {
+            self.live
+                .iter()
+                .find(|x| x.0 == slot && x.1 == inc)
+                .map(|x| (x.2, false))
+        }
+        fn find_slot(&self, slot: u32) -> Option<(u64, bool)> {
+            self.live.iter().find(|x| x.0 == slot).map(|x| (x.2, false))
+        }
+        fn fed(&self, slot: u32, inc: u32, _port: u16) -> bool {
+            self.fed && self.find(slot, inc).is_some()
         }
     }
 
-    fn view<'a>(
-        first: Option<&'a Refs>,
-        second: Option<(&'a Refs, u32)>,
-        later: Option<&'a Refs>,
-    ) -> View<'a> {
-        View {
-            first,
-            second,
-            later,
-            frames: 8,
-        }
-    }
-
-    #[test]
-    fn classification() {
-        let a = refs(&[(1, 1)]);
-        let b = refs(&[(1, 1), (2, 1)]);
-        let c = refs(&[(3, 1)]);
-        let v = view(Some(&a), None, None);
-        assert_eq!(classify(&v, 1, 1, 3), Dest::Event(3));
-        assert_eq!(classify(&v, 1, 2, 3), Dest::Drop, "stale incarnation");
-        assert_eq!(classify(&v, 1, 1, 10), Dest::Keep(2), "carried");
-        let v = view(Some(&a), Some((&b, 4)), None);
-        assert_eq!(classify(&v, 2, 1, 1), Dest::Event(4), "clamped to adoption");
-        assert_eq!(classify(&v, 2, 1, 6), Dest::Event(6));
-        assert_eq!(classify(&v, 1, 1, 6), Dest::Event(6));
-        let v = view(Some(&b), Some((&a, 4)), None);
-        assert_eq!(classify(&v, 2, 1, 6), Dest::Drop, "left at the split");
-        let v = view(Some(&a), None, Some(&c));
-        assert_eq!(classify(&v, 3, 1, 2), Dest::Keep(0), "held for its plan");
-        assert_eq!(classify(&v, 3, 1, 10), Dest::Keep(2));
-    }
-
-    fn cfg(queue: u32) -> Config {
-        let mut c = Config::new(48_000, 8);
+    fn cfg(queue: u32, room: u32) -> Config {
+        let mut c = Config::new(48_000, 64);
         c.max_nodes = 4;
         c.max_fading_nodes = 0;
-        c.param_queue_len = queue;
+        c.send_queue_len = queue;
+        c.timed_send_capacity = room;
+        c.seek_queue_len = 2;
         c
     }
 
-    fn msg(slot: u32, inc: u32, offset: u32, value: f64, credit: bool) -> Msg {
-        Msg {
+    fn param(slot: u32, at: Time, value: f64) -> Msg<u8> {
+        Msg::Send(Timed {
             slot,
-            inc,
-            index: 0,
-            offset,
-            value,
-            credit,
+            inc: 1,
+            plan: 1,
+            at,
+            body: Body::Param {
+                index: 0,
+                change: Change::Step(value),
+            },
+        })
+    }
+
+    fn event(slot: u32, at: Time, e: u8) -> Msg<u8> {
+        Msg::Send(Timed {
+            slot,
+            inc: 1,
+            plan: 1,
+            at,
+            body: Body::Event { port: 0, event: e },
+        })
+    }
+
+    fn retract(from: Time) -> Msg<u8> {
+        Msg::Retract(Retraction {
+            target: None,
+            from,
+            events: true,
+            params: true,
+        })
+    }
+
+    fn win(slot: u32, lead: u64, start: u64, end: u64) -> Window {
+        Window {
+            slot,
+            inc: 1,
+            lead,
+            start,
+            end,
         }
     }
 
-    #[test]
-    fn a_full_hold_list_refuses_and_counts() {
-        let c = cfg(4);
-        let stats = Stats::new();
-        let credits = HoldCredits::new(c.hold_capacity() as u32);
-        let (mut tx, mut rx) = param_channel(&c);
-        let mut events = EventTable::new(c.slot_capacity(), c.event_capacity());
-        for i in 0..4 {
-            assert_eq!(
-                tx.send(msg(2, 1, 0, f64::from(i), true), &credits, &stats),
-                Ok(())
-            );
+    struct Rig {
+        stats: Stats,
+        credits: Credits,
+        seeks: Credits,
+        tx: Sender<u8>,
+        rx: Pipeline<u8>,
+        d: DeliveryStats,
+    }
+
+    fn rig(queue: u32, room: u32) -> Rig {
+        let (tx, rx) = message_channel(&cfg(queue, room));
+        Rig {
+            stats: Stats::new(),
+            credits: Credits::new(room),
+            seeks: Credits::new(2),
+            tx,
+            rx,
+            d: DeliveryStats::default(),
         }
-        assert_eq!(
-            tx.send(msg(2, 1, 0, 9.0, true), &credits, &stats),
-            Err(ParamError::QueueFull)
-        );
-        assert_eq!(stats.snapshot().hold_full, 1);
-        assert_eq!(credits.available(), 0);
+    }
 
-        // The plan holding slot 2 waits beyond this block: everything is held.
-        let running = refs(&[(1, 1)]);
-        let pending = refs(&[(2, 1)]);
-        rx.collect();
-        let v = view(Some(&running), None, Some(&pending));
-        assert_eq!(rx.route(&v, &mut events, &credits), 0);
-        assert_eq!(rx.held_len(), 4);
-        assert_eq!(credits.available(), 0, "held messages keep their credits");
-        assert_eq!(events.end(), 0);
+    impl Rig {
+        fn send(&mut self, msg: Msg<u8>) -> Result<(), SendError> {
+            let credits = matches!(msg, Msg::Send(_)).then_some(&self.credits);
+            self.tx.send(msg, credits, &self.stats)
+        }
 
-        // It takes over at frame 5 of the next block.
-        rx.collect();
-        let v = view(Some(&running), Some((&pending, 5)), None);
-        assert_eq!(rx.route(&v, &mut events, &credits), 0);
-        assert_eq!(rx.held_len(), 0);
-        assert_eq!(credits.available(), 4);
-        assert!(events.get(2, 5).is_empty(), "nothing before the adoption");
-        assert_eq!(events.advance(5), 0);
-        let got: Vec<(u32, f64)> = events
-            .get(2, 3)
+        fn route(
+            &mut self,
+            cur: Option<&Fake>,
+            next: Option<&Fake>,
+            split: Option<u32>,
+            start: u64,
+        ) {
+            self.rx.collect();
+            let c = Chunk {
+                cur: cur.map(|p| p as &dyn Lookup),
+                next: next.map(|p| p as &dyn Lookup),
+                split,
+                start,
+            };
+            self.rx.route(&c, &mut self.d);
+        }
+
+        fn params(&mut self, w: &Window, cap: usize) -> Vec<ParamEvent> {
+            let mut out = Vec::with_capacity(cap);
+            self.rx.take_params(w, cap, &mut out, &mut self.d);
+            out
+        }
+
+        fn events(&mut self, w: &Window) -> Vec<EventIn<u8>> {
+            let mut out = Vec::new();
+            self.rx
+                .take_events(w, 0, 0, 16, &mut self.d, |e| out.push(e));
+            out
+        }
+
+        fn end(&mut self, end: u64) {
+            self.rx.end_chunk(end, &self.credits, &self.seeks);
+        }
+    }
+
+    fn frames(events: &[ParamEvent]) -> Vec<(u32, f64, bool, bool)> {
+        events
             .iter()
-            .map(|e| (e.frame, e.value))
-            .collect();
+            .map(|e| (e.frame, e.change.target(), e.late, e.deferred))
+            .collect()
+    }
+
+    #[test]
+    fn heard_sends_follow_the_lead_and_keep_arrival_order() {
+        let mut r = rig(8, 8);
+        let p = Fake {
+            id: 1,
+            live: &[(1, 1, 64)],
+            fed: true,
+        };
+        for m in [
+            param(1, Time::Heard(1_000), 1.0),
+            param(1, Time::Processing(936), 2.0),
+            param(1, Time::Heard(1_000), 3.0),
+        ] {
+            assert_eq!(r.send(m), Ok(()));
+        }
+        r.route(Some(&p), None, None, 896);
+        assert_eq!(r.rx.stored(), 3);
+        let got = r.params(&win(1, 64, 896, 960), 8);
+        let f = |v| (40, v, false, false);
+        assert_eq!(frames(&got), vec![f(1.0), f(2.0), f(3.0)]);
+        r.end(960);
         assert_eq!(
-            got,
-            vec![(0, 0.0), (0, 1.0), (0, 2.0), (0, 3.0)],
-            "in arrival order"
+            r.credits.available(),
+            8,
+            "delivered sends give their credits back"
         );
-        assert_eq!(events.end(), 0);
+    }
+
+    #[test]
+    fn deferral_and_lateness_are_flagged_apart() {
+        let mut r = rig(8, 8);
+        let p = Fake {
+            id: 1,
+            live: &[(1, 1, 0)],
+            fed: true,
+        };
+        for v in [1.0, 2.0, 3.0] {
+            assert_eq!(r.send(param(1, Time::Processing(10), v)), Ok(()));
+        }
+        r.route(Some(&p), None, None, 0);
+        let got = r.params(&win(1, 0, 0, 64), 2);
+        assert_eq!(
+            frames(&got),
+            vec![(10, 1.0, false, false), (10, 2.0, false, false)]
+        );
+        r.end(64);
+        assert_eq!(r.send(param(1, Time::Processing(5), 4.0)), Ok(()));
+        r.route(Some(&p), None, None, 64);
+        let got = r.params(&win(1, 0, 64, 128), 8);
+        assert_eq!(
+            frames(&got),
+            vec![(0, 4.0, true, false), (0, 3.0, false, true)],
+            "a late send and a deferred one sit at frame 0, in frame order"
+        );
+        assert_eq!((r.d.params_late, r.d.params_deferred), (1, 1));
+    }
+
+    #[test]
+    fn a_retraction_takes_back_a_suffix_by_scope_and_instance() {
+        let mut r = rig(8, 8);
+        let p = Fake {
+            id: 1,
+            live: &[(1, 1, 0), (2, 1, 0)],
+            fed: true,
+        };
+        for f in [10, 20, 30] {
+            assert_eq!(r.send(param(1, Time::Processing(f), f as f64)), Ok(()));
+        }
+        assert_eq!(r.send(event(1, Time::Processing(25), 7)), Ok(()));
+        assert_eq!(r.send(param(2, Time::Processing(40), 9.0)), Ok(()));
+        let only = Msg::Retract(Retraction {
+            target: Some(Instance { slot: 1, inc: 1 }),
+            from: Time::Processing(20),
+            events: false,
+            params: true,
+        });
+        assert_eq!(r.send(only), Ok(()));
+        assert_eq!(
+            r.send(param(1, Time::Processing(50), 5.0)),
+            Ok(()),
+            "sent after"
+        );
+        r.route(Some(&p), None, None, 0);
+        let got = r.params(&win(1, 0, 0, 64), 8);
+        assert_eq!(
+            frames(&got),
+            vec![(10, 10.0, false, false), (50, 5.0, false, false)]
+        );
+        assert_eq!(
+            r.events(&win(1, 0, 0, 64)).len(),
+            1,
+            "events were out of scope"
+        );
+        assert_eq!(r.params(&win(2, 0, 0, 64), 8).len(), 1, "another node");
+        assert_eq!(r.d.params_retracted, 2);
+        assert_eq!(r.d.params_dropped_gone, 0, "taken back, not lost");
+        assert_eq!(r.send(retract(Time::Heard(0))), Ok(()));
+        r.route(Some(&p), None, None, 64);
+        r.end(128);
+        assert_eq!(r.credits.available(), 8);
+    }
+
+    #[test]
+    fn now_waits_for_its_plan_and_gone_instances_are_dropped_at_adoption() {
+        let mut r = rig(8, 8);
+        let cur = Fake {
+            id: 1,
+            live: &[(1, 1, 0)],
+            fed: true,
+        };
+        let next = Fake {
+            id: 2,
+            live: &[(2, 1, 0)],
+            fed: true,
+        };
+        assert_eq!(r.send(param(2, Time::NowPlus(3), 1.0)), Ok(()));
+        assert_eq!(r.send(param(1, Time::Heard(500), 2.0)), Ok(()));
+        r.route(Some(&cur), Some(&next), None, 0);
+        assert_eq!(r.rx.stored(), 2);
+        r.end(64);
+        r.rx.adopt(&next, 100, 96, &mut r.d);
+        assert_eq!(r.d.params_dropped_gone, 1, "node 1 is gone from plan 2");
+        let got = r.params(&win(2, 0, 96, 160), 8);
+        assert_eq!(
+            frames(&got),
+            vec![(4, 1.0, false, false)],
+            "from the adoption point"
+        );
+        let stale = Msg::Send(Timed {
+            slot: 1,
+            inc: 2,
+            plan: 2,
+            at: Time::Now,
+            body: Body::Param {
+                index: 0,
+                change: Change::Step(0.0),
+            },
+        });
+        assert_eq!(r.send(stale), Ok(()));
+        r.route(Some(&next), None, None, 160);
+        assert_eq!(r.d.params_dropped_gone, 2, "an instance no plan runs");
+        r.end(224);
+        assert_eq!(r.credits.available(), 8);
+    }
+
+    #[test]
+    fn seek_markers_reach_each_slot_once_and_retire_when_every_op_is_past() {
+        let mut r = rig(8, 8);
+        assert!(r.seeks.try_reserve());
+        assert_eq!(
+            r.tx.send(
+                Msg::Reset {
+                    at: Time::Heard(100)
+                },
+                None,
+                &r.stats
+            ),
+            Ok(())
+        );
+        r.route(None, None, None, 0);
+        let mut seen = Vec::new();
+        r.rx.take_seeks(1, 40, 0, 64, |f, late| seen.push((1, f, late)));
+        r.rx.take_seeks(1, 40, 0, 64, |f, late| seen.push((1, f, late)));
+        r.end(64);
+        assert_eq!(r.seeks.available(), 1, "not every op is past it");
+        r.rx.take_seeks(2, 0, 64, 128, |f, late| seen.push((2, f, late)));
+        r.end(128);
+        assert_eq!(seen, vec![(1, 60, false), (2, 36, false)]);
+        assert_eq!(r.seeks.available(), 2, "retired");
     }
 
     #[test]
     fn a_full_ring_refuses_and_returns_the_credit() {
-        let c = cfg(2);
-        let stats = Stats::new();
-        let credits = HoldCredits::new(8);
-        let (mut tx, _rx) = param_channel(&c);
-        assert!(tx.send(msg(1, 1, 0, 0.0, false), &credits, &stats).is_ok());
-        assert!(tx.send(msg(1, 1, 0, 0.0, false), &credits, &stats).is_ok());
+        let mut r = rig(2, 8);
+        assert_eq!(r.send(param(1, Time::Now, 0.0)), Ok(()));
+        assert_eq!(r.send(param(1, Time::Now, 0.0)), Ok(()));
+        assert_eq!(r.send(param(1, Time::Now, 0.0)), Err(SendError::QueueFull));
+        assert_eq!(r.credits.available(), 6);
+        assert_eq!(r.send(retract(Time::Now)), Err(SendError::QueueFull));
+        let s = r.stats.snapshot();
+        assert_eq!((s.queue_full, s.room_full), (2, 0));
+    }
+
+    #[test]
+    fn retirement_drops_and_counts_everything() {
+        let mut r = rig(8, 4);
+        let p = Fake {
+            id: 1,
+            live: &[(1, 1, 0)],
+            fed: true,
+        };
+        assert_eq!(r.send(param(1, Time::Heard(100), 0.5)), Ok(()));
+        assert_eq!(r.send(event(1, Time::Processing(20), 7)), Ok(()));
+        r.route(Some(&p), None, None, 0);
+        assert_eq!(r.send(event(1, Time::Now, 8)), Ok(()));
+        assert_eq!(r.send(param(1, Time::Processing(4), 1.0)), Ok(()));
+        assert!(r.seeks.try_reserve());
         assert_eq!(
-            tx.send(msg(1, 1, 0, 0.0, true), &credits, &stats),
-            Err(ParamError::QueueFull)
+            r.tx.send(Msg::Reset { at: Time::Now }, None, &r.stats),
+            Ok(())
         );
-        assert_eq!(credits.available(), 8);
-        let s = stats.snapshot();
-        assert_eq!((s.queue_full, s.hold_full), (1, 0));
+        assert_eq!(r.rx.drop_all(&r.credits, &r.seeks), (2, 2));
+        assert_eq!(r.credits.available(), 4);
+        assert_eq!(r.seeks.available(), 2);
+        assert_eq!(r.rx.stored(), 0);
     }
 
     #[test]
-    fn offsets_past_the_block_carry_over() {
-        let c = cfg(4);
-        let stats = Stats::new();
-        let credits = HoldCredits::new(4);
-        let (mut tx, mut rx) = param_channel(&c);
-        let mut events = EventTable::new(c.slot_capacity(), c.event_capacity());
-        let live = refs(&[(1, 1)]);
-        assert!(tx.send(msg(1, 1, 11, 0.5, false), &credits, &stats).is_ok());
-        rx.collect();
-        let v = view(Some(&live), None, None);
-        rx.route(&v, &mut events, &credits);
-        assert_eq!(rx.carry_len(), 1);
-        assert!(events.get(1, 8).is_empty());
-        events.end();
-        rx.collect();
-        rx.route(&v, &mut events, &credits);
-        assert_eq!(rx.carry_len(), 0);
-        assert_eq!(events.get(1, 8)[0].frame, 3);
-        events.end();
+    fn every_kind_keeps_its_order_on_the_ring() {
+        let mut r = rig(4, 4);
+        let at = Time::Heard(9);
+        assert_eq!(r.send(event(1, Time::Heard(5), 1)), Ok(()));
+        let reset = Msg::Reset { at };
+        assert_eq!(r.tx.seek(retract(at), reset, &r.seeks, &r.stats), Ok(()));
+        assert_eq!(r.seeks.available(), 1, "the marker took a seek credit");
+        assert_eq!(r.rx.rx.pop(), Some(event(1, Time::Heard(5), 1)));
+        assert_eq!(r.rx.rx.pop(), Some(retract(at)));
+        assert_eq!(r.rx.rx.pop(), Some(Msg::Reset { at }));
+        assert_eq!(r.rx.rx.pop(), None);
     }
 
     #[test]
-    fn a_message_for_a_replaced_instance_is_dropped() {
-        let c = cfg(4);
-        let stats = Stats::new();
-        let credits = HoldCredits::new(4);
-        let (mut tx, mut rx) = param_channel(&c);
-        let mut events = EventTable::new(c.slot_capacity(), c.event_capacity());
-        assert!(tx.send(msg(1, 1, 0, 0.5, true), &credits, &stats).is_ok());
-        let reused = refs(&[(1, 2)]);
-        rx.collect();
-        let v = view(Some(&reused), None, None);
-        assert_eq!(rx.route(&v, &mut events, &credits), 1);
-        assert!(events.get(1, 8).is_empty());
-        assert_eq!(credits.available(), 4);
-        events.end();
-    }
-
-    #[test]
-    fn event_table_sorts_splits_and_counts_unclaimed() {
-        let mut t = EventTable::new(4, 16);
-        let ev = |frame, value| ParamEvent {
+    fn applied_events_record_target_ramp_and_start() {
+        let ev = |frame, change| ParamEvent {
             frame,
             index: 0,
-            value,
+            change,
+            late: false,
+            deferred: false,
         };
-        assert!(t.push(2, 5, ev(6, 1.0)));
-        assert!(t.push(2, 3, ev(1, 2.0)));
-        assert!(t.push(2, 4, ev(1, 3.0)));
-        assert!(t.push(3, 6, ev(2, 4.0)));
-        assert!(!t.push(9, 7, ev(0, 0.0)), "no such slot");
-        t.finish();
-        let first: Vec<f64> = t.get(2, 4).iter().map(|e| e.value).collect();
-        assert_eq!(first, vec![2.0, 3.0]);
-        assert_eq!(t.advance(4), 1, "slot 3 did not run before the split");
-        let second: Vec<(u32, f64)> = t.get(2, 4).iter().map(|e| (e.frame, e.value)).collect();
-        assert_eq!(second, vec![(2, 1.0)]);
-        assert_eq!(t.end(), 0);
         let mut params = [0.0, 0.0];
-        apply_events(&mut params, &[ev(0, 1.0), ev(3, 2.0)]);
-        assert_eq!(params, [2.0, 0.0]);
+        let mut ramps = [0_u32; 2];
+        let mut since = [0_u64; 2];
+        let events = [ev(0, Change::Step(1.0)), ev(3, Change::Step(2.0))];
+        apply_events(&mut params, &mut ramps, &mut since, 100, &events);
+        assert_eq!((params, ramps, since), ([2.0, 0.0], [0, 0], [103, 0]));
+        let ramp = [ev(5, Change::Ramp { to: 3.0, frames: 8 })];
+        apply_events(&mut params, &mut ramps, &mut since, 200, &ramp);
+        assert_eq!((params, ramps, since), ([3.0, 0.0], [8, 0], [205, 0]));
     }
 }

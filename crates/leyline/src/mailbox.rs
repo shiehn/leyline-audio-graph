@@ -33,6 +33,23 @@ const TAKE: Ordering = if cfg!(leyline_mutant = "mailbox_take_relaxed") {
 /// the swap".
 const MUTANT_TAKE_NOT_ATOMIC: bool = cfg!(leyline_mutant = "mailbox_take_not_atomic");
 
+/// Mutant: the compiler sets this when the plan it builds carries an event
+/// ring attach request, and the next publish hands that plan over with a
+/// Relaxed swap, so the ring and the slots written with it reach the runner
+/// without a release/acquire edge.
+#[cfg(leyline_mutant = "event_ring_attach_relaxed")]
+pub(crate) static ATTACH_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The ordering of the next publish.
+fn publish_order() -> Ordering {
+    #[cfg(leyline_mutant = "event_ring_attach_relaxed")]
+    if ATTACH_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return Ordering::Relaxed;
+    }
+    PUBLISH
+}
+
 /// A one-place mailbox that owns its contents.
 pub(crate) struct Mailbox<T> {
     ptr: AtomicPtr<T>,
@@ -58,7 +75,7 @@ impl<T> Mailbox<T> {
     /// item was never taken.
     pub(crate) fn publish(&self, value: Box<T>) -> Option<Box<T>> {
         let new = Box::into_raw(value);
-        let old = self.ptr.swap(new, PUBLISH);
+        let old = self.ptr.swap(new, publish_order());
         if old.is_null() {
             None
         } else {

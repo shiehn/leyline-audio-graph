@@ -5,7 +5,8 @@
 //! - delay compensation;
 //! - keeping each node's state across edits;
 //! - handing new plans to the audio thread without locks;
-//! - sample-accurate parameter changes.
+//! - timed delivery of parameter changes and of application-defined events
+//!   between nodes.
 //!
 //! It ships no DSP, no node kinds, no audio device, no files and no clock. It
 //! counts frames. Your application defines the nodes, usually as one `enum`,
@@ -19,8 +20,9 @@
 //!   - It builds a [`Description`] and calls [`Control::publish`], which
 //!     compiles the description, creates fresh node states and hands the plan
 //!     over.
-//!   - It calls [`Control::set_param`] for parameter changes, and
-//!     [`Control::collect`] to free what the audio thread has returned.
+//!   - It sends parameter changes with [`Control::set_param`] and events with
+//!     [`Control::send`], and calls [`Control::collect`] to free what the
+//!     audio thread has returned.
 //!   - States are created and dropped only here.
 //! - **Audio** runs in the realtime callback. [`Audio::process`]:
 //!   - adopts new plans at a block start or at an exact frame;
@@ -28,6 +30,28 @@
 //!   - runs the nodes and writes the outputs.
 //!
 //!   It never allocates, frees, locks or makes a system call.
+//!
+//! ## Timed delivery
+//!
+//! Control sends events and parameter changes at a [`Time`]:
+//! - a heard frame, converted per node by its lead;
+//! - a processing frame;
+//! - [`Time::Now`], or [`Time::NowPlus`] an offset.
+//!
+//! **Delivery does not depend on how blocks are cut** when all of these hold:
+//! 1. every send arrives before it is due;
+//! 2. no event buffer refuses a push or defers an item;
+//! 3. plans are adopted with [`When::AtFrame`].
+//!
+//! `Now`, `NowPlus`, late sends, refusals and deferrals are outside this
+//! guarantee.
+//!
+//! ## The lead
+//!
+//! A node's lead is `L - t(v)`: the graph's total latency minus the node's
+//! input arrival time. It is 0 for a node that reaches no application output.
+//! It assumes the node's latency applies to its events and parameters as it
+//! does to its audio input. See [`Control::lead`].
 //!
 //! ## Recommended settings for a music app
 //!
@@ -61,7 +85,7 @@
 //!   cannot be heard, or as soon as [`Node::is_silent`] says so.
 //!
 //! **Connections**
-//! - Added connections fade in, and removed connections fade out.
+//! - Added audio connections fade in, and removed ones fade out.
 //! - A node may opt out with [`Node::fade_on_insert`], and a single connection
 //!   may opt out with [`ConnectOptions`].
 //! - When the fading capacity is full, `publish` refuses with
@@ -84,20 +108,22 @@
 //!
 //! [`Control::set_param`] addresses a node *instance*: the identity, resolved
 //! at the time of the call against the latest published plan.
-//! - If that instance is running, the change applies in the next block, at
-//!   the offset you give.
+//! - A change is a [`Change::Step`] or a [`Change::Ramp`]. Smoothing is the
+//!   node's job: it reads the target and the length.
+//! - If that instance is running, a change at [`Time::NowPlus`] applies in the
+//!   next block, at the offset you give.
 //! - If it exists only in a plan that has not been adopted yet, the change
 //!   waits for that plan.
-//! - Changes are never dropped silently. A full queue, or a full hold list for
-//!   waiting changes, returns [`ParamError::QueueFull`], and each case is
-//!   counted in [`Status`].
+//! - Changes are never dropped silently. A full queue returns
+//!   [`SendError::QueueFull`], and a full room for waiting changes returns
+//!   [`SendError::RoomFull`]. Each case is counted in [`Status`].
 //!
 //! ## Offline rendering, and bit-exactness
 //!
 //! [`Offline`] drives the same plan and the same node code from your own loop.
 //! Offline and live output are equal, bit for bit, when all of these hold:
 //! - the descriptions are the same, with [`When::AtFrame`] adoption frames;
-//! - the same parameter messages are drained in the same blocks;
+//! - the same messages are drained in the same blocks;
 //! - the sequence of block lengths is the same, unless your nodes do not
 //!   depend on it;
 //! - the build and the machine are the same;
@@ -141,10 +167,12 @@ mod owner;
 mod ring;
 
 mod desc;
+mod event;
 mod fade;
 mod node;
 mod plan;
 mod process;
+mod time;
 
 mod compile;
 
@@ -162,14 +190,18 @@ mod loom_models;
 
 pub use crate::audio::{Audio, Io, Processed};
 pub use crate::config::{Config, DelayOverflow, Env};
-pub use crate::control::{Collected, Control, Status, Stopped};
+pub use crate::control::{Collected, Control, DeliveryStats, PushStats, Retract, Status, Stopped};
 pub use crate::desc::{ConnectOptions, Description};
-pub use crate::error::{CompileError, ConfigError, ParamError, PublishError, TakeError};
+pub use crate::error::{CompileError, ConfigError, PublishError, SendError, TakeError};
+pub use crate::event::{
+    EventIn, EventInputs, EventOutput, EventOutputs, Incoming, PushError, ResetCause,
+};
 pub use crate::ids::{Endpoint, NodeId, ParamIndex, PlanId, PortRef};
-pub use crate::node::{Node, Ports};
+pub use crate::node::{EventPorts, Node, Ports};
 pub use crate::offline::Offline;
 pub use crate::plan::{PlanInfo, When};
-pub use crate::process::{Input, Inputs, Output, Outputs, ParamEvent, Process};
+pub use crate::process::{Input, Inputs, Output, Outputs, ParamEvent, ParamValue, Parts, Process};
+pub use crate::time::{Change, Time};
 
 /// Creates an engine from `config` and returns its two halves.
 ///

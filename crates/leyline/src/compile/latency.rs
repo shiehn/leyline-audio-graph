@@ -10,6 +10,10 @@
 //! **Taps.** Each edge into `v` is delayed by `t(v) - arr(e)`, so every input
 //! of `v` lines up with the latest one.
 //!
+//! **Event connections** are edges like audio ones: each carries its
+//! source's arrival time, can raise `t(v)` of its destination, and gets the
+//! tap `t(v) - arr(e)`.
+//!
 //! **Total latency.** Edges to the application outputs line up with the
 //! latest of them:
 //!
@@ -26,7 +30,11 @@
 use super::topo::Csr;
 use crate::config::DelayOverflow;
 
-/// One connection, as far as timing is concerned.
+/// Mutant: the total handed to the leads is the unpadded one, as if no fixed
+/// latency were set.
+const MUTANT_LEAD_IGNORES_FIXED: bool = cfg!(leyline_mutant = "lead_ignores_fixed_latency");
+
+/// One connection, audio or event, as far as timing is concerned.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct LatEdge {
     /// The source node, or `None` for an application input.
@@ -53,13 +61,17 @@ pub(crate) enum LatError {
     Fixed { needed: u64 },
 }
 
-/// The result: one tap per edge, the total latency and the number of clamped
-/// taps.
+/// The result: one tap per edge, the total latency, the number of clamped
+/// taps, and each node's arrival time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Timing {
     pub(crate) taps: Vec<u32>,
     pub(crate) latency: u32,
     pub(crate) clamped: u32,
+    /// `t(v)` for every node.
+    pub(crate) arrival: Vec<u64>,
+    /// The total latency `L`, unclamped.
+    pub(crate) total: u64,
 }
 
 /// Computes every tap.
@@ -101,6 +113,7 @@ pub(crate) fn compute(
     for e in edges.iter().filter(|e| e.to.is_none()) {
         total = total.max(arrival(&t, e));
     }
+    let unpadded = total;
     if let Some(fixed) = limits.fixed {
         if total > u64::from(fixed) {
             return Err(LatError::Fixed { needed: total });
@@ -138,6 +151,12 @@ pub(crate) fn compute(
         taps,
         latency: u32::try_from(total).unwrap_or(u32::MAX),
         clamped,
+        arrival: t,
+        total: if MUTANT_LEAD_IGNORES_FIXED {
+            unpadded
+        } else {
+            total
+        },
     })
 }
 
@@ -164,6 +183,8 @@ mod tests {
         let t = compute(&lat, &[0, 1], &edges, limits(1_000, None)).expect("fits");
         assert_eq!(t.taps, vec![0, 0]);
         assert_eq!(t.latency, 8);
+        assert_eq!(t.arrival, vec![0, 5]);
+        assert_eq!(t.total, 8);
     }
 
     #[test]
@@ -191,6 +212,7 @@ mod tests {
         let t = compute(&lat, &[0, 1], &edges, limits(1_000, Some(20))).expect("fits");
         assert_eq!(t.taps, vec![13, 20]);
         assert_eq!(t.latency, 20);
+        assert_eq!(t.total, 20);
         assert_eq!(
             compute(&lat, &[0, 1], &edges, limits(1_000, Some(5))),
             Err(LatError::Fixed { needed: 7 })
@@ -216,5 +238,23 @@ mod tests {
         let t = compute(&lat, &[0, 1, 2], &edges, clamp).expect("clamped");
         assert_eq!(t.taps, vec![0, 50]);
         assert_eq!(t.clamped, 1);
+    }
+
+    #[test]
+    fn an_event_edge_carries_its_sources_arrival() {
+        // seq (20) -event-> synth ; src (0) -audio-> synth ; synth -> out.
+        // The audio edges come first and the event edge last.
+        let lat = [20, 0, 0];
+        let edges = [e(Some(1), Some(2)), e(Some(2), None), e(Some(0), Some(2))];
+        let t = compute(&lat, &[0, 1, 2], &edges, limits(1_000, None)).expect("fits");
+        assert_eq!(t.taps, vec![20, 0, 0], "the audio waits for the events");
+        assert_eq!(t.arrival, vec![0, 0, 20]);
+        assert_eq!(t.total, 20);
+
+        // src (10) -audio-> c ; seq (0) -event-> c: the event edge is delayed.
+        let lat = [10, 0, 0];
+        let edges = [e(Some(0), Some(2)), e(Some(1), Some(2))];
+        let t = compute(&lat, &[0, 1, 2], &edges, limits(1_000, None)).expect("fits");
+        assert_eq!(t.taps, vec![0, 10]);
     }
 }

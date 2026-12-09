@@ -37,9 +37,16 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leyline"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "loom",
+]
+
+[[package]]
+name = "leyline-notes"
+version = "0.2.0"
+dependencies = [
+ "leyline",
 ]
 
 [[package]]

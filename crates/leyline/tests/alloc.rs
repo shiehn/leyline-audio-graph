@@ -3,13 +3,16 @@
 //! A counting global allocator counts allocations, reallocations and frees
 //! made while a thread-local "audio" flag is set. The flag is set around
 //! every `Audio::process` call, or for a whole audio thread. The scripted
-//! session exercises every path the audio thread has:
+//! sessions exercise every path the audio thread has:
 //! - adoption at a block start, at a frame inside a block, and late;
 //! - displacement of an untaken plan;
 //! - fades in and out, ghosts, `is_silent`, and incompatible crossfades;
 //! - delay lines with retaps and growth in bounded steps;
 //! - parameters that apply at once, wait for a plan, and carry over;
-//! - device blocks shorter and longer than `max_block`.
+//! - device blocks shorter and longer than `max_block`;
+//! - events: timed sends, delayed connections with fresh rings, rings
+//!   attached and detached by request, removed connections, retractions,
+//!   resets and seeks.
 //!
 //! **Locks** cannot be counted portably. The crate denies the lock types and
 //! waiting functions through `clippy.toml`. On Linux CI, the ignored test at
@@ -23,8 +26,10 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use common::{TestNode, config, id};
-use leyline::{Audio, CompileError, Control, Description, Io, Processed, When};
+use common::{EvNode, Log, TestNode, config, ev_config, id};
+use leyline::{
+    Audio, Change, CompileError, Control, Description, Io, Node, Processed, Retract, Time, When,
+};
 
 // ===== the counting allocator =====
 
@@ -137,7 +142,7 @@ impl Buffers {
 
     /// One audio call of `frames` frames, with only the call itself inside
     /// the audio scope.
-    fn call(&mut self, audio: &mut Audio<TestNode>, frames: usize) -> Processed {
+    fn call<N: Node>(&mut self, audio: &mut Audio<N>, frames: usize) -> Processed {
         let Buffers {
             in0,
             in1,
@@ -266,9 +271,11 @@ fn the_audio_thread_never_allocates_or_frees() {
     control.collect();
 
     // A live change, and one whose offset passes a 17-frame call.
-    control.set_param(id(2), 0, 0.25, 5).expect("a live change");
     control
-        .set_param(id(1), 0, 0.3, 40)
+        .set_param(id(2), 0, Change::Step(0.25), Time::NowPlus(5))
+        .expect("a live change");
+    control
+        .set_param(id(1), 0, Change::Step(0.3), Time::NowPlus(40))
         .expect("a carried change");
     run(&mut audio, 8);
     states_dropped += control.collect().states_dropped;
@@ -281,7 +288,7 @@ fn the_audio_thread_never_allocates_or_frees() {
     assert!(v2.grown_lines > 0, "the longer delay grows its lines");
     assert!(v2.fading_nodes >= 2, "the old delay and the ramp fade out");
     control
-        .set_param(id(7), 0, 0.2, 3)
+        .set_param(id(7), 0, Change::Step(0.2), Time::NowPlus(3))
         .expect("held for stage 2");
     run(&mut audio, 16);
     states_dropped += control.collect().states_dropped;
@@ -311,11 +318,114 @@ fn the_audio_thread_never_allocates_or_frees() {
     let s = control.status();
     assert!(s.late_adoptions >= 1, "stage 3 was adopted late");
     assert_eq!(s.return_overflow, 0);
-    assert_eq!(s.queue_full + s.hold_full, 0);
+    assert_eq!(s.queue_full + s.room_full, 0);
     assert!(
         states_dropped > 0,
         "ghosts were released and dropped on control"
     );
+    assert_no_audio_heap_traffic();
+    control.shutdown().expect("no callback is running");
+}
+
+// ===== the event session =====
+
+/// The event description at each stage.
+///
+/// - Every stage: source `11` feeds the audio of sink `13`, which goes to
+///   output 0; control feeds relay `12` and the sink.
+/// - Stages 1 to 4: `12` feeds the sink's events. Its delay is the source's
+///   latency: 0, except 20 in stage 2, so stage 2 attaches a ring to the
+///   continuing connection and stage 3 drains it until a detach.
+/// - Stage 2 also adds relay `14` with a fresh delayed connection, so a
+///   fresh ring; stage 3 removes it again.
+/// - Stage 5 removes `12 -> 13`: a feed change, and its ring, if any, goes.
+fn ev_stage(n: u8, log: &Arc<Log>) -> Description<EvNode> {
+    let lat = if n == 2 { 20 } else { 0 };
+    let (src, seq, sink, seq2) = (id(11), id(12), id(13), id(14));
+    let mut d = Description::new();
+    d.add(src, EvNode::src(lat))
+        .add(seq, EvNode::relay().with_copies(2))
+        .add(sink, EvNode::sink(log).with_audio_in().with_params(1))
+        .connect(src.port(0), sink.port(0))
+        .connect_output(sink.port(0), 0)
+        .connect_sends(seq.port(0))
+        .connect_sends(sink.port(0));
+    if n != 5 {
+        d.connect_events(seq.port(0), sink.port(0));
+    }
+    if n == 2 {
+        d.add(seq2, EvNode::relay())
+            .connect_sends(seq2.port(0))
+            .connect_events(seq2.port(0), sink.port(0));
+    }
+    d
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri")]
+fn event_delivery_never_allocates_or_frees_on_the_audio_thread() {
+    let log = Log::new(1 << 16);
+    let mut cfg = ev_config(64);
+    cfg.fade_frames = 32;
+    let (mut control, mut audio) = leyline::new::<EvNode>(cfg).expect("a valid config");
+    let mut buffers = Buffers::new();
+    let sizes = [64_usize, 100, 17, 128, 1, 200];
+    let mut k = 0;
+    let mut freed = 0;
+    let (seq, sink, seq2) = (id(12), id(13), id(14));
+    let stages = [1_u8, 2, 3, 4, 4, 4, 5, 1, 2, 2, 1];
+    for (i, &n) in stages.iter().enumerate() {
+        control
+            .publish(ev_stage(n, &log), When::Asap)
+            .expect("compiles");
+        let now = control.status().frame;
+        let c = i as u32;
+        control
+            .send(seq, 0, c, Time::Heard(now + 300))
+            .expect("a send");
+        control
+            .send(sink, 0, 100 + c, Time::Processing(now + 50))
+            .expect("a send");
+        if n == 2 {
+            control.send(seq2, 0, 200 + c, Time::Now).expect("a send");
+        }
+        let ramp = Change::Ramp {
+            to: 0.5,
+            frames: 32,
+        };
+        control
+            .set_param(sink, 0, ramp, Time::Heard(now + 100))
+            .expect("a change");
+        control
+            .set_param(sink, 0, Change::Step(0.25), Time::NowPlus(3))
+            .expect("a change");
+        for _ in 0..3 {
+            buffers.call(&mut audio, sizes[k % sizes.len()]);
+            k += 1;
+        }
+        freed += control.collect().event_rings_freed;
+        control
+            .retract(Retract::node(seq, Time::Heard(now + 250)))
+            .expect("a retraction");
+        control
+            .reset_all(Time::Processing(now + 10))
+            .expect("a reset");
+        for _ in 0..3 {
+            buffers.call(&mut audio, sizes[k % sizes.len()]);
+            k += 1;
+        }
+        control.seek(Time::Heard(now + 400)).expect("a seek");
+        for _ in 0..3 {
+            buffers.call(&mut audio, sizes[k % sizes.len()]);
+            k += 1;
+        }
+        freed += control.collect().event_rings_freed;
+        let _ = log.take();
+    }
+    assert!(freed > 0, "event rings came back and were freed on control");
+    let s = control.status();
+    assert_eq!(s.return_overflow, 0);
+    assert_eq!(s.queue_full + s.room_full, 0);
     assert_no_audio_heap_traffic();
     control.shutdown().expect("no callback is running");
 }
@@ -349,7 +459,8 @@ fn a_separate_audio_thread_never_allocates_or_frees() {
     for i in 0..60_u32 {
         let n = [1, 2, 3, 4][(i % 4) as usize];
         publish_retrying(&mut control, || stage(n));
-        let _ = control.set_param(id(2), 0, 0.5 + f64::from(i) * 0.01, i % 64);
+        let value = 0.5 + f64::from(i) * 0.01;
+        let _ = control.set_param(id(2), 0, Change::Step(value), Time::NowPlus(i % 64));
         for _ in 0..50 {
             control.collect();
             std::thread::yield_now();
@@ -409,7 +520,7 @@ fn audio_thread_makes_no_system_calls() {
     while !done.load(Ordering::Acquire) {
         i = i % 4 + 1;
         publish_retrying(&mut control, || stage(i));
-        let _ = control.set_param(id(2), 0, 0.5, 3);
+        let _ = control.set_param(id(2), 0, Change::Step(0.5), Time::NowPlus(3));
         control.collect();
         std::thread::yield_now();
     }

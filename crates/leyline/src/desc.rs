@@ -1,12 +1,12 @@
-//! The description an application builds: nodes, connections and initial
-//! parameter values.
+//! The description an application builds: nodes, audio and event
+//! connections, control feeds and initial parameter values.
 
 use core::fmt;
 
 use crate::ids::{Endpoint, NodeId, ParamIndex, PortRef};
 use crate::node::Node;
 
-/// Options for one connection.
+/// Options for one audio connection.
 ///
 /// ```
 /// let quiet = leyline::ConnectOptions::new().with_fade(false);
@@ -79,7 +79,7 @@ impl Sink {
     }
 }
 
-/// One connection, as described.
+/// One audio connection, as described.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Conn {
     pub(crate) from: Source,
@@ -91,6 +91,29 @@ impl Conn {
     fn touches(&self, id: NodeId) -> bool {
         matches!(self.from, Source::Node(p) if p.node == id)
             || matches!(self.to, Sink::Node(p) if p.node == id)
+    }
+}
+
+/// Where an event connection comes from.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EventSource {
+    /// An event output of a node.
+    Node(PortRef),
+    /// Control's timed sends.
+    Sends,
+}
+
+/// One event connection or control feed, as described, in call order.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct EventConn {
+    pub(crate) from: EventSource,
+    /// The event input it feeds.
+    pub(crate) to: PortRef,
+}
+
+impl EventConn {
+    fn touches(&self, id: NodeId) -> bool {
+        self.to.node == id || matches!(self.from, EventSource::Node(p) if p.node == id)
     }
 }
 
@@ -109,13 +132,14 @@ pub(crate) struct InitParam {
     pub(crate) value: f64,
 }
 
-/// A graph to compile: nodes with identities, connections between their
-/// ports, and connections to and from the application's buffers.
+/// A graph to compile: nodes with identities, audio connections, event
+/// connections, control feeds, and connections to and from the
+/// application's buffers.
 ///
 /// It is plain data: nothing is checked until
 /// [`Control::publish`](crate::Control::publish) or
 /// [`Control::check`](crate::Control::check).
-/// - **Summing.** Several connections into one input port, or into one
+/// - **Summing.** Several audio connections into one input port, or into one
 ///   application output channel, are summed in the order they were added.
 ///   That order is part of what makes rendering bit-exact.
 /// - **Errors.** If the description is refused, the error is the first
@@ -126,6 +150,7 @@ pub(crate) struct InitParam {
 /// # struct Pass;
 /// # impl Node for Pass {
 /// #     type State = ();
+/// #     type Event = ();
 /// #     fn ports(&self) -> Ports<'_> { Ports::new(&[2], &[2]) }
 /// #     fn compatible_with(&self, _: &Self) -> bool { true }
 /// #     fn make_state(&self, _: &Env) {}
@@ -147,6 +172,7 @@ pub(crate) struct InitParam {
 pub struct Description<N: Node> {
     pub(crate) nodes: Vec<NodeEntry<N>>,
     pub(crate) conns: Vec<Conn>,
+    pub(crate) events: Vec<EventConn>,
     pub(crate) params: Vec<InitParam>,
 }
 
@@ -157,17 +183,19 @@ impl<N: Node> Description<N> {
         Description {
             nodes: Vec::new(),
             conns: Vec::new(),
+            events: Vec::new(),
             params: Vec::new(),
         }
     }
 
     /// Creates an empty description with room for `nodes` nodes and
-    /// `connections` connections.
+    /// `connections` audio connections.
     #[must_use]
     pub fn with_capacity(nodes: usize, connections: usize) -> Self {
         Description {
             nodes: Vec::with_capacity(nodes),
             conns: Vec::with_capacity(connections),
+            events: Vec::new(),
             params: Vec::new(),
         }
     }
@@ -191,12 +219,12 @@ impl<N: Node> Description<N> {
         self
     }
 
-    /// Connects output port `from` to input port `to`, with fades.
+    /// Connects audio output `from` to audio input `to`, with fades.
     pub fn connect(&mut self, from: PortRef, to: PortRef) -> &mut Self {
         self.connect_with(from, to, ConnectOptions::new())
     }
 
-    /// Connects output port `from` to input port `to`, with `options`.
+    /// Connects audio output `from` to audio input `to`, with `options`.
     pub fn connect_with(
         &mut self,
         from: PortRef,
@@ -212,7 +240,8 @@ impl<N: Node> Description<N> {
     }
 
     /// Feeds the application's input channels `first_app_channel ..` into
-    /// input port `to`, one application channel per port channel, with fades.
+    /// audio input `to`, one application channel per port channel, with
+    /// fades.
     pub fn connect_input(&mut self, first_app_channel: u16, to: PortRef) -> &mut Self {
         self.connect_input_with(first_app_channel, to, ConnectOptions::new())
     }
@@ -232,7 +261,7 @@ impl<N: Node> Description<N> {
         self
     }
 
-    /// Sends output port `from` to the application's output channels
+    /// Sends audio output `from` to the application's output channels
     /// `first_app_channel ..`, one port channel per application channel, with
     /// fades.
     ///
@@ -256,8 +285,52 @@ impl<N: Node> Description<N> {
         self
     }
 
-    /// Removes node `id`, every connection that touches it and its initial
-    /// parameters. Returns the node, or `None` if it was not there.
+    /// Connects event output `from` to event input `to`.
+    ///
+    /// - **Fan-in and fan-out** are allowed. Several connections into one
+    ///   input are merged (see [`EventIn`](crate::EventIn)).
+    /// - **Ordering.** Event connections order nodes like audio connections
+    ///   do, so a cycle through them is refused.
+    /// - **Compensation.** An event connection is delayed by the same
+    ///   compensation as an audio connection between the same nodes, and
+    ///   raises the arrival time of `to`'s node like one. A delayed event
+    ///   connection gets a delay ring, allocated at publish under
+    ///   [`Config::max_event_delay_bytes`](crate::Config::max_event_delay_bytes).
+    /// - **Changes of delay.** When an edit changes the delay, events
+    ///   already on their way keep their times, and the events of one
+    ///   connection never overtake each other. The delay switches at the
+    ///   adoption frame, whereas audio crossfades between its old and new
+    ///   delay over `fade_frames`. For that one fade, events and audio may
+    ///   differ by the change in delay.
+    /// - **No fades.** An event connection appears and disappears at the
+    ///   adoption frame. A disappearing one discards what it still carries
+    ///   (counted) and resets its destination input.
+    pub fn connect_events(&mut self, from: PortRef, to: PortRef) -> &mut Self {
+        self.events.push(EventConn {
+            from: EventSource::Node(from),
+            to,
+        });
+        self
+    }
+
+    /// Lets control's timed sends ([`Control::send`](crate::Control::send))
+    /// feed event input `to`.
+    ///
+    /// The feed takes part in `to`'s merge order at the position of this call
+    /// among the connections into `to`. It counts against
+    /// [`Config::max_event_connections`](crate::Config::max_event_connections).
+    /// A port fed by control twice is refused.
+    pub fn connect_sends(&mut self, to: PortRef) -> &mut Self {
+        self.events.push(EventConn {
+            from: EventSource::Sends,
+            to,
+        });
+        self
+    }
+
+    /// Removes node `id` and everything that touches it: audio and event
+    /// connections, control feeds and initial parameters. Returns the node,
+    /// or `None` if it was not there.
     ///
     /// The other nodes keep their order. This takes time linear in the size
     /// of the description.
@@ -265,6 +338,7 @@ impl<N: Node> Description<N> {
         let index = self.nodes.iter().position(|e| e.id == id)?;
         let entry = self.nodes.remove(index);
         self.conns.retain(|c| !c.touches(id));
+        self.events.retain(|c| !c.touches(id));
         self.params.retain(|p| p.id != id);
         Some(entry.node)
     }
@@ -295,17 +369,24 @@ impl<N: Node> Description<N> {
         self.nodes.len()
     }
 
-    /// The number of connections, counting those from application inputs and
-    /// to application outputs.
+    /// The number of audio connections, counting those from application
+    /// inputs and to application outputs.
     #[must_use]
     pub fn connection_count(&self) -> usize {
         self.conns.len()
+    }
+
+    /// The number of event connections, counting control feeds.
+    #[must_use]
+    pub fn event_connection_count(&self) -> usize {
+        self.events.len()
     }
 
     /// Removes everything and keeps the allocations.
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.conns.clear();
+        self.events.clear();
         self.params.clear();
     }
 }
@@ -321,6 +402,7 @@ impl<N: Node + Clone> Clone for Description<N> {
         Description {
             nodes: self.nodes.clone(),
             conns: self.conns.clone(),
+            events: self.events.clone(),
             params: self.params.clone(),
         }
     }
@@ -331,6 +413,7 @@ impl<N: Node> fmt::Debug for Description<N> {
         f.debug_struct("Description")
             .field("nodes", &self.nodes.len())
             .field("connections", &self.conns.len())
+            .field("event_connections", &self.events.len())
             .field("initial_params", &self.params.len())
             .finish()
     }
@@ -347,6 +430,7 @@ mod tests {
 
     impl Node for Dummy {
         type State = ();
+        type Event = ();
         fn ports(&self) -> Ports<'_> {
             Ports::new(&[1], &[1])
         }
@@ -392,5 +476,24 @@ mod tests {
         assert!(d.remove(NodeId(2)).is_none());
         d.clear();
         assert_eq!(d.node_count(), 0);
+    }
+
+    #[test]
+    fn event_connections_and_feeds_are_kept_in_order() {
+        let mut d = Description::new();
+        d.add(NodeId(1), Dummy(1))
+            .add(NodeId(2), Dummy(2))
+            .connect_sends(NodeId(1).port(0))
+            .connect_events(NodeId(1).port(0), NodeId(2).port(0))
+            .connect_sends(NodeId(2).port(0));
+        assert_eq!(d.event_connection_count(), 3);
+        assert_eq!(d.connection_count(), 0);
+        assert_eq!(d.events[0].from, EventSource::Sends);
+        assert_eq!(d.events[1].from, EventSource::Node(NodeId(1).port(0)));
+        assert_eq!(d.remove(NodeId(1)).map(|n| n.0), Some(1));
+        assert_eq!(d.event_connection_count(), 1);
+        assert_eq!(d.events[0].to, NodeId(2).port(0));
+        d.clear();
+        assert_eq!(d.event_connection_count(), 0);
     }
 }

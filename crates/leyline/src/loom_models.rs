@@ -8,8 +8,9 @@
 //!
 //! Under `--cfg loom`, every atomic and every `UnsafeCell` in the crate is
 //! loom's, so the models drive the real code. That covers:
-//! - the real mailbox, ring, ownership word and parameter pipeline;
-//! - for the engine models, the real `Control` and `Audio`, on a tiny graph.
+//! - the real mailbox, ring, ownership word, credits and message pipeline;
+//! - for the engine models, the real `Control` and `Audio`, on a tiny graph,
+//!   with or without event connections.
 //!
 //! **Two rules apply to every model**
 //! - It runs twice, without and with `loom::thread::yield_now()` right after
@@ -19,23 +20,17 @@
 //!   passing vacuously.
 //!
 //! **Yields inside the threads.** Loom adds a backtracking point for a thread
-//! only from the operation that thread is about to perform.
-//! - A thread parked in `yield_now()` has no pending operation, so loom never
-//!   inserts it into another thread's run. It waits until the other thread
-//!   yields, blocks or ends.
-//! - A thread that never yields therefore runs to the end in one piece.
-//!
-//! So where a model needs the other side to act *between* two steps, the
-//! steps are separated by a yield. A yield stands for the time between two
-//! device callbacks, or between two control events. When both threads are
-//! parked in a yield, loom must choose which one goes on, and it explores
-//! both choices.
+//! only from the operation that thread is about to perform. A thread parked
+//! in `yield_now()` has no pending operation, so loom never inserts it into
+//! another thread's run. So where a model needs the other side to act
+//! *between* two steps, the steps are separated by a yield. A yield stands
+//! for the time between two device callbacks, or between two control events.
 //!
 //! **How mutants are caught.** `scripts/mutants.sh` builds the crate with
 //! each `--cfg leyline_mutant="…"` and expects at least one of the models
 //! listed for it to fail.
 //!
-//! The engine models and the parameter model use a preemption bound of 2, so
+//! The engine models and the message models use a preemption bound of 2, so
 //! they finish in minutes. `LOOM_MAX_PREEMPTIONS` overrides it.
 
 use std::sync::Arc as StdArc;
@@ -46,19 +41,21 @@ use loom::thread;
 
 use crate::audio::{Audio, Io, Processed};
 use crate::config::{Config, Env};
-use crate::control::Stopped;
+use crate::control::{DeliveryStats, Stopped};
 use crate::desc::Description;
 use crate::error::TakeError;
+use crate::event::Incoming;
 use crate::ids::{NodeId, ParamIndex};
 use crate::mailbox::Mailbox;
-use crate::node::{Node, Ports};
+use crate::node::{EventPorts, Node, Ports};
 use crate::owner::Owner;
-use crate::params::{EventTable, HoldCredits, Msg, Pipeline, View, param_channel};
-use crate::plan::{Refs, SlotRef, When};
+use crate::params::{Body, Chunk, Credits, Lookup, Msg, Pipeline, Timed, Window, message_channel};
+use crate::plan::When;
 use crate::process::Process;
 use crate::ring;
 use crate::shared::Stats;
 use crate::sync::{Arc, UnsafeCell};
+use crate::time::{Change, Time};
 
 // ===== the harness =====
 
@@ -336,6 +333,7 @@ impl Drop for DcState {
 
 impl Node for Dc {
     type State = DcState;
+    type Event = ();
 
     fn ports(&self) -> Ports<'_> {
         Ports::new(&[], &[1])
@@ -361,7 +359,8 @@ impl Node for Dc {
     }
 
     fn process(&self, _state: &mut DcState, cx: &mut Process<'_>) {
-        let v = cx.param_events().last().map_or(cx.param(0), |e| e.value) as f32;
+        let last = cx.param_events().last().map(|e| e.change.target());
+        let v = last.unwrap_or_else(|| cx.param(0)) as f32;
         cx.outputs().port(0).fill(v);
     }
 }
@@ -374,7 +373,7 @@ fn dc(level: f64, probe: &StdArc<Probe>) -> Dc {
 }
 
 /// The smallest useful engine. Blocks are 4 frames long, there is one output
-/// channel, and there are no delay lines.
+/// channel, and there are no delay lines and no event connections.
 fn tiny(fade: u32) -> Config {
     let mut c = Config::new(48_000, 4);
     c.fade_frames = fade;
@@ -388,7 +387,9 @@ fn tiny(fade: u32) -> Config {
     c.max_channels_per_port = 1;
     c.input_channels = 0;
     c.output_channels = 1;
-    c.param_queue_len = 2;
+    c.send_queue_len = 2;
+    c.timed_send_capacity = 4;
+    c.max_event_connections = 0;
     c.plan_depth = 3;
     c
 }
@@ -429,37 +430,22 @@ fn stopped_block(stopped: &mut Stopped<'_, Dc>) -> (Processed, [f32; 4]) {
 /// them, and a slot's state is dropped only when no plan in flight refers to
 /// it.
 ///
-/// **Plan 1** holds:
-/// - X, which is unconnected and so inaudible once removed;
-/// - B, which is connected to the output.
+/// **Plan 1** holds X, which is unconnected and so inaudible once removed,
+/// and B, which is connected to the output. **Plan 2** keeps only B. X's
+/// slot is then referred to by plan 1 alone, and is freed when plan 1 comes
+/// back.
 ///
-/// **Plan 2** keeps only B. X's slot is then referred to by plan 1 alone, and
-/// is freed when plan 1 comes back.
-///
-/// **The yields.** The player yields between blocks (time between
-/// callbacks). Control yields after publishing and between its collects.
-/// Without them, loom never puts the block that adopts plan 2 between
-/// control's publish and its collects. Control's first touch of the shared
-/// state that block writes is a pop, and a pop is not a pending operation
-/// that conflicts with the callback's first step, the ownership exchange. So
-/// plan 1 came back only after `join`, which orders everything. With the
-/// yields, one explored schedule is:
-///
-/// 1. control publishes plan 2 and yields;
-/// 2. the player renders a block that adopts plan 2 and retires plan 1, then
-///    yields;
-/// 3. control collects, pops `Retired(plan 1)` and drops X's state.
+/// The player yields between blocks, and control yields after publishing
+/// and between its collects, so loom explores the block that adopts plan 2
+/// between control's publish and its collects.
 ///
 /// **Against the mutants**
-/// - `retire_push_early`: in step 2, X's state is touched after the push.
-///   Control's pop in step 3 synchronises only with the push, so that touch
-///   is unordered with control's drop of X, and loom reports the pair. That
-///   holds whichever value control reads from the frame counter: loom also
-///   explores the older value, which carries no ordering.
+/// - `retire_push_early`: X's state is touched after the push, unordered
+///   with control's drop of X.
 /// - `free_before_pop`: X's state is dropped at publish, while a block of
 ///   plan 1 is still unordered with it.
-/// - `drop_state_on_retire`: B's state is dropped in step 3, and the next
-///   block runs B.
+/// - `drop_state_on_retire`: B's state is dropped while the next block runs
+///   B.
 #[test]
 fn freeing_returned_plans() {
     explore("freeing", 10, Some(2), |yield_after| {
@@ -523,17 +509,11 @@ fn freeing_returned_plans() {
 
 /// A plan returns while a ghost it created is still fading.
 ///
-/// **The setup**
-/// - Plan 1 has A, connected to the output.
-/// - Plan 2 removes A, so A fades out over 8 frames (two blocks) as a ghost.
-/// - Plan 3, published at once, still carries the ghost if control has not
-///   seen the fade end.
-///
-/// **What must hold**
-/// - When plan 2 comes back, A's state must survive while plan 3 runs the
-///   ghost.
-/// - It is dropped exactly once, on control: after `GhostDone`, or when the
-///   last plan holding it returns.
+/// Plan 1 has A, connected to the output. Plan 2 removes A, so A fades out
+/// over 8 frames (two blocks) as a ghost. Plan 3, published at once, still
+/// carries the ghost if control has not seen the fade end. A's state must
+/// survive while plan 3 runs the ghost, and is dropped exactly once, on
+/// control.
 ///
 /// **Against the mutants**
 /// - `ghost_done_early`: the state is touched after the report.
@@ -643,9 +623,9 @@ fn device_stop() {
     });
 }
 
-// ===== parameters =====
+// ===== parameters and the message ring =====
 
-/// One delivered event, as seen by a node.
+/// One delivered change, as seen by a node.
 #[derive(Copy, Clone, Debug, PartialEq)]
 struct Delivery {
     block: u32,
@@ -655,192 +635,257 @@ struct Delivery {
     value: f64,
 }
 
-/// Builds the slot references of a plan.
-fn refs(slots: &[(u32, u32)]) -> Refs {
-    let mut v: Vec<SlotRef> = slots
-        .iter()
-        .map(|&(slot, inc)| SlotRef { slot, inc })
-        .collect();
-    v.sort_unstable();
-    Refs {
-        slots: v.into_boxed_slice(),
-        edges: Box::new([]),
-        lines: Box::new([]),
+/// A plan, as the timed-send store sees it: an id and its live instances,
+/// all of lead 0, all fed by control.
+struct FakePlan {
+    id: u64,
+    live: &'static [(u32, u32)],
+}
+
+impl Lookup for FakePlan {
+    fn id(&self) -> u64 {
+        self.id
+    }
+    fn find(&self, slot: u32, inc: u32) -> Option<(u64, bool)> {
+        self.live
+            .iter()
+            .any(|&(s, i)| s == slot && i == inc)
+            .then_some((0, false))
+    }
+    fn find_slot(&self, slot: u32) -> Option<(u64, bool)> {
+        self.live
+            .iter()
+            .any(|&(s, _)| s == slot)
+            .then_some((0, false))
+    }
+    fn fed(&self, slot: u32, inc: u32, _port: u16) -> bool {
+        self.find(slot, inc).is_some()
     }
 }
 
-fn msg(slot: u32, inc: u32, offset: u32, value: f64, credit: bool) -> Msg {
-    Msg {
+/// A step of parameter 0 of `(slot, inc)` to `value`, `offset` frames into
+/// the block that collects it, resolved against plan `plan`.
+fn msg(slot: u32, inc: u32, plan: u64, offset: u32, value: f64) -> Msg<()> {
+    Msg::Send(Timed {
         slot,
         inc,
-        index: 0,
-        offset,
-        value,
-        credit,
-    }
+        plan,
+        at: Time::NowPlus(offset),
+        body: Body::Param {
+            index: 0,
+            change: Change::Step(value),
+        },
+    })
 }
 
-/// Copies the events each node of `plan` sees in a run ending at `end`.
-fn take_events(
-    events: &mut EventTable,
-    plan: &Refs,
-    end: u32,
-    shift: u32,
+/// A step of parameter 0 of `(slot, 1)` to `value` at processing frame
+/// `frame`, resolved against plan 1.
+fn timed_msg(slot: u32, frame: u64, value: f64) -> Msg<()> {
+    Msg::Send(Timed {
+        slot,
+        inc: 1,
+        plan: 1,
+        at: Time::Processing(frame),
+        body: Body::Param {
+            index: 0,
+            change: Change::Step(value),
+        },
+    })
+}
+
+/// The plans of one block.
+struct Step<'a> {
+    first: Option<&'a FakePlan>,
+    /// A plan taking over at this frame of the block.
+    second: Option<(&'a FakePlan, u32)>,
+    /// A plan waiting beyond this block.
+    later: Option<&'a FakePlan>,
+    start: u64,
+    frames: u32,
+}
+
+/// Takes the changes every instance of `plan` sees in `start..end`.
+fn deliver(
+    rx: &mut Pipeline<()>,
+    plan: &FakePlan,
+    (start, end): (u64, u64),
+    step: &Step<'_>,
     block: u32,
     out: &mut Vec<Delivery>,
+    d: &mut DeliveryStats,
 ) {
-    for r in plan.slots.iter() {
-        for e in events.get(r.slot, end) {
+    let mut buf = Vec::with_capacity(8);
+    for &(slot, inc) in plan.live {
+        let w = Window {
+            slot,
+            inc,
+            lead: 0,
+            start,
+            end,
+        };
+        rx.take_params(&w, 8, &mut buf, d);
+        for e in &buf {
             out.push(Delivery {
                 block,
-                slot: r.slot,
-                frame: e.frame + shift,
-                value: e.value,
+                slot,
+                frame: (start - step.start) as u32 + e.frame,
+                value: e.change.target(),
             });
         }
     }
 }
 
-/// One block, exactly as the runner sequences it.
-/// 1. Collect.
-/// 2. Route.
-/// 3. Run, splitting at the adoption point if there is one.
-/// 4. End.
+/// One block, exactly as the runner sequences it: collect, route, run
+/// (splitting at the adoption point if there is one), end.
 ///
-/// Returns the number of messages dropped.
+/// Returns the number of changes dropped.
 fn run_block(
-    rx: &mut Pipeline,
-    events: &mut EventTable,
-    credits: &HoldCredits,
+    rx: &mut Pipeline<()>,
+    credits: &Credits,
     block: u32,
-    view: View<'_>,
+    step: &Step<'_>,
     out: &mut Vec<Delivery>,
-) -> u32 {
+) -> u64 {
+    // No seek marker is sent in these models.
+    let seeks = Credits::new(1);
+    let mut d = DeliveryStats::default();
     rx.collect();
-    let mut dropped = rx.route(&view, events, credits);
-    match view.second {
+    let end = step.start + u64::from(step.frames);
+    let next = step.second.map(|(p, _)| p).or(step.later);
+    let c = Chunk {
+        cur: step.first.map(|p| p as &dyn Lookup),
+        next: next.map(|p| p as &dyn Lookup),
+        split: step.second.map(|(_, k)| k),
+        start: step.start,
+    };
+    rx.route(&c, &mut d);
+    match step.second {
         Some((second, k)) => {
-            if let Some(first) = view.first {
-                take_events(events, first, k, 0, block, out);
+            let at = step.start + u64::from(k);
+            if let Some(first) = step.first {
+                deliver(rx, first, (step.start, at), step, block, out, &mut d);
             }
-            dropped += events.advance(k);
-            take_events(events, second, view.frames - k, k, block, out);
+            rx.adopt(second, at, step.start, &mut d);
+            deliver(rx, second, (at, end), step, block, out, &mut d);
         }
         None => {
-            if let Some(first) = view.first {
-                take_events(events, first, view.frames, 0, block, out);
+            if let Some(first) = step.first {
+                deliver(rx, first, (step.start, end), step, block, out, &mut d);
             }
         }
     }
-    dropped + events.end()
+    rx.end_chunk(end, credits, &seeks);
+    d.params_dropped_gone
 }
 
-/// The parameter queue with the hold list and the credits.
+static R1: FakePlan = FakePlan {
+    id: 1,
+    live: &[(1, 1)],
+};
+static R2: FakePlan = FakePlan {
+    id: 2,
+    live: &[(1, 1), (2, 1), (3, 2)],
+};
+
+/// The message ring with its credits, carrying parameter changes at
+/// `Time::NowPlus`, into the timed-send store.
 ///
 /// **The plans**
 /// - Plan R1 runs: `{(1,1)}`.
 /// - Plan R2 waits, then takes over at frame 2 of block 1:
 ///   `{(1,1), (2,1), (3,2)}`. Slot 3 was reused, so incarnation 1 is gone.
 ///
-/// **The messages**
-/// - For (1,1): live, delivered at its offset.
-/// - For (2,1): with a credit, held until R2 takes over, never earlier.
-/// - For (3,1): with a credit, for a replaced instance. It is dropped and
-///   counted, and its credit comes back.
+/// **The messages**, each with a credit:
+/// - for (1,1): live, delivered at its offset;
+/// - for (2,1): kept until R2 takes over, never earlier;
+/// - for (3,1): for a replaced instance. It is dropped and counted, and its
+///   credit comes back.
 ///
-/// Every credit comes back. The hold list never overflows.
-///
-/// **The yields**
-/// - The audio thread yields between blocks: the time between callbacks.
-/// - Control yields between sends: the time between two knob moves.
-///
-/// Without them, a thread parked in the yield after the spawn had no
-/// pending operation for loom to backtrack on, so the audio thread ran all
-/// three blocks in one piece, and control then ran alone. With them, every
-/// point where both threads are parked is a choice loom explores, so each
-/// send can land before, between or after the blocks.
+/// The audio thread yields between blocks and control between sends, so
+/// each send can land before, between or after the blocks.
 ///
 /// **Against the mutants**
-/// - `ring_publish_before_write`: a block pops a message whose slot write
-///   is not ordered before the pop's Acquire.
-/// - `ring_consume_relaxed`: a block pops a message with no
-///   synchronisation at all.
-/// - `hold_skip_incarnation`: once a block has made room, the stale message
-///   for (3,1) is sent. It is then delivered to slot 3 of R2, and the
-///   `count(3) == 0` assertion fails.
+/// - `ring_publish_before_write`, `ring_consume_relaxed`: a block pops a
+///   message whose slot write is not ordered before the pop.
+/// - `hold_skip_incarnation`: the stale message for (3,1) is delivered to
+///   slot 3 of R2, and the `count(3) == 0` assertion fails.
 #[test]
 fn parameter_queue_and_hold_list() {
     explore("parameter queue", 10, Some(2), |yield_after| {
         let mut cfg = Config::new(48_000, 8);
         cfg.max_nodes = 2;
         cfg.max_fading_nodes = 0;
-        cfg.param_queue_len = 2;
-        let slots = cfg.slot_capacity();
-        let cap = cfg.event_capacity();
-        let hold = cfg.hold_capacity() as u32;
+        cfg.send_queue_len = 2;
+        cfg.timed_send_capacity = 3;
+        let room = cfg.timed_send_capacity;
         let stats = Arc::new(Stats::new());
-        let credits = Arc::new(HoldCredits::new(hold));
-        let (mut tx, rx) = param_channel(&cfg);
+        let credits = Arc::new(Credits::new(room));
+        let (mut tx, rx) = message_channel::<()>(&cfg);
 
         let audio = {
             let credits = credits.clone();
             thread::spawn(move || {
                 let mut rx = rx;
-                let r1 = refs(&[(1, 1)]);
-                let r2 = refs(&[(1, 1), (2, 1), (3, 2)]);
-                let mut events = EventTable::new(slots, cap);
                 let mut out = Vec::new();
                 let mut dropped = 0;
-                let views = [
-                    View {
-                        first: Some(&r1),
+                let steps = [
+                    Step {
+                        first: Some(&R1),
                         second: None,
-                        later: Some(&r2),
+                        later: Some(&R2),
+                        start: 0,
                         frames: 8,
                     },
-                    View {
-                        first: Some(&r1),
-                        second: Some((&r2, 2)),
+                    Step {
+                        first: Some(&R1),
+                        second: Some((&R2, 2)),
                         later: None,
+                        start: 8,
                         frames: 8,
                     },
-                    View {
-                        first: Some(&r2),
+                    Step {
+                        first: Some(&R2),
                         second: None,
                         later: None,
+                        start: 16,
                         frames: 8,
                     },
                 ];
-                for (b, view) in views.into_iter().enumerate() {
+                for (b, step) in steps.iter().enumerate() {
                     if b > 0 {
                         // The time between two callbacks.
                         thread::yield_now();
                     }
-                    dropped += run_block(&mut rx, &mut events, &credits, b as u32, view, &mut out);
+                    dropped += run_block(&mut rx, &credits, b as u32, step, &mut out);
                 }
-                (rx, events, out, dropped)
+                (rx, out, dropped)
             })
         };
         if yield_after {
             thread::yield_now();
         }
-        let sent_live = tx.send(msg(1, 1, 1, 1.0, false), &credits, &stats).is_ok();
+        let sent_live = tx
+            .send(msg(1, 1, 1, 1, 1.0), Some(&*credits), &stats)
+            .is_ok();
         thread::yield_now();
-        let sent_wait = tx.send(msg(2, 1, 0, 2.0, true), &credits, &stats).is_ok();
+        let sent_wait = tx
+            .send(msg(2, 1, 2, 0, 2.0), Some(&*credits), &stats)
+            .is_ok();
         thread::yield_now();
-        let sent_stale = tx.send(msg(3, 1, 0, 3.0, true), &credits, &stats).is_ok();
-        let (mut rx, mut events, mut out, mut dropped) =
-            audio.join().expect("the audio thread panicked");
+        let sent_stale = tx
+            .send(msg(3, 1, 1, 0, 3.0), Some(&*credits), &stats)
+            .is_ok();
+        let (mut rx, mut out, mut dropped) = audio.join().expect("the audio thread panicked");
 
         // Drain what arrived after the audio thread's last block.
-        let r2 = refs(&[(1, 1), (2, 1), (3, 2)]);
-        let last = View {
-            first: Some(&r2),
+        let last = Step {
+            first: Some(&R2),
             second: None,
             later: None,
+            start: 24,
             frames: 8,
         };
-        dropped += run_block(&mut rx, &mut events, &credits, 3, last, &mut out);
+        dropped += run_block(&mut rx, &credits, 3, &last, &mut out);
 
         let count = |slot: u32| out.iter().filter(|d| d.slot == slot).count();
         assert_eq!(count(1), usize::from(sent_live), "{out:?}");
@@ -848,7 +893,7 @@ fn parameter_queue_and_hold_list() {
         assert_eq!(count(3), 0, "a replaced instance never receives a change");
         assert_eq!(
             dropped,
-            u32::from(sent_stale),
+            u64::from(sent_stale),
             "only the stale change is dropped"
         );
         for d in &out {
@@ -864,21 +909,116 @@ fn parameter_queue_and_hold_list() {
                 _ => unreachable!("only slots 1 and 2 receive changes"),
             }
         }
-        assert_eq!(credits.available(), hold, "every credit came back");
+        assert_eq!(credits.available(), room, "every credit came back");
         let s = stats.snapshot();
         let refused = 3 - u64::from(sent_live) - u64::from(sent_wait) - u64::from(sent_stale);
-        assert_eq!((s.queue_full, s.hold_full), (refused, 0));
+        assert_eq!((s.queue_full, s.room_full), (refused, 0));
+    });
+}
+
+/// The message ring and its credits: a credit is taken by control before a
+/// send, and given back by the runner only when the entry leaves the store.
+///
+/// The store and the ring each hold two messages. Control sends three
+/// changes due at processing frame 40, yielding between sends, while the
+/// audio thread runs two blocks (frames 0 to 16) and yields between them,
+/// so nothing is delivered before the final block (16 to 48).
+///
+/// **What must hold**
+/// - Control never sees more credits than the store's room.
+/// - At most two sends are accepted; the third is refused and counted.
+/// - The store never overflows, so nothing is dropped.
+/// - Every accepted change is delivered exactly once, and every credit
+///   comes back.
+///
+/// **Against the mutants**
+/// - `send_credit_early`: a routed entry gives its credit back while it is
+///   still in the store. A third send is then accepted and overflows the
+///   store, or the final delivery gives the credits back twice, so the
+///   credit count ends above the room.
+#[test]
+fn message_ring_with_credits() {
+    explore("message ring with credits", 10, Some(2), |yield_after| {
+        let mut cfg = Config::new(48_000, 8);
+        cfg.max_nodes = 2;
+        cfg.max_fading_nodes = 0;
+        cfg.send_queue_len = 2;
+        cfg.timed_send_capacity = 2;
+        let room = cfg.timed_send_capacity;
+        let stats = Arc::new(Stats::new());
+        let credits = Arc::new(Credits::new(room));
+        let (mut tx, rx) = message_channel::<()>(&cfg);
+
+        let audio = {
+            let credits = credits.clone();
+            thread::spawn(move || {
+                let mut rx = rx;
+                let mut out = Vec::new();
+                let mut dropped = 0;
+                for b in 0..2_u32 {
+                    if b > 0 {
+                        // The time between two callbacks.
+                        thread::yield_now();
+                    }
+                    let step = Step {
+                        first: Some(&R1),
+                        second: None,
+                        later: None,
+                        start: u64::from(b) * 8,
+                        frames: 8,
+                    };
+                    dropped += run_block(&mut rx, &credits, b, &step, &mut out);
+                }
+                (rx, out, dropped)
+            })
+        };
+        if yield_after {
+            thread::yield_now();
+        }
+        let mut accepted = 0_usize;
+        for i in 0..3_u32 {
+            if i > 0 {
+                thread::yield_now();
+            }
+            let m = timed_msg(1, 40, f64::from(i));
+            if tx.send(m, Some(&*credits), &stats).is_ok() {
+                accepted += 1;
+            }
+            assert!(
+                credits.available() <= room,
+                "never more credits than the store has room"
+            );
+        }
+        let (mut rx, mut out, mut dropped) = audio.join().expect("the audio thread panicked");
+        let last = Step {
+            first: Some(&R1),
+            second: None,
+            later: None,
+            start: 16,
+            frames: 32,
+        };
+        dropped += run_block(&mut rx, &credits, 2, &last, &mut out);
+
+        assert!(accepted <= room as usize, "{accepted} sends were accepted");
+        assert_eq!(dropped, 0, "the store never overflows");
+        assert_eq!(out.len(), accepted, "each accepted change arrives once");
+        assert!(
+            out.iter().all(|d| (d.block, d.frame) == (2, 24)),
+            "at frame 40, in the last block: {out:?}"
+        );
+        assert_eq!(credits.available(), room, "every credit came back");
+        let s = stats.snapshot();
+        assert_eq!(s.queue_full + s.room_full, 3 - accepted as u64);
     });
 }
 
 /// End to end: control publishes a plan with a fresh node B, then at once
 /// sends a change for B.
 ///
-/// **What must hold**
-/// - The runner pops messages before it takes from the mailbox. Any block
-///   that sees the message therefore also sees the plan, so the change is
-///   never judged against an older plan and dropped.
-/// - It applies from the plan's adoption.
+/// The runner pops messages before it takes from the mailbox. Any block
+/// that sees the message therefore also sees the plan, so the change is
+/// never judged against an older plan and dropped. It applies from the
+/// plan's adoption.
 #[test]
 fn parameter_changes_follow_their_plan() {
     explore("parameters follow their plan", 5, Some(2), |yield_after| {
@@ -903,17 +1043,342 @@ fn parameter_changes_follow_their_plan() {
         control
             .publish(single(2, 0.25, &b), When::Asap)
             .expect("plan 2 compiles");
-        assert_eq!(control.set_param(NodeId(2), 0, 0.75, 0), Ok(()));
+        let step = Change::Step(0.75);
+        assert_eq!(control.set_param(NodeId(2), 0, step, Time::Now), Ok(()));
         let mut audio = player.join().expect("the audio thread panicked");
 
         let (done, out) = block(&mut audio);
         assert_eq!(done, Processed::Rendered);
         assert_eq!(out, [0.75; 4], "B holds the new value");
         control.collect();
-        assert_eq!(control.status().params_dropped, 0);
+        assert_eq!(control.status().delivery.params_dropped_gone, 0);
         drop(control);
         assert_eq!((b.made(), b.dropped()), (1, 1));
         assert_eq!((a.made(), a.dropped()), (1, 1));
+        drop(audio);
+    });
+}
+
+// ===== a tiny engine with events =====
+
+/// What a sink heard.
+#[derive(Default)]
+struct Heard {
+    events: StdAtomicUsize,
+}
+
+impl Heard {
+    fn new() -> StdArc<Heard> {
+        StdArc::new(Heard::default())
+    }
+
+    fn events(&self) -> usize {
+        self.events.load(StdOrdering::SeqCst)
+    }
+}
+
+/// The nodes of the event models.
+enum Ev {
+    /// A mono source of this latency, without event ports.
+    Src(u32),
+    /// One event input forwarded to one event output, without audio.
+    Relay,
+    /// A mono audio input and output, and one event input it counts.
+    Sink(StdArc<Heard>),
+}
+
+impl Node for Ev {
+    type State = ();
+    type Event = u8;
+
+    fn ports(&self) -> Ports<'_> {
+        match self {
+            Ev::Src(_) => Ports::new(&[], &[1]),
+            Ev::Relay => Ports::NONE,
+            Ev::Sink(_) => Ports::new(&[1], &[1]),
+        }
+    }
+
+    fn event_ports(&self) -> EventPorts {
+        match self {
+            Ev::Src(_) => EventPorts::NONE,
+            Ev::Relay => EventPorts::new(1, 1),
+            Ev::Sink(_) => EventPorts::new(1, 0),
+        }
+    }
+
+    fn latency(&self) -> u32 {
+        match self {
+            Ev::Src(latency) => *latency,
+            _ => 0,
+        }
+    }
+
+    fn compatible_with(&self, older: &Self) -> bool {
+        core::mem::discriminant(self) == core::mem::discriminant(older)
+    }
+
+    fn make_state(&self, _env: &Env) {}
+
+    fn process(&self, _state: &mut (), cx: &mut Process<'_, u8>) {
+        match self {
+            Ev::Src(_) => cx.outputs().port(0).fill(0.0),
+            Ev::Relay => {
+                let mut p = cx.parts();
+                let items = p.events_in.port(0);
+                let mut out = p.events_out.port(0);
+                for e in items {
+                    if let Incoming::Event(v) = e.kind {
+                        let _ = out.push(e.frame, v);
+                    }
+                }
+            }
+            Ev::Sink(heard) => {
+                for e in cx.events_in().port(0) {
+                    if let Incoming::Event(_) = e.kind {
+                        heard.events.fetch_add(1, StdOrdering::SeqCst);
+                    }
+                }
+                cx.outputs().port(0).fill(0.0);
+            }
+        }
+    }
+}
+
+/// [`tiny`] with room for a few nodes and two event connections. Event
+/// rings hold two events.
+fn tiny_events() -> Config {
+    let mut c = tiny(0);
+    c.max_nodes = 4;
+    c.max_connections = 3;
+    c.max_event_connections = 2;
+    c.max_event_ports_per_node = 1;
+    c.max_events_per_output = 2;
+    c.max_events_per_input = 2;
+    c.delayed_events_per_connection = 2;
+    c.seek_queue_len = 1;
+    c
+}
+
+/// Source 1 (latency `lat`) feeds the audio of sink 3, which goes to the
+/// output, and relay 2 feeds the sink's events through a connection delayed
+/// by `lat`. Node 4 is added if given; a relay 4 also feeds the sink.
+fn graph(heard: &StdArc<Heard>, lat: u32, extra: Option<Ev>) -> Description<Ev> {
+    let (src, relay, sink) = (NodeId(1), NodeId(2), NodeId(3));
+    let mut d = Description::new();
+    d.add(src, Ev::Src(lat))
+        .add(relay, Ev::Relay)
+        .add(sink, Ev::Sink(heard.clone()))
+        .connect(src.port(0), sink.port(0))
+        .connect_output(sink.port(0), 0)
+        .connect_events(relay.port(0), sink.port(0));
+    if let Some(x) = extra {
+        let is_relay = matches!(x, Ev::Relay);
+        d.add(NodeId(4), x);
+        if is_relay {
+            d.connect_events(NodeId(4).port(0), sink.port(0));
+        }
+    }
+    d
+}
+
+/// Renders one 4-frame call of an event engine.
+fn ev_block(audio: &mut Audio<Ev>) {
+    let mut out = [9.0_f32; 4];
+    let inputs: [&[f32]; 0] = [];
+    let mut outputs: [&mut [f32]; 1] = [&mut out];
+    let _ = audio.process(Io::new(4, &inputs, &mut outputs));
+}
+
+/// End to end: control publishes a plan with a fresh sink fed by sends, then
+/// at once sends it an event at `Time::Now`.
+///
+/// As with parameter changes, any block that collects the send also sees
+/// the plan, so the send is never judged against an older plan. It is
+/// delivered once, not late, and never dropped.
+#[test]
+fn sends_follow_their_plan() {
+    explore("sends follow their plan", 5, Some(2), |yield_after| {
+        let heard = Heard::new();
+        let (mut control, mut audio) = crate::new::<Ev>(tiny_events()).expect("valid config");
+        let (src, sink) = (NodeId(1), NodeId(2));
+        let mut d1 = Description::new();
+        d1.add(src, Ev::Src(0)).connect_output(src.port(0), 0);
+        control.publish(d1, When::Asap).expect("plan 1 compiles");
+        ev_block(&mut audio);
+        control.collect();
+
+        let player = thread::spawn(move || {
+            for _ in 0..2 {
+                ev_block(&mut audio);
+            }
+            audio
+        });
+        if yield_after {
+            thread::yield_now();
+        }
+        let mut d2 = Description::new();
+        d2.add(src, Ev::Src(0))
+            .add(sink, Ev::Sink(heard.clone()))
+            .connect_output(src.port(0), 0)
+            .connect_sends(sink.port(0));
+        control.publish(d2, When::Asap).expect("plan 2 compiles");
+        assert_eq!(control.send(sink, 0, 7, Time::Now), Ok(()));
+        let mut audio = player.join().expect("the audio thread panicked");
+
+        ev_block(&mut audio);
+        control.collect();
+        assert_eq!(heard.events(), 1, "delivered exactly once");
+        let d = control.status().delivery;
+        assert_eq!((d.events_dropped_gone, d.events_late), (0, 0));
+        drop(control);
+        drop(audio);
+    });
+}
+
+/// An event-edge slot is reused only once no plan in flight refers to it.
+///
+/// Plans 1 and 2 both carry the delayed connection relay 2 -> sink 3, on one
+/// slot, with a ring. The runner adopts plan 2 and retires plan 1 before the
+/// spawn. Then, while the audio thread runs plan 2 (whose every run reads
+/// and writes that slot's ring), control collects plan 1's retirement and
+/// publishes plan 3, which adds a fresh delayed connection relay 4 -> sink.
+///
+/// Unmutated, plan 1's release leaves the slot to plan 2, the fresh
+/// connection gets another slot, and both rings exist at the end.
+///
+/// **Against the mutants**
+/// - `event_slot_init_while_referenced`: plan 1's release frees the slot.
+///   Control takes its ring and then initialises it for plan 3's fresh
+///   connection, while plan 2 still uses it on the audio thread.
+#[test]
+fn event_slot_reuse() {
+    explore("event slot reuse", 5, Some(2), |yield_after| {
+        let heard = Heard::new();
+        let (mut control, mut audio) = crate::new::<Ev>(tiny_events()).expect("valid config");
+        let ring = control
+            .config()
+            .event_ring_bytes(core::mem::size_of::<u8>());
+        control
+            .publish(graph(&heard, 4, None), When::Asap)
+            .expect("plan 1 compiles");
+        ev_block(&mut audio);
+        control.collect();
+        control
+            .publish(graph(&heard, 4, None), When::Asap)
+            .expect("plan 2 compiles");
+        // Adopts plan 2 and retires plan 1; control has not collected yet.
+        ev_block(&mut audio);
+
+        let player = thread::spawn(move || {
+            for i in 0..2 {
+                if i > 0 {
+                    // The time between two callbacks.
+                    thread::yield_now();
+                }
+                ev_block(&mut audio);
+            }
+            audio
+        });
+        if yield_after {
+            thread::yield_now();
+        }
+        control.collect();
+        thread::yield_now();
+        let info = control
+            .publish(graph(&heard, 4, Some(Ev::Relay)), When::Asap)
+            .expect("plan 3 compiles");
+        assert_eq!(info.ring_event_connections, 2);
+        let audio = player.join().expect("the audio thread panicked");
+        control.collect();
+        assert_eq!(
+            control.status().event_delay_bytes,
+            2 * ring,
+            "the continuing ring and the fresh one"
+        );
+        drop(control);
+        drop(audio);
+    });
+}
+
+/// A ring attached to a continuing connection by request, then drained and
+/// detached once empty, and freed on control.
+///
+/// Plan 1 has the connection relay 2 -> sink 3 undelayed. While the audio
+/// thread runs two blocks, control publishes plan 2, where source 1 has a
+/// latency of 4, so the continuing connection gets an attach request
+/// carrying its ring. Plan 2 also adds a fresh node 4, whose state control
+/// stores before publishing. Afterwards, single-threaded, the delay goes
+/// back to 0: the ring drains, a later plan detaches it, and it comes back
+/// to control.
+///
+/// **Against the mutants**
+/// - `event_ring_attach_relaxed`: the plan with the attach request is
+///   published with a Relaxed swap. Nothing control wrote for it before
+///   publishing (the ring, and node 4's state cell, which loom tracks)
+///   is ordered before the audio thread's use.
+#[test]
+fn ring_attach_and_detach() {
+    explore("ring attach and detach", 5, Some(2), |yield_after| {
+        let heard = Heard::new();
+        let (mut control, mut audio) = crate::new::<Ev>(tiny_events()).expect("valid config");
+        let ring = control
+            .config()
+            .event_ring_bytes(core::mem::size_of::<u8>());
+        control
+            .publish(graph(&heard, 0, None), When::Asap)
+            .expect("plan 1 compiles");
+        ev_block(&mut audio);
+        control.collect();
+
+        let player = thread::spawn(move || {
+            for i in 0..2 {
+                if i > 0 {
+                    // The time between two callbacks.
+                    thread::yield_now();
+                }
+                ev_block(&mut audio);
+            }
+            audio
+        });
+        if yield_after {
+            thread::yield_now();
+        }
+        let info = control
+            .publish(graph(&heard, 4, Some(Ev::Src(0))), When::Asap)
+            .expect("plan 2 compiles");
+        assert_eq!(
+            (info.ring_event_connections, info.event_delay_bytes),
+            (1, ring),
+            "the attach request carries its ring"
+        );
+        let mut audio = player.join().expect("the audio thread panicked");
+        // Plan 2 is adopted at the latest here.
+        ev_block(&mut audio);
+        control.collect();
+        assert_eq!(control.status().event_delay_bytes, ring);
+
+        // The delay goes back to 0: the ring drains until the adoption frame
+        // plus 4 plus one block of 4.
+        let drain = || graph(&heard, 0, Some(Ev::Src(0)));
+        let info = control.publish(drain(), When::Asap).expect("compiles");
+        assert_eq!(info.ring_event_connections, 1, "it drains");
+        ev_block(&mut audio);
+        control.collect();
+        for _ in 0..3 {
+            ev_block(&mut audio);
+        }
+        control.collect();
+        let info = control.publish(drain(), When::Asap).expect("compiles");
+        assert_eq!(info.ring_event_connections, 1, "until the detach applies");
+        ev_block(&mut audio);
+        let got = control.collect();
+        assert_eq!(got.event_rings_freed, 1, "the empty ring came back");
+        assert_eq!(control.status().event_delay_bytes, 0);
+        let info = control.publish(drain(), When::Asap).expect("compiles");
+        assert_eq!(info.ring_event_connections, 0);
+        assert_eq!(heard.events(), 0, "nothing was sent");
+        drop(control);
         drop(audio);
     });
 }
