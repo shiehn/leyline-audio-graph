@@ -1,0 +1,15 @@
+# leyline takes no locks and never waits. These lints apply to every target,
+# including the tests, which use atomics instead.
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "leyline takes no locks" },
+    { path = "std::sync::RwLock", reason = "leyline takes no locks" },
+    { path = "std::sync::Condvar", reason = "leyline never waits" },
+    { path = "std::sync::Barrier", reason = "leyline never waits" },
+    { path = "std::sync::OnceLock", reason = "initialisation may block" },
+    { path = "std::sync::LazyLock", reason = "initialisation may block" },
+]
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "leyline never waits" },
+    { path = "std::thread::park", reason = "leyline never waits" },
+    { path = "std::thread::park_timeout", reason = "leyline never waits" },
+]

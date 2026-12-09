@@ -1,0 +1,30 @@
+[package]
+name = "leyline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The mechanism of a realtime audio graph: compile, delay-compensate, keep state, and hand plans to the audio thread without locks."
+categories = ["multimedia::audio"]
+keywords = ["audio", "realtime", "graph", "lock-free"]
+publish.workspace = true
+readme = "../../README.md"
+
+[dependencies]
+
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(loom)',
+    'cfg(leyline_mutant, values("mailbox_publish_relaxed", "mailbox_take_relaxed", "mailbox_take_not_atomic", "ring_publish_before_write", "ring_consume_relaxed", "owner_take_relaxed", "owner_release_early", "owner_skip_check", "retire_push_early", "free_before_pop", "hold_skip_incarnation", "ghost_done_early", "drop_state_on_retire"))',
+] }
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+disallowed_types = "deny"
+disallowed_methods = "deny"

@@ -1,0 +1,644 @@
+//! What a node sees while it processes one run: frames, inputs, outputs and
+//! parameters.
+//!
+//! **Buffers**
+//! - All audio buffers live in one arena per plan. Each buffer is mono and
+//!   [`Config::max_block`](crate::Config::max_block) frames long.
+//! - A node reads and writes them through [`Arena`], which hands out slices
+//!   by buffer index.
+//!
+//! **Why it is sound.** The slices handed to one node never overlap in a
+//! harmful way, because the plan builder guarantees, and
+//! `Plan::validate` re-checks, that:
+//! - the buffers a node may write are pairwise distinct;
+//! - none of them is the silent buffer;
+//! - none of them is also read by that node.
+
+use core::marker::PhantomData;
+use core::ptr::NonNull;
+
+use crate::config::Env;
+use crate::ids::ParamIndex;
+use crate::plan::{InKind, InPort, OutPort};
+
+/// A parameter change inside the current run.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ParamEvent {
+    /// The frame within the run from which the new value holds.
+    pub frame: u32,
+    /// The parameter.
+    pub index: ParamIndex,
+    /// The new value.
+    pub value: f64,
+}
+
+/// A view of a plan's buffer arena, handing out slices by buffer index.
+///
+/// It is `Copy`, and it does not track borrows itself: the caller of the
+/// unsafe accessors guarantees that a buffer is never written while any other
+/// slice of it is alive.
+#[derive(Copy, Clone)]
+pub(crate) struct Arena<'a> {
+    base: NonNull<f32>,
+    stride: usize,
+    count: usize,
+    _memory: PhantomData<&'a [f32]>,
+}
+
+impl<'a> Arena<'a> {
+    /// Views `memory` as buffers of `stride` frames each.
+    ///
+    /// Taking `&'a mut` ensures that nothing else accesses the memory while
+    /// the view, or any slice derived from it, is alive.
+    pub(crate) fn new(memory: &'a mut [f32], stride: usize) -> Self {
+        let count = memory.len().checked_div(stride).unwrap_or(0);
+        Arena {
+            base: NonNull::from(memory).cast::<f32>(),
+            stride,
+            count,
+            _memory: PhantomData,
+        }
+    }
+
+    /// The number of whole buffers in the arena.
+    #[inline]
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    /// A pointer to the start of buffer `buf`, after checking that `len`
+    /// frames of it lie inside the arena.
+    #[inline]
+    fn start(self, buf: u32, len: usize) -> *mut f32 {
+        let buf = buf as usize;
+        assert!(
+            buf < self.count && len <= self.stride,
+            "buffer {buf} (len {len}) is outside the arena"
+        );
+        // SAFETY: `buf < count` and `count * stride <= memory.len()`, so the
+        // offset `buf * stride` lies inside the allocation borrowed in `new`,
+        // and `buf * stride + len <= count * stride` keeps the whole slice
+        // inside it too.
+        unsafe { self.base.as_ptr().add(buf * self.stride) }
+    }
+
+    /// Reads the first `len` frames of buffer `buf`.
+    ///
+    /// # Safety
+    ///
+    /// For as long as the returned slice is alive, no slice of the same
+    /// buffer obtained from [`Arena::write`] may be alive.
+    #[inline]
+    pub(crate) unsafe fn read(self, buf: u32, len: usize) -> &'a [f32] {
+        let p = self.start(buf, len);
+        // SAFETY: `p .. p + len` lies inside the borrowed memory (checked in
+        // `start`), the memory is initialised `f32`s, and the caller
+        // guarantees that no mutable slice of it is alive.
+        unsafe { core::slice::from_raw_parts(p, len) }
+    }
+
+    /// Writes the first `len` frames of buffer `buf`.
+    ///
+    /// # Safety
+    ///
+    /// For as long as the returned slice is alive, no other slice of the same
+    /// buffer, from [`Arena::read`] or [`Arena::write`], may be alive.
+    #[inline]
+    #[allow(
+        clippy::mut_from_ref,
+        reason = "exclusivity is the caller's documented obligation; `self` is a copyable view"
+    )]
+    pub(crate) unsafe fn write(self, buf: u32, len: usize) -> &'a mut [f32] {
+        let p = self.start(buf, len);
+        // SAFETY: as in `read`, plus the caller guarantees that this is the
+        // only slice of the buffer that is alive.
+        unsafe { core::slice::from_raw_parts_mut(p, len) }
+    }
+}
+
+/// The parts from which the runner builds a [`Process`].
+pub(crate) struct ProcessParts<'a> {
+    /// Frames in this run.
+    pub(crate) frames: usize,
+    /// The engine frame of the run's first sample.
+    pub(crate) frame: u64,
+    /// The environment.
+    pub(crate) env: &'a Env,
+    /// The plan's arena.
+    pub(crate) arena: Arena<'a>,
+    /// This node's input ports.
+    pub(crate) inputs: &'a [InPort],
+    /// This node's output ports.
+    pub(crate) outputs: &'a [OutPort],
+    /// The plan's buffer index lists.
+    pub(crate) bufs: &'a [u32],
+    /// Parameter values at the start of the run.
+    pub(crate) params: &'a [f64],
+    /// Parameter changes inside the run, sorted by frame, then arrival.
+    pub(crate) events: &'a [ParamEvent],
+}
+
+/// What a node sees while it processes one run.
+///
+/// It is passed to [`Node::process`](crate::Node::process).
+///
+/// **Inputs**
+/// - An unconnected input reads silence.
+/// - An input with several connections reads their sum.
+///
+/// **Outputs** must be written completely.
+pub struct Process<'a> {
+    frames: usize,
+    frame: u64,
+    env: &'a Env,
+    arena: Arena<'a>,
+    inputs: &'a [InPort],
+    outputs: &'a [OutPort],
+    bufs: &'a [u32],
+    params: &'a [f64],
+    events: &'a [ParamEvent],
+}
+
+impl<'a> Process<'a> {
+    /// Builds the view for one node.
+    ///
+    /// # Safety
+    ///
+    /// For the whole lifetime `'a`, both of these must hold:
+    /// - the buffers listed by `outputs` are pairwise distinct;
+    /// - every buffer listed by `outputs` is distinct from every buffer
+    ///   listed by `inputs`.
+    ///
+    /// Also, no other code may access any buffer listed by `outputs`, or
+    /// write any buffer listed by `inputs`. `Plan::validate` checks the first
+    /// two conditions for every op. The runner ensures the last.
+    pub(crate) unsafe fn from_parts(parts: ProcessParts<'a>) -> Self {
+        Process {
+            frames: parts.frames,
+            frame: parts.frame,
+            env: parts.env,
+            arena: parts.arena,
+            inputs: parts.inputs,
+            outputs: parts.outputs,
+            bufs: parts.bufs,
+            params: parts.params,
+            events: parts.events,
+        }
+    }
+
+    /// The number of frames in this run.
+    ///
+    /// It is never 0, and never more than
+    /// [`Env::max_block`](crate::Env::max_block).
+    #[inline]
+    #[must_use]
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// The engine frame of this run's first sample, counted from the first
+    /// processed block.
+    #[inline]
+    #[must_use]
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    /// The sample rate and the longest possible run.
+    #[inline]
+    #[must_use]
+    pub fn env(&self) -> &Env {
+        self.env
+    }
+
+    /// The input ports, for reading.
+    #[inline]
+    #[must_use]
+    pub fn inputs(&self) -> Inputs<'_> {
+        Inputs {
+            arena: self.arena,
+            ports: self.inputs,
+            bufs: self.bufs,
+            frames: self.frames,
+        }
+    }
+
+    /// The output ports, for writing.
+    #[inline]
+    pub fn outputs(&mut self) -> Outputs<'_> {
+        Outputs {
+            arena: self.arena,
+            ports: self.outputs,
+            bufs: self.bufs,
+            frames: self.frames,
+        }
+    }
+
+    /// The inputs and the outputs at once, to read one while writing the
+    /// other.
+    #[inline]
+    pub fn split(&mut self) -> (Inputs<'_>, Outputs<'_>) {
+        let inputs = Inputs {
+            arena: self.arena,
+            ports: self.inputs,
+            bufs: self.bufs,
+            frames: self.frames,
+        };
+        let outputs = Outputs {
+            arena: self.arena,
+            ports: self.outputs,
+            bufs: self.bufs,
+            frames: self.frames,
+        };
+        (inputs, outputs)
+    }
+
+    /// The value of parameter `index` at the start of this run.
+    ///
+    /// For an index at or above [`Node::param_count`](crate::Node::param_count),
+    /// it returns 0.
+    #[inline]
+    #[must_use]
+    pub fn param(&self, index: ParamIndex) -> f64 {
+        self.params.get(usize::from(index)).copied().unwrap_or(0.0)
+    }
+
+    /// Every parameter's value at the start of this run, by index.
+    #[inline]
+    #[must_use]
+    pub fn params(&self) -> &[f64] {
+        self.params
+    }
+
+    /// The parameter changes inside this run, sorted by frame, then by
+    /// arrival.
+    ///
+    /// Smoothing is up to the node. After the run, each parameter keeps the
+    /// value of its last event.
+    #[inline]
+    #[must_use]
+    pub fn param_events(&self) -> &[ParamEvent] {
+        self.events
+    }
+}
+
+/// A node's input ports.
+#[derive(Copy, Clone)]
+pub struct Inputs<'a> {
+    arena: Arena<'a>,
+    ports: &'a [InPort],
+    bufs: &'a [u32],
+    frames: usize,
+}
+
+impl<'a> Inputs<'a> {
+    /// The number of input ports.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ports.len()
+    }
+
+    /// Whether the node has no input ports.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ports.is_empty()
+    }
+
+    /// Input port `port`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `port` is not below [`len`](Self::len).
+    #[inline]
+    #[must_use]
+    pub fn port(&self, port: usize) -> Input<'a> {
+        let p = &self.ports[port];
+        let start = p.bufs as usize;
+        Input {
+            arena: self.arena,
+            bufs: &self.bufs[start..start + usize::from(p.channels)],
+            frames: self.frames,
+            connected: p.kind != InKind::Silent,
+        }
+    }
+
+    /// Every input port, in order.
+    pub fn iter(&self) -> impl Iterator<Item = Input<'a>> + use<'a> {
+        let this = *self;
+        (0..this.len()).map(move |i| this.port(i))
+    }
+}
+
+/// One input port.
+#[derive(Copy, Clone)]
+pub struct Input<'a> {
+    arena: Arena<'a>,
+    bufs: &'a [u32],
+    frames: usize,
+    connected: bool,
+}
+
+impl<'a> Input<'a> {
+    /// The number of channels.
+    #[inline]
+    #[must_use]
+    pub fn channels(&self) -> usize {
+        self.bufs.len()
+    }
+
+    /// Channel `ch`: [`Process::frames`] samples.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ch` is not below [`channels`](Self::channels).
+    #[inline]
+    #[must_use]
+    pub fn channel(&self, ch: usize) -> &'a [f32] {
+        let buf = self.bufs[ch];
+        // SAFETY: `buf` is listed by this node's input ports. By the contract
+        // of `Process::from_parts`, no buffer listed by the input ports is
+        // written by anyone while `'a` lasts: the node's own outputs are
+        // distinct from it, and the runner writes nothing else during the
+        // node's call.
+        unsafe { self.arena.read(buf, self.frames) }
+    }
+
+    /// Whether no connection reaches this port, so it reads silence.
+    #[inline]
+    #[must_use]
+    pub fn is_unconnected(&self) -> bool {
+        !self.connected
+    }
+}
+
+/// A node's output ports.
+pub struct Outputs<'a> {
+    arena: Arena<'a>,
+    ports: &'a [OutPort],
+    bufs: &'a [u32],
+    frames: usize,
+}
+
+impl<'a> Outputs<'a> {
+    /// The number of output ports.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ports.len()
+    }
+
+    /// Whether the node has no output ports.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ports.is_empty()
+    }
+
+    /// Shortens every lifetime to the borrow of `self`, so that the views
+    /// handed out cannot outlive it.
+    #[inline]
+    fn parts(&mut self) -> (Arena<'_>, &[OutPort], &[u32], usize) {
+        (self.arena, self.ports, self.bufs, self.frames)
+    }
+
+    /// Output port `port`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `port` is not below [`len`](Self::len).
+    #[inline]
+    pub fn port(&mut self, port: usize) -> Output<'_> {
+        let (arena, ports, bufs, frames) = self.parts();
+        Output::new(arena, bufs, &ports[port], frames)
+    }
+
+    /// Every output port at once, in order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = Output<'_>> {
+        let (arena, ports, bufs, frames) = self.parts();
+        ports
+            .iter()
+            .map(move |p| Output::new(arena, bufs, p, frames))
+    }
+}
+
+/// One output port.
+pub struct Output<'a> {
+    arena: Arena<'a>,
+    bufs: &'a [u32],
+    frames: usize,
+    _exclusive: PhantomData<&'a mut [f32]>,
+}
+
+impl<'a> Output<'a> {
+    #[inline]
+    fn new(arena: Arena<'a>, bufs: &'a [u32], port: &OutPort, frames: usize) -> Self {
+        let start = port.bufs as usize;
+        Output {
+            arena,
+            bufs: &bufs[start..start + usize::from(port.channels)],
+            frames,
+            _exclusive: PhantomData,
+        }
+    }
+
+    /// The number of channels.
+    #[inline]
+    #[must_use]
+    pub fn channels(&self) -> usize {
+        self.bufs.len()
+    }
+
+    /// Channel `ch`: [`Process::frames`] samples, all of which must be
+    /// written.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ch` is not below [`channels`](Self::channels).
+    #[inline]
+    pub fn channel(&mut self, ch: usize) -> &mut [f32] {
+        let buf = self.bufs[ch];
+        // SAFETY: `buf` is listed by this node's output ports. By the contract
+        // of `Process::from_parts`, it is distinct from every other output
+        // buffer and every input buffer of this node, and nobody else
+        // accesses it during the call. The returned slice borrows `self`
+        // mutably, so no second slice of this channel can be obtained from
+        // this `Output` while it lives. Other `Output`s of the same node
+        // cover other buffers.
+        unsafe { self.arena.write(buf, self.frames) }
+    }
+
+    /// Every channel at once, in order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut [f32]> {
+        let (arena, bufs, frames) = self.parts();
+        // SAFETY: the channels of one port are distinct buffers (see
+        // `Process::from_parts`), so the slices yielded never overlap. All of
+        // them borrow `self` mutably.
+        bufs.iter().map(move |&b| unsafe { arena.write(b, frames) })
+    }
+
+    /// Writes `value` to every frame of every channel.
+    pub fn fill(&mut self, value: f32) {
+        for ch in self.iter_mut() {
+            ch.fill(value);
+        }
+    }
+
+    #[inline]
+    fn parts(&mut self) -> (Arena<'_>, &[u32], usize) {
+        (self.arena, self.bufs, self.frames)
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use crate::plan::{NONE, Span};
+
+    fn env() -> Env {
+        Env {
+            sample_rate: 48_000,
+            max_block: 4,
+        }
+    }
+
+    #[test]
+    fn split_reads_inputs_while_writing_outputs() {
+        let env = env();
+        // Buffers, each 4 frames long:
+        // 0 holds the input, 1 and 2 are the stereo output, 3 is silent.
+        let mut memory = vec![0.0_f32; 4 * 4];
+        memory[0..4].copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+        let ins = [
+            InPort {
+                channels: 1,
+                kind: InKind::Direct,
+                bufs: 0,
+                edges: Span::EMPTY,
+            },
+            InPort {
+                channels: 1,
+                kind: InKind::Silent,
+                bufs: 1,
+                edges: Span::EMPTY,
+            },
+        ];
+        let outs = [OutPort {
+            channels: 2,
+            bufs: 2,
+            lines: NONE,
+        }];
+        let bufs = [0_u32, 3, 1, 2];
+        let params = [0.5_f64];
+        let events = [ParamEvent {
+            frame: 1,
+            index: 0,
+            value: 0.25,
+        }];
+        {
+            let arena = Arena::new(&mut memory, 4);
+            assert_eq!(arena.count(), 4);
+            // SAFETY: the output buffers 1 and 2 are distinct and are not
+            // read as inputs (0 and 3), and nothing else touches `memory`
+            // while `cx` lives.
+            let mut cx = unsafe {
+                Process::from_parts(ProcessParts {
+                    frames: 3,
+                    frame: 10,
+                    env: &env,
+                    arena,
+                    inputs: &ins,
+                    outputs: &outs,
+                    bufs: &bufs,
+                    params: &params,
+                    events: &events,
+                })
+            };
+            assert_eq!(cx.frames(), 3);
+            assert_eq!(cx.frame(), 10);
+            assert_eq!(cx.param(0), 0.5);
+            assert_eq!(cx.param(9), 0.0);
+            assert_eq!(cx.param_events().len(), 1);
+            let gain = cx.param(0) as f32;
+            let (inputs, mut outputs) = cx.split();
+            assert_eq!(inputs.len(), 2);
+            assert!(!inputs.port(0).is_unconnected());
+            assert!(inputs.port(1).is_unconnected());
+            assert_eq!(inputs.port(1).channel(0), &[0.0, 0.0, 0.0]);
+            let src = inputs.port(0).channel(0);
+            let mut out = outputs.port(0);
+            assert_eq!(out.channels(), 2);
+            for (o, i) in out.channel(0).iter_mut().zip(src) {
+                *o = gain * *i;
+            }
+            for (o, i) in out.channel(1).iter_mut().zip(src) {
+                *o = -*i;
+            }
+            let collected: usize = inputs.iter().map(|i| i.channels()).sum();
+            assert_eq!(collected, 2);
+        }
+        assert_eq!(&memory[4..8], &[0.5, 1.0, 1.5, 0.0], "frame 4 untouched");
+        assert_eq!(&memory[8..12], &[-1.0, -2.0, -3.0, 0.0]);
+        assert_eq!(&memory[12..16], &[0.0; 4], "silent buffer untouched");
+    }
+
+    #[test]
+    fn iter_mut_yields_disjoint_channels() {
+        let env = env();
+        let mut memory = vec![9.0_f32; 3 * 4];
+        let outs = [
+            OutPort {
+                channels: 1,
+                bufs: 0,
+                lines: NONE,
+            },
+            OutPort {
+                channels: 2,
+                bufs: 1,
+                lines: NONE,
+            },
+        ];
+        let bufs = [0_u32, 1, 2];
+        {
+            let arena = Arena::new(&mut memory, 4);
+            // SAFETY: the output buffers 0, 1 and 2 are distinct, there are
+            // no inputs, and nothing else touches `memory` while `cx` lives.
+            let mut cx = unsafe {
+                Process::from_parts(ProcessParts {
+                    frames: 4,
+                    frame: 0,
+                    env: &env,
+                    arena,
+                    inputs: &[],
+                    outputs: &outs,
+                    bufs: &bufs,
+                    params: &[],
+                    events: &[],
+                })
+            };
+            let mut outputs = cx.outputs();
+            let mut ports: Vec<Output<'_>> = outputs.iter_mut().collect();
+            for (n, port) in ports.iter_mut().enumerate() {
+                for (c, ch) in port.iter_mut().enumerate() {
+                    ch.fill((10 * n + c) as f32);
+                }
+            }
+            drop(ports);
+            outputs.port(0).fill(-1.0);
+        }
+        assert_eq!(&memory[0..4], &[-1.0; 4]);
+        assert_eq!(&memory[4..8], &[10.0; 4]);
+        assert_eq!(&memory[8..12], &[11.0; 4]);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the arena")]
+    fn out_of_range_buffer_panics() {
+        let mut memory = vec![0.0_f32; 4];
+        let arena = Arena::new(&mut memory, 4);
+        // SAFETY: no other slice of the memory is alive. The call panics
+        // before creating one.
+        let _ = unsafe { arena.read(1, 4) };
+    }
+}
