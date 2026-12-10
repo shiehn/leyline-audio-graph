@@ -67,6 +67,8 @@ MUTANTS=(
   "prefill_writes_retired_plan:$M::prefill_scheduled_retired"
   # ----- new in 0.4 -----
   "inherit_done_early:$M::inherited_state_release"
+  # ----- new in 0.5 -----
+  "audio_param_count_after_frame:$M::audio_param_counters"
 )
 
 LOOM_MODELS=(
@@ -77,7 +79,7 @@ LOOM_MODELS=(
   "$M::event_slot_reuse" "$M::ring_attach_and_detach"
   "$M::group_slot_reuse" "$M::asleep_ghost_release"
   "$M::growth_from_scheduled_retired" "$M::prefill_scheduled_retired"
-  "$M::inherited_state_release"
+  "$M::inherited_state_release" "$M::audio_param_counters"
 )
 
 # ===== behaviour =====
@@ -214,6 +216,20 @@ BEHAVIOUR=(
   "inherit_hook_early:inherit::the_hook_runs_once_at_the_adoption_frame,inherit::a_longer_delay_reads_inherited_history"
   "inherit_state_dropped_on_audio:inherit::the_older_state_is_dropped_on_control,alloc::inheriting_replacements_never_allocate_or_free"
   "inherit_fades_not_suppressed:inherit::an_inheriting_replacement_does_not_fade,inherit::a_growing_delay_line_is_continuous"
+
+  # ----- 0.5, parameters from the audio thread -----
+  "audio_param_one_run_late:audio_params::a_run_start_value_lands_in_its_call,audio_params::a_draining_host_matches_its_reference"
+  "carried_param_skipped:audio_params::carried_values_reach_kept_inheriting_and_fresh_nodes"
+  "audio_param_offset_at_start:audio_params::an_in_run_value_lands_at_every_offset"
+  "audio_param_held_for_plan:audio_params::a_value_for_a_waiting_plan_is_discarded_not_held"
+  "audio_param_full_silent:audio_params::the_queue_holds_its_capacity"
+  "audio_param_before_carried:audio_params::values_at_one_frame_apply_in_order,audio_params::carried_values_reach_kept_inheriting_and_fresh_nodes"
+  "audio_param_no_supersede:audio_params::a_later_value_supersedes,lib::audio::tests::supersession_matches_the_rule_applied_at_each_push"
+  "audio_param_unknown_applied:audio_params::unknown_names_are_discarded_and_counted"
+  "audio_param_to_ghost:audio_params::a_fading_out_instance_receives_nothing"
+  "audio_param_plan_unchecked:audio_params::each_plan_takes_only_its_own_values"
+  "audio_param_replayed_at_resume:audio_params::a_suspended_member_keeps_the_newest_value"
+  "carried_param_unchecked:audio_params::a_carried_value_that_names_nothing_is_refused"
 )
 
 selected=("$@")

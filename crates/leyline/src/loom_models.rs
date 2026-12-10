@@ -45,7 +45,7 @@ use crate::control::{DeliveryStats, GroupStats, Stopped};
 use crate::desc::{Description, GroupId};
 use crate::error::TakeError;
 use crate::event::Incoming;
-use crate::ids::{NodeId, ParamIndex};
+use crate::ids::{NodeId, ParamIndex, PlanId};
 use crate::mailbox::Mailbox;
 use crate::node::{EventPorts, GateContext, Node, Ports};
 use crate::owner::Owner;
@@ -1962,6 +1962,69 @@ fn inherited_state_release() {
         drop(control);
         assert_eq!((old.made(), old.dropped()), (1, 1), "the older state");
         assert_eq!((new.made(), new.dropped()), (1, 1), "the new state");
+        drop(audio);
+    });
+}
+
+// ===== values queued on the audio thread (version 0.5) =====
+
+/// The counters of the audio thread's parameter queue, read by control while
+/// calls run.
+///
+/// The audio thread makes two calls before any plan is adopted. Before each
+/// it queues two values, which the call discards, and a third, which the
+/// full queue refuses. It bumps both counters before it publishes the
+/// call's frame. Control takes two snapshots meanwhile.
+///
+/// **What must hold**
+/// - A status that shows a call's frame shows that call's discards and
+///   refusals.
+/// - Both counters are monotonic, and exact once the thread has joined.
+///
+/// **Against the mutants**
+/// - `audio_param_count_after_frame`: a snapshot falls between the frame and
+///   the count, and shows the call without its discards.
+#[test]
+fn audio_param_counters() {
+    explore("audio parameter counters", 5, Some(2), |yield_after| {
+        let mut cfg = tiny(0);
+        cfg.audio_param_capacity = 2;
+        let (control, mut audio) = crate::new::<Dc>(cfg).expect("valid config");
+        let player = thread::spawn(move || {
+            for i in 0..2 {
+                if i > 0 {
+                    // The time between two callbacks.
+                    thread::yield_now();
+                }
+                for n in 1..=3_u128 {
+                    let queued = audio.queue_param(PlanId::new(1), NodeId(n), 0, 0.5);
+                    assert_eq!(queued.is_err(), n == 3, "room for two values");
+                }
+                assert_eq!(block(&mut audio).0, Processed::SilentNoPlan);
+            }
+            audio
+        });
+        if yield_after {
+            thread::yield_now();
+        }
+        let mut last = (0, 0);
+        for i in 0..2 {
+            if i > 0 {
+                thread::yield_now();
+            }
+            let s = control.status();
+            let calls = s.frame / 4;
+            let seen = (s.params_discarded, s.params_queue_full);
+            assert!(seen.0 >= 2 * calls, "{calls} calls, {seen:?}");
+            assert!(seen.1 >= calls, "{calls} calls, {seen:?}");
+            assert!(seen.0 >= last.0 && seen.1 >= last.1, "{last:?}, {seen:?}");
+            last = seen;
+        }
+        let audio = player.join().expect("the audio thread panicked");
+        let s = control.status();
+        let counts = (s.frame, s.params_discarded, s.params_queue_full);
+        assert_eq!(counts, (8, 4, 2));
+        drop(control);
         drop(audio);
     });
 }

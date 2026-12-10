@@ -78,6 +78,9 @@ use crate::time::{Change, Time};
 const MUTANT_FREE_BEFORE_POP: bool = cfg!(leyline_mutant = "free_before_pop");
 /// Mutant: drop every state a returned plan refers to, ignoring the counts.
 const MUTANT_DROP_STATE_ON_RETIRE: bool = cfg!(leyline_mutant = "drop_state_on_retire");
+/// Mutant: a carried value is not checked against the description, and one
+/// that names nothing is ignored.
+const MUTANT_CARRIED_PARAM_UNCHECKED: bool = cfg!(leyline_mutant = "carried_param_unchecked");
 
 /// What to take back with [`Control::retract`].
 ///
@@ -386,7 +389,7 @@ fn free_event_ring<N: Node>(
 /// Checks the values `desc` carries: each names a node of the description,
 /// and one of its parameters.
 fn check_carried<N: Node>(desc: &Description<N>) -> Result<(), CompileError> {
-    if desc.carried.is_empty() {
+    if desc.carried.is_empty() || MUTANT_CARRIED_PARAM_UNCHECKED {
         return Ok(());
     }
     let mut counts: Vec<(u128, u16)> = desc

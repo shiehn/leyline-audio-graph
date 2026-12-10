@@ -26,6 +26,9 @@
 //! - prefill writes;
 //! - `WriteZero` turns of a waiting connection.
 //!
+//! **Version 0.5 paths**: values queued from the audio thread, applied,
+//! discarded and refused, and adoptions of full carried tables.
+//!
 //! **Locks** cannot be counted portably. The crate denies the lock types and
 //! waiting functions through `clippy.toml`. On Linux CI, the ignored test at
 //! the end runs under `strace` to show that the audio thread makes no system
@@ -510,10 +513,12 @@ fn a_separate_audio_thread_never_allocates_or_frees() {
 #[ignore = "run under strace on Linux CI; see the doc comment"]
 fn audio_thread_makes_no_system_calls() {
     let (mut control, mut audio) = engine();
-    control.publish(stage(1), When::Asap).expect("stage 1");
+    let first = control.publish(stage(1), When::Asap).expect("stage 1").id;
     let done = Arc::new(AtomicBool::new(false));
+    // Set once values queued for the first plan have applied in many calls.
+    let edit = Arc::new(AtomicBool::new(false));
     let player = {
-        let done = done.clone();
+        let (done, edit) = (done.clone(), edit.clone());
         std::thread::spawn(move || {
             let mut buffers = Buffers::new();
             // Warm up outside the markers: first-touch page faults are not
@@ -523,13 +528,24 @@ fn audio_thread_makes_no_system_calls() {
             }
             let _ = std::fs::metadata("/nonexistent/leyline-audio-begin");
             for i in 0..20_000_usize {
+                // Applied while the first plan runs, then discarded.
+                for n in 0..8_u32 {
+                    let node = id(u128::from(1 + n % 2));
+                    let _ = audio.queue_param_in_run(first, node, 0, 0.5, n);
+                }
                 buffers.call(&mut audio, [64, 100, 17][i % 3]);
+                if i == 1_000 {
+                    edit.store(true, Ordering::Release);
+                }
             }
             let _ = std::fs::metadata("/nonexistent/leyline-audio-end");
             done.store(true, Ordering::Release);
             audio
         })
     };
+    while !edit.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
     let mut i = 0_u8;
     while !done.load(Ordering::Acquire) {
         i = i % 4 + 1;
@@ -988,6 +1004,72 @@ fn inheriting_replacements_never_allocate_or_free() {
     assert_eq!(inherited, 4);
     let s = control.status();
     assert_eq!((s.return_overflow, s.late_adoptions), (0, 0));
+    assert_no_audio_heap_traffic();
+    control.shutdown().expect("no callback is running");
+}
+
+// ===== parameters from the audio thread (version 0.5) =====
+
+/// Constants `1` to `33` to output 0, each with a carried value. `33` is in
+/// a group that its gate `40` keeps closed.
+fn param_stage(value: f64) -> Description<TestNode> {
+    let mut d = Description::new();
+    for n in 1..=33 {
+        d.add(id(n), TestNode::dc(0.01, 1))
+            .connect_output(id(n).port(0), 0)
+            .set_param(id(n), 0, value);
+    }
+    d.add(id(40), TestNode::gate(0.0))
+        .group(GROUP, id(40), [id(33)]);
+    d
+}
+
+/// Queueing, refusing, applying and discarding values, to awake and asleep
+/// nodes, with a full carried table adopted at a block start or inside one.
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri")]
+fn audio_parameters_never_allocate_or_free() {
+    let (mut control, mut audio) = engine();
+    let mut buffers = Buffers::new();
+    let mut k = 0;
+    let sizes = &NEW_SIZES;
+    let mut old = control
+        .publish(param_stage(0.1), When::Asap)
+        .expect("compiles")
+        .id;
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 3);
+    let mut refused = 0_u64;
+    for round in 0..24_u32 {
+        let when = if round % 2 == 0 {
+            When::Asap
+        } else {
+            When::AtFrame(control.status().frame + 37)
+        };
+        let desc = param_stage(f64::from(round) * 0.01);
+        let new = control.publish(desc, when).expect("compiles").id;
+        {
+            let _audio = AudioScope::enter();
+            // 300 values for nodes 1 to 34 of both plans; 34 is unknown.
+            for i in 0..300_u32 {
+                let plan = if i % 3 == 0 { old } else { new };
+                let n = id(u128::from(1 + i % 34));
+                let done = if i % 5 == 0 {
+                    audio.queue_param(plan, n, 0, 0.02)
+                } else {
+                    audio.queue_param_in_run(plan, n, 0, 0.03, i % 70)
+                };
+                refused += u64::from(done.is_err());
+            }
+        }
+        run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 2);
+        old = new;
+    }
+    // 300 - 256 refused in each round.
+    assert_eq!(refused, 24 * 44);
+    let s = control.status();
+    assert_eq!(s.params_queue_full, refused);
+    assert!(s.params_discarded > 0, "some values named nothing");
+    assert_eq!(s.return_overflow, 0);
     assert_no_audio_heap_traffic();
     control.shutdown().expect("no callback is running");
 }

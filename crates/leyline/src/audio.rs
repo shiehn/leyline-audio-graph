@@ -10,6 +10,12 @@ use crate::params::KeyTable;
 use crate::runner::Engine;
 use crate::sync::Arc;
 
+/// Mutant: values that name a plan not adopted yet stay queued for a later
+/// call.
+const MUTANT_AUDIO_PARAM_HELD_FOR_PLAN: bool = cfg!(leyline_mutant = "audio_param_held_for_plan");
+/// Mutant: a full queue drops the value without an error or a count.
+const MUTANT_AUDIO_PARAM_FULL_SILENT: bool = cfg!(leyline_mutant = "audio_param_full_silent");
+
 /// The application's buffers for one call: non-interleaved `f32` channels.
 ///
 /// **Outputs**
@@ -121,6 +127,9 @@ pub struct Audio<N: Node> {
     capacity: usize,
     /// Finds, at each call, the queued values a later one supersedes.
     keys: KeyTable,
+    /// Mutant: the values of the previous call, which this one applies.
+    #[cfg(leyline_mutant = "audio_param_one_run_late")]
+    late: Vec<QueuedParam>,
 }
 
 impl<N: Node> Audio<N> {
@@ -131,6 +140,8 @@ impl<N: Node> Audio<N> {
             queued: Vec::with_capacity(capacity),
             capacity,
             keys: KeyTable::new(capacity),
+            #[cfg(leyline_mutant = "audio_param_one_run_late")]
+            late: Vec::with_capacity(capacity),
         }
     }
 
@@ -160,9 +171,16 @@ impl<N: Node> Audio<N> {
     /// apply in this one or are discarded and counted. None is kept for a
     /// later call.
     pub fn process(&mut self, io: Io<'_, '_>) -> Processed {
+        #[cfg(leyline_mutant = "audio_param_one_run_late")]
+        core::mem::swap(&mut self.queued, &mut self.late);
         self.keys.supersede(&mut self.queued);
         let done = self.engine.callback(io, &self.queued);
-        self.queued.clear();
+        if MUTANT_AUDIO_PARAM_HELD_FOR_PLAN {
+            let current = self.engine.core.stats.snapshot().current;
+            self.queued.retain(|q| Some(q.plan) > current);
+        } else {
+            self.queued.clear();
+        }
         done
     }
 
@@ -272,6 +290,9 @@ impl<N: Node> Audio<N> {
     /// reserved at creation and the queue is never grown.
     fn push(&mut self, param: QueuedParam) -> Result<(), QueueFull> {
         if self.queued.len() >= self.capacity {
+            if MUTANT_AUDIO_PARAM_FULL_SILENT {
+                return Ok(());
+            }
             self.engine.core.stats.add_params_queue_full();
             return Err(QueueFull);
         }
@@ -357,5 +378,40 @@ mod tests {
             audio.queue_param_in_run(plan, NodeId(1), 0, 0.5, 0),
             Err(QueueFull)
         );
+    }
+
+    /// Supersession at the call, against the rule applied at each push.
+    #[test]
+    fn supersession_matches_the_rule_applied_at_each_push() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let plans = [PlanId::new(1), PlanId::new(2)];
+        let mut keys = KeyTable::new(64);
+        for _ in 0..200 {
+            let mut queue = Vec::new();
+            let mut want: Vec<QueuedParam> = Vec::new();
+            for i in 0..below(65) {
+                let start = below(4) == 0;
+                let q = QueuedParam {
+                    plan: plans[below(2) as usize],
+                    id: NodeId(u128::from(below(3))),
+                    index: below(2) as ParamIndex,
+                    value: i as f64,
+                    offset: if start { 0 } else { below(8) as u32 },
+                    start,
+                };
+                let key = (q.plan, q.id, q.index);
+                want.retain(|w| (w.plan, w.id, w.index) != key || w.offset < q.offset);
+                want.push(q);
+                queue.push(q);
+            }
+            keys.supersede(&mut queue);
+            assert_eq!(queue, want);
+        }
     }
 }

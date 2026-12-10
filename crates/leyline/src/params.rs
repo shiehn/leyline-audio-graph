@@ -121,7 +121,7 @@ use crate::control::DeliveryStats;
 use crate::error::SendError;
 use crate::event::{EventIn, Incoming};
 use crate::ids::{ParamIndex, PlanId};
-use crate::plan::{NodeTable, hash_id};
+use crate::plan::{CarriedParam, NodeTable, hash_id};
 use crate::process::ParamEvent;
 use crate::ring::{self, Consumer, Producer};
 use crate::shared::Stats;
@@ -609,6 +609,17 @@ impl Lost {
 
 // ===== values queued on the audio thread =====
 
+/// Mutant: a later value does not supersede the ones queued before it.
+const MUTANT_AUDIO_PARAM_NO_SUPERSEDE: bool = cfg!(leyline_mutant = "audio_param_no_supersede");
+/// Mutant: an in-run value applies from the start of the call.
+const MUTANT_AUDIO_PARAM_OFFSET_AT_START: bool =
+    cfg!(leyline_mutant = "audio_param_offset_at_start");
+/// Mutant: a value for an index past the node's parameters is applied.
+const MUTANT_AUDIO_PARAM_UNKNOWN_APPLIED: bool =
+    cfg!(leyline_mutant = "audio_param_unknown_applied");
+/// Mutant: a value reaches the plan that runs, whatever plan it names.
+const MUTANT_AUDIO_PARAM_PLAN_UNCHECKED: bool = cfg!(leyline_mutant = "audio_param_plan_unchecked");
+
 /// One call, as the values queued on the audio thread see it.
 #[derive(Copy, Clone)]
 pub(crate) struct Call<'a> {
@@ -673,7 +684,7 @@ impl KeyTable {
     /// and never allocates.
     pub(crate) fn supersede(&mut self, queue: &mut Vec<QueuedParam>) {
         let n = queue.len();
-        if n < 2 {
+        if n < 2 || MUTANT_AUDIO_PARAM_NO_SUPERSEDE {
             return;
         }
         self.stamp += 1;
@@ -804,14 +815,21 @@ impl RunQueue {
     pub(crate) fn load(&mut self, plan: PlanId, nodes: &NodeTable, call: &Call<'_>, from: u64) {
         self.clear();
         for (i, q) in call.queued.iter().enumerate() {
-            let at = call.start + u64::from(q.offset);
-            if q.plan != plan || at >= call.end {
+            let offset = if MUTANT_AUDIO_PARAM_OFFSET_AT_START {
+                0
+            } else {
+                q.offset
+            };
+            let at = call.start + u64::from(offset);
+            let other = q.plan != plan && !MUTANT_AUDIO_PARAM_PLAN_UNCHECKED;
+            if other || at >= call.end {
                 continue;
             }
             let Some(n) = nodes.find(q.id) else {
                 continue;
             };
-            if q.index >= n.params || n.slot as usize >= self.heads.len() {
+            let unknown = q.index >= n.params && !MUTANT_AUDIO_PARAM_UNKNOWN_APPLIED;
+            if unknown || n.slot as usize >= self.heads.len() {
                 continue;
             }
             let class = if q.start { 0 } else { IN_RUN };
@@ -834,6 +852,17 @@ impl RunQueue {
             self.items[i].next = head;
             if head != NIL {
                 self.items[head as usize].prev = i as u32;
+            }
+        }
+    }
+
+    /// Mutant: what `carried` leaves at engine frame `frame` if it applies
+    /// after the values queued there.
+    pub(crate) fn carried_last(&mut self, carried: &[CarriedParam], frame: u64) {
+        for q in self.items.iter_mut().filter(|q| q.frame == frame) {
+            let same = |c: &&CarriedParam| c.slot == q.slot && c.index == q.index;
+            if let Some(c) = carried.iter().rev().find(same) {
+                q.value = c.value;
             }
         }
     }

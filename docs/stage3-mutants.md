@@ -251,3 +251,35 @@ control.
 
 Like `suspended_state_reset`, `inherit_state_dropped_on_audio` frees on an
 audio path, on purpose: the allocation test catches it.
+
+## 7. Version 0.5: parameters from the audio thread
+
+The integration tests are in `crates/leyline/tests/audio_params.rs`. Every
+mutant is in `check-cfg` and in `scripts/mutants.sh`. Each is a `const` as
+above, except `audio_param_one_run_late`, which adds a field to `Audio`
+under its `cfg`.
+
+| Mutant | File | Rule | Test or model that must fail |
+|---|---|---|---|
+| `audio_param_one_run_late` | `audio.rs` | Queued values apply one call late | `audio_params::a_run_start_value_lands_in_its_call`, `audio_params::a_draining_host_matches_its_reference` |
+| `audio_param_held_for_plan` | `audio.rs` | A value for a plan not adopted yet is held | `audio_params::a_value_for_a_waiting_plan_is_discarded_not_held` |
+| `audio_param_full_silent` | `audio.rs` | A full queue drops the value, with no error and no count | `audio_params::the_queue_holds_its_capacity` |
+| `audio_param_no_supersede` | `params.rs` | A later value leaves the earlier ones queued | `audio_params::a_later_value_supersedes`, unit test `audio::tests::supersession_matches_the_rule_applied_at_each_push` |
+| `audio_param_offset_at_start` | `params.rs` | An in-run value applies at the call's start | `audio_params::an_in_run_value_lands_at_every_offset` |
+| `audio_param_unknown_applied` | `params.rs` | An index past the node's parameters is applied | `audio_params::unknown_names_are_discarded_and_counted` |
+| `audio_param_plan_unchecked` | `params.rs` | A value reaches the running plan whatever plan it names | `audio_params::each_plan_takes_only_its_own_values` |
+| `carried_param_skipped` | `runner.rs` | Carried values are not applied at adoption | `audio_params::carried_values_reach_kept_inheriting_and_fresh_nodes` |
+| `audio_param_before_carried` | `runner.rs` | The adopted plan's queued values apply before its carried values | `audio_params::values_at_one_frame_apply_in_order`, `audio_params::carried_values_reach_kept_inheriting_and_fresh_nodes` |
+| `audio_param_to_ghost` | `runner.rs` | A queued value reaches a fading-out instance | `audio_params::a_fading_out_instance_receives_nothing` |
+| `audio_param_replayed_at_resume` | `runner.rs` | A resume replays an older change over a newer value | `audio_params::a_suspended_member_keeps_the_newest_value` |
+| `audio_param_count_after_frame` | `runner.rs` | Discards are counted after the call's frame is published | loom `audio_param_counters` |
+| `carried_param_unchecked` | `control.rs` | A carried value that names nothing is accepted | `audio_params::a_carried_value_that_names_nothing_is_refused` |
+
+**Loom.** `audio_param_counters` reads `Control::status` while two calls
+discard and refuse values: a status that shows a call's frame shows its
+counts. It relies on the snapshot reading the frame, with Acquire, before
+the counters.
+
+**No mutant for the offset check.** A value past the end of its call is
+skipped when the queue is loaded. Without that check it would be loaded,
+never reached, and counted as discarded all the same.

@@ -34,13 +34,17 @@ uses neither: an application that compiled against 0.4.0 compiles unchanged and 
 - **Counters.** `Status::params_discarded` and `Status::params_queue_full`, monotonic.
 - **Mutants**, listed in `check-cfg`: `audio_param_one_run_late`, `carried_param_skipped`,
   `audio_param_offset_at_start`, `audio_param_held_for_plan`, `audio_param_full_silent`,
-  `audio_param_before_carried`, `audio_param_no_supersede`, `audio_param_unknown_applied` and
-  `audio_param_to_ghost`, each caught by a test listed in `scripts/mutants.sh`.
+  `audio_param_before_carried`, `audio_param_no_supersede`, `audio_param_unknown_applied`,
+  `audio_param_to_ghost`, `audio_param_plan_unchecked`, `audio_param_replayed_at_resume`,
+  `carried_param_unchecked` and `audio_param_count_after_frame`, each caught by a test or a loom model listed in
+  `scripts/mutants.sh`.
 - **Tests.** `tests/audio_params.rs`: a value lands in the call it is queued for, under every `ParamVisibility`
   and at every offset; a host draining its own ring matches a reference bit for bit over random block sizes and
   command timings; the plan rules, with adoption at frame 0 and inside a call; carried values on kept,
   inheriting and fresh nodes; ordering at one frame; supersession; values holding; unknown nodes and indices;
   ghosts; capacity; offline equals live. The allocation tests cover queueing and applying.
+- **Loom.** `audio_param_counters`: a status that shows a call's frame shows that call's discards and refusals, and
+  both counters are monotonic.
 - **Benchmark.** `tests/bench.rs`, `audio_param_queue`: at 1,000 nodes, the excess over the steady call of a call
   with 0, 16 and 256 queued values, and of an adopting call with a full carried table, against the same calls
   without a queue.

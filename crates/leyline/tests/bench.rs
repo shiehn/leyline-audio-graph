@@ -365,3 +365,184 @@ fn adoption_with_inheriting_replacements() {
         );
     }
 }
+
+// ===== parameters from the audio thread (version 0.5) =====
+
+/// A node with one parameter that does no work.
+struct Par {
+    source: bool,
+}
+
+impl Node for Par {
+    type State = ();
+    type Event = ();
+
+    fn ports(&self) -> Ports<'_> {
+        if self.source {
+            Ports::new(&[], &[1])
+        } else {
+            Ports::new(&[1], &[1])
+        }
+    }
+
+    fn param_count(&self) -> u16 {
+        1
+    }
+
+    fn compatible_with(&self, older: &Self) -> bool {
+        self.source == older.source
+    }
+
+    fn make_state(&self, _env: &Env) {}
+
+    fn process(&self, _state: &mut (), _cx: &mut Process<'_>) {}
+}
+
+/// A chain of `N` nodes. With `value`, the plan carries it for every node.
+fn par_chain(value: Option<f64>) -> Description<Par> {
+    let mut d = Description::with_capacity(N, N);
+    for i in 0..N {
+        d.add(node(i), Par { source: i == 0 });
+        if i > 0 {
+            d.connect(node(i - 1).port(0), node(i).port(0));
+        }
+        if let Some(v) = value {
+            d.set_param(node(i), 0, v);
+        }
+    }
+    d.connect_output(node(N - 1).port(0), 0);
+    d
+}
+
+/// One measured kind of call.
+#[derive(Copy, Clone)]
+struct ParamCase {
+    /// `Config::audio_param_capacity`.
+    capacity: u32,
+    /// Values queued before the call, each for its own node.
+    queued: usize,
+    /// Whether they are in-run values, spread over the call.
+    in_run: bool,
+    /// Whether the call adopts a plan, and whether that plan carries a value
+    /// for every node.
+    adopt: Option<bool>,
+}
+
+/// The median and the 99th percentile of `times`.
+fn p50_p99(times: &mut [f64]) -> (f64, f64) {
+    times.sort_unstable_by(f64::total_cmp);
+    let at = |per_mille: usize| times[(times.len() * per_mille / 1_000).min(times.len() - 1)];
+    (at(500), at(990))
+}
+
+/// Measures `case` over `rounds` calls: the call's excess over the steady
+/// call, the time to queue its values, and the time to publish its plan, in
+/// µs, each as median and 99th percentile.
+fn param_case(case: ParamCase, rounds: usize) -> [(f64, f64); 3] {
+    let mut cfg = Config::new(48_000, BLOCK as u32);
+    cfg.audio_param_capacity = case.capacity;
+    let (mut control, mut audio) = leyline::new::<Par>(cfg).expect("a valid config");
+    let mut left = vec![0.0_f32; BLOCK];
+    let mut right = vec![0.0_f32; BLOCK];
+    let us = |t: Instant| t.elapsed().as_secs_f64() * 1e6;
+    let mut run = |audio: &mut Audio<Par>| {
+        let inputs: [&[f32]; 0] = [];
+        let mut outputs: [&mut [f32]; 2] = [left.as_mut_slice(), right.as_mut_slice()];
+        let t = Instant::now();
+        audio.process(Io::new(BLOCK, &inputs, &mut outputs));
+        us(t)
+    };
+    let first = control.publish(par_chain(None), When::Asap);
+    let mut plan = first.expect("compiles").id;
+    for _ in 0..1_000 {
+        run(&mut audio);
+    }
+    control.collect();
+    let mut excess = Vec::with_capacity(rounds);
+    let mut queueing = Vec::with_capacity(rounds);
+    let mut publishing = Vec::with_capacity(rounds);
+    for round in 0..rounds {
+        let value = round as f64;
+        let t = if let Some(carried) = case.adopt {
+            let desc = par_chain(carried.then_some(value));
+            let t = Instant::now();
+            plan = control.publish(desc, When::Asap).expect("compiles").id;
+            us(t)
+        } else {
+            0.0
+        };
+        publishing.push(t);
+        let t = Instant::now();
+        for i in 0..case.queued {
+            let id = node(i * N / case.queued);
+            let done = if case.in_run {
+                audio.queue_param_in_run(plan, id, 0, value, (i % BLOCK) as u32)
+            } else {
+                audio.queue_param(plan, id, 0, value)
+            };
+            done.expect("the queue has room");
+        }
+        queueing.push(us(t));
+        let call = run(&mut audio);
+        let mut steady = [0.0_f64; 5];
+        for s in &mut steady {
+            *s = run(&mut audio);
+        }
+        steady.sort_unstable_by(f64::total_cmp);
+        excess.push(call - steady[2]);
+        control.collect();
+    }
+    assert_eq!(control.status().params_discarded, 0, "every value applied");
+    control.shutdown().expect("no callback is running");
+    [&mut excess, &mut queueing, &mut publishing].map(|times| p50_p99(times))
+}
+
+/// The cost of values queued on the audio thread and of carried values, at
+/// 1,000 nodes, against the same calls with no queue.
+///
+/// **Budget:** under 0.1 µs for each applied value, and nothing beyond noise
+/// with nothing queued.
+#[test]
+#[ignore = "benchmark: cargo test --release --test bench -- --ignored --nocapture"]
+fn audio_param_queue() {
+    let rounds = std::env::var("LEYLINE_BENCH_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2_000);
+    println!("budget: < 0.1 µs for each applied value; {N} nodes, {rounds} rounds");
+    for adopt in [None, Some(false), Some(true)] {
+        let call = match adopt {
+            None => "steady",
+            Some(false) => "adopting",
+            Some(true) => "adopting, full table",
+        };
+        let base = ParamCase {
+            capacity: 0,
+            queued: 0,
+            in_run: false,
+            adopt,
+        };
+        let [(base50, base99), _, (publish50, _)] = param_case(base, rounds);
+        println!(
+            "{call:<20} | no queue           | excess p50 {base50:>8.2} µs, p99 {base99:>8.2} µs \
+             | publish p50 {publish50:>8.1} µs"
+        );
+        for (queued, in_run) in [(0, false), (16, false), (16, true), (256, false), (256, true)] {
+            let case = ParamCase {
+                capacity: 256,
+                queued,
+                in_run,
+                adopt,
+            };
+            let [(p50, p99), (queue50, _), _] = param_case(case, rounds);
+            let each = queued.max(1) as f64;
+            println!(
+                "{call:<20} | {queued:>3} {} | excess p50 {p50:>8.2} µs, p99 {p99:>8.2} µs \
+                 | each: applied {:>6.3} µs, queued {:>6.3} µs",
+                if in_run { "in-run values " } else { "run-start     " },
+                (p50 - base50) / each,
+                queue50 / each,
+            );
+        }
+    }
+}

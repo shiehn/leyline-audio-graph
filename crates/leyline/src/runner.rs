@@ -735,6 +735,21 @@ unsafe fn adopt_inherits<N: Node>(
 
 // ===== parameter values at a frame =====
 
+/// Mutant: a plan's carried values are not applied at its adoption.
+const MUTANT_CARRIED_PARAM_SKIPPED: bool = cfg!(leyline_mutant = "carried_param_skipped");
+/// Mutant: the carried values apply after the values queued at their frame.
+const MUTANT_AUDIO_PARAM_BEFORE_CARRIED: bool = cfg!(leyline_mutant = "audio_param_before_carried");
+/// Mutant: the adopted plan's queued values are resolved with the nodes of
+/// the plan before it, so they reach its ghosts.
+const MUTANT_AUDIO_PARAM_TO_GHOST: bool = cfg!(leyline_mutant = "audio_param_to_ghost");
+/// Mutant: an asleep instance's older changes stay for its resume, which
+/// replays them over the value.
+const MUTANT_AUDIO_PARAM_REPLAYED_AT_RESUME: bool =
+    cfg!(leyline_mutant = "audio_param_replayed_at_resume");
+/// Mutant: the engine frame is published before the discards are counted.
+const MUTANT_AUDIO_PARAM_COUNT_AFTER_FRAME: bool =
+    cfg!(leyline_mutant = "audio_param_count_after_frame");
+
 /// Records `value` for parameter `index` of `w`'s instance, from engine frame
 /// `w.start` on.
 ///
@@ -766,7 +781,7 @@ unsafe fn record_value<N: Node>(
             ramps,
             since,
         };
-        if asleep {
+        if asleep && !MUTANT_AUDIO_PARAM_REPLAYED_AT_RESUME {
             pipeline.apply_asleep(w, &mut rec, delivery);
         }
         rec.step(index, value, w.start);
@@ -1353,6 +1368,9 @@ impl<N: Node> Runner<N> {
         if !queued.is_empty() {
             let applied = self.pipeline.queue.finish();
             let lost = queued.len().saturating_sub(applied);
+            if MUTANT_AUDIO_PARAM_COUNT_AFTER_FRAME {
+                core.stats.set_frame(self.frame);
+            }
             // Before the frame's Release, so a status that shows this call's
             // frame shows its discards.
             core.stats.add_params_discarded(lost as u64);
@@ -1849,7 +1867,7 @@ impl<N: Node> Runner<N> {
             // `plan` runs no source of its inheritances.
             unsafe { adopt_inherits(cx, cur, &plan.plan, &mut self.reporter) };
         }
-        for c in plan.carried.iter() {
+        for c in plan.carried.iter().filter(|_| !MUTANT_CARRIED_PARAM_SKIPPED) {
             let w = Window {
                 slot: c.slot,
                 inc: c.inc,
@@ -1866,6 +1884,16 @@ impl<N: Node> Runner<N> {
         let old = self.current.replace(plan);
         // What the previous plan's values had not reached by now is dropped.
         self.load_queue(call, frame);
+        if MUTANT_AUDIO_PARAM_TO_GHOST
+            && let Some(o) = old.as_deref()
+        {
+            self.pipeline.queue.load(id, &o.nodes, call, frame);
+        }
+        if MUTANT_AUDIO_PARAM_BEFORE_CARRIED
+            && let Some(h) = self.current.as_deref()
+        {
+            self.pipeline.queue.carried_last(&h.carried, frame);
+        }
         self.adopt_frame = frame;
         self.adopted_at = if MUTANT_ADOPTED_AT_SCHEDULED_FRAME {
             frame - late

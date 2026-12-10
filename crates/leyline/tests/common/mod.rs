@@ -245,6 +245,7 @@ pub struct TestNode {
     pub replace_fade: Option<bool>,
     /// For a delay: a replacement by another delay of as many channels,
     /// under the same identity, inherits its history (`Node::adopts_from`).
+    /// A constant inherits from a constant likewise, with nothing to move.
     pub inherit: bool,
     /// Where to record what it does, if anywhere.
     pub probe: Option<Arc<Probe>>,
@@ -492,7 +493,7 @@ impl Node for TestNode {
             && self.channels == older.channels
             && matches!(
                 (&self.kind, &older.kind),
-                (Kind::Delay { .. }, Kind::Delay { .. })
+                (Kind::Delay { .. }, Kind::Delay { .. }) | (Kind::Dc { .. }, Kind::Dc { .. })
             )
     }
 
