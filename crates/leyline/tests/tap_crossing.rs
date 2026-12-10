@@ -10,10 +10,10 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{Rec, TestNode, assert_bits, config, fade_in, fade_out, id, quiet, render, render_blocks};
-use leyline::{
-    Audio, BusyRetap, CompileError, Config, Control, Description, TapCrossing, When,
+use common::{
+    Rec, TestNode, assert_bits, config, fade_in, fade_out, id, quiet, render, render_blocks,
 };
+use leyline::{Audio, BusyRetap, CompileError, Config, Control, Description, TapCrossing, When};
 
 /// The fade length of `common::config`.
 const F: u64 = 16;
@@ -95,7 +95,10 @@ fn growth_runs_ahead_of_adoption() {
     let s = control.status();
     assert_eq!((s.late_adoptions, s.adoptions_waited_for_growth), (0, 0));
     let adopted: Vec<(u64, u64)> = runs.take().iter().map(|w| (w[0], w[2])).collect();
-    assert!(adopted.contains(&(704, 704)), "a run starts at 704: {adopted:?}");
+    assert!(
+        adopted.contains(&(704, 704)),
+        "a run starts at 704: {adopted:?}"
+    );
 }
 
 #[test]
@@ -222,7 +225,9 @@ fn deferred_retap_at_exact_frame() {
     // 518. The deferred crossfade starts at 500, inside a run, either way.
     for cut in [48_usize, 37] {
         let (mut control, mut audio) = engine(busy_config(BusyRetap::Defer));
-        control.publish(tri(10, false), When::Asap).expect("compiles");
+        control
+            .publish(tri(10, false), When::Asap)
+            .expect("compiles");
         let mut tape = Tape::default();
         tape.call(&mut audio, cut);
         control
@@ -246,7 +251,9 @@ fn busy_refuse_refuses() {
     // The fade-in runs until 200 + 300 = 500: a retap at 400 is refused,
     // one at 600 is accepted.
     let (mut control, mut audio) = engine(busy_config(BusyRetap::Refuse));
-    control.publish(tri(10, false), When::Asap).expect("compiles");
+    control
+        .publish(tri(10, false), When::Asap)
+        .expect("compiles");
     let mut tape = Tape::default();
     tape.call(&mut audio, 48);
     control

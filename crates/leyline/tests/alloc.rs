@@ -802,21 +802,29 @@ fn growth_and_deferral() {
     let mut buffers = Buffers::new();
     let mut k = 0;
     let sizes = &[64_usize];
-    control.publish(tri(10, false), When::Asap).expect("compiles");
+    control
+        .publish(tri(10, false), When::Asap)
+        .expect("compiles");
     run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 2);
     // A fresh connection fading in over 128 frames ...
-    control.publish(tri(10, true), When::Asap).expect("compiles");
+    control
+        .publish(tri(10, true), When::Asap)
+        .expect("compiles");
     run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 1);
     // ... is retapped half way through: deferred to the fade's end.
     control.publish(tri(5, true), When::Asap).expect("compiles");
     run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
     // The line grows from a ring of 128 frames to one of 512: two blocks,
     // so the Asap adoption waits.
-    let info = control.publish(tri(300, true), When::Asap).expect("compiles");
+    let info = control
+        .publish(tri(300, true), When::Asap)
+        .expect("compiles");
     assert!(info.grown_lines >= 1, "the line grows");
     run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 8);
     // Back down, without growth.
-    control.publish(tri(10, true), When::Asap).expect("compiles");
+    control
+        .publish(tri(10, true), When::Asap)
+        .expect("compiles");
     run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
     let s = control.status();
     assert!(s.retaps_deferred >= 1, "a retap was deferred");
@@ -834,7 +842,9 @@ fn fill_crossfades() {
     let mut buffers = Buffers::new();
     let mut k = 0;
     let sizes = &NEW_SIZES;
-    control.publish(tri(10, true), When::Asap).expect("compiles");
+    control
+        .publish(tri(10, true), When::Asap)
+        .expect("compiles");
     run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 4);
     control
         .publish(align_switch(false), When::Asap)
@@ -905,9 +915,13 @@ fn write_zero_turns() {
     let mut buffers = Buffers::new();
     let mut k = 0;
     let sizes = &[64_usize];
-    control.publish(waiting(false), When::Asap).expect("compiles");
+    control
+        .publish(waiting(false), When::Asap)
+        .expect("compiles");
     run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 16);
-    let info = control.publish(waiting(true), When::Asap).expect("compiles");
+    let info = control
+        .publish(waiting(true), When::Asap)
+        .expect("compiles");
     assert!(info.grown_lines >= 1, "the connection waits for growth");
     run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
     assert_eq!(control.status().return_overflow, 0);

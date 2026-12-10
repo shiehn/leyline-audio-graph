@@ -208,11 +208,7 @@ impl GroupSlots {
     ///
     /// R1 or R2. `f` must not access the same slot.
     #[inline]
-    pub(crate) unsafe fn with_group<R>(
-        &self,
-        slot: u32,
-        f: impl FnOnce(&mut GroupSlot) -> R,
-    ) -> R {
+    pub(crate) unsafe fn with_group<R>(&self, slot: u32, f: impl FnOnce(&mut GroupSlot) -> R) -> R {
         self.slots[slot as usize].with_mut(|p| {
             // UnsafeCell access: exclusive by the caller's rule. The runner
             // touches a group slot only while a plan it holds refers to it
@@ -1260,7 +1256,11 @@ impl Stats {
             return;
         }
         let g = group as usize;
-        for table in [&self.group_runs, &self.group_frames, &self.group_wake_counts] {
+        for table in [
+            &self.group_runs,
+            &self.group_frames,
+            &self.group_wake_counts,
+        ] {
             if let Some(c) = table.get(g) {
                 c.store(0, Ordering::Relaxed);
             }
@@ -1676,7 +1676,10 @@ mod tests {
             }
         );
         let c = s.snapshot();
-        assert_eq!((c.suspended_runs, c.frames_skipped, c.group_wakes), (4, 105, 2));
+        assert_eq!(
+            (c.suspended_runs, c.frames_skipped, c.group_wakes),
+            (4, 105, 2)
+        );
         s.zero_group(1);
         assert_eq!(s.group(1), GroupCounts::default());
         assert_eq!(s.group(0).frames_skipped, 8, "other slots keep theirs");

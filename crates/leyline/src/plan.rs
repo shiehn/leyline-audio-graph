@@ -1281,12 +1281,20 @@ impl<N: Node> Plan<N> {
             }
             outs.sort_unstable();
             lines.sort_unstable();
-            for &b in gl.bufs.get(g.boundary_bufs.range()).ok_or("boundary buffers")? {
+            for &b in gl
+                .bufs
+                .get(g.boundary_bufs.range())
+                .ok_or("boundary buffers")?
+            {
                 if outs.binary_search(&b).is_err() {
                     return Err("a boundary buffer is not a member output");
                 }
             }
-            for &l in gl.lines.get(g.boundary_lines.range()).ok_or("boundary lines")? {
+            for &l in gl
+                .lines
+                .get(g.boundary_lines.range())
+                .ok_or("boundary lines")?
+            {
                 if lines.binary_search(&l).is_err() || line_refs.binary_search(&l).is_err() {
                     return Err("a boundary line is not fed by a member");
                 }
@@ -1297,7 +1305,11 @@ impl<N: Node> Plan<N> {
                     return Err("a boundary edge is not a member's output edge");
                 }
             }
-            for &e in gl.events.get(g.boundary_events.range()).ok_or("boundary events")? {
+            for &e in gl
+                .events
+                .get(g.boundary_events.range())
+                .ok_or("boundary events")?
+            {
                 if !member_ops().any(|op| op.event_outs.range().contains(&(e as usize))) {
                     return Err("a boundary event output is not a member's");
                 }
@@ -1816,7 +1828,10 @@ mod tests {
         second.boundary_bufs = Span::EMPTY;
         p.groups = vec![p.groups[0], second].into();
         p.refs.groups = vec![4, 5].into();
-        assert_eq!(p.validate(), Err("an op carries a group it is not a member of"));
+        assert_eq!(
+            p.validate(),
+            Err("an op carries a group it is not a member of")
+        );
         p.groups[1].segment = Span::new(3, 0);
         assert_eq!(p.validate(), Ok(()), "an empty group");
         p.groups[1].gate_op = 1;
@@ -1893,7 +1908,10 @@ mod tests {
             edges: vec![edge],
             ..Init::default()
         };
-        assert_eq!(p.validate_init(&init), Err("a fresh fill edge that cannot fill"));
+        assert_eq!(
+            p.validate_init(&init),
+            Err("a fresh fill edge that cannot fill")
+        );
         let init = Init {
             edges: vec![FreshEdge {
                 fresh: FreshRead::Silence,

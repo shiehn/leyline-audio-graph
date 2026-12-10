@@ -158,13 +158,13 @@ use crate::event::EventIn;
 use crate::fade::Fade;
 use crate::ids::{Endpoint, NodeId, PlanId, PortRef};
 use crate::node::Node;
-pub(crate) use crate::plan::{FreshEdge, FreshEventSlot, FreshGroup, FreshRing, FreshState, Init};
 use crate::plan::{
     AppFeed, Edge, EdgeStart, EventEdge, EventFeed, EventInKind, EventInPort, EventOutPort,
     EventRingReq, FreshRead, GroupLists, GroupMember, InKind, InPort, LineGrow, NONE, Op, OpIndex,
     OutPort, Plan, PlanGroup, PlanInfo, Prefill, PrefillSource, Refs, RingKind, SlotRef, Span,
     StartKind, Watch, When,
 };
+pub(crate) use crate::plan::{FreshEdge, FreshEventSlot, FreshGroup, FreshRing, FreshState, Init};
 use crate::shared::EventRing;
 
 use self::buffers::{EventArena, Interval};
@@ -3032,10 +3032,13 @@ impl<N: Node> Book<N> {
                 let x = &nodes[mi];
                 for (p, &ch) in x.outs.iter().enumerate() {
                     let gp = port_base[mi] as usize + p;
-                    let outside = by_out.succ(gp).iter().any(|&ei| match edges[ei as usize].to {
-                        CTo::Node { n, .. } => unit_group(n as usize) != gu,
-                        CTo::App { .. } => false,
-                    });
+                    let outside = by_out
+                        .succ(gp)
+                        .iter()
+                        .any(|&ei| match edges[ei as usize].to {
+                            CTo::Node { n, .. } => unit_group(n as usize) != gu,
+                            CTo::App { .. } => false,
+                        });
                     if !outside {
                         continue;
                     }
@@ -4516,7 +4519,10 @@ mod tests {
             EventConnectOptions::new().with_align(Align::Unaligned),
         );
         let (plan, _, _) = publish(&mut book(), d, 0);
-        assert_eq!((plan.event_edges[0].tap, plan.event_edges[0].ring), (0, false));
+        assert_eq!(
+            (plan.event_edges[0].tap, plan.event_edges[0].ring),
+            (0, false)
+        );
     }
 
     #[test]
@@ -4604,7 +4610,10 @@ mod tests {
         let fx3 = plan.ops[2];
         let out3 = plan.out_ports[fx3.outputs.start as usize];
         let boundary = &plan.group_lists.bufs[g.boundary_bufs.range()];
-        assert_eq!(boundary, &plan.bufs[out3.bufs as usize..out3.bufs as usize + 1]);
+        assert_eq!(
+            boundary,
+            &plan.bufs[out3.bufs as usize..out3.bufs as usize + 1]
+        );
         assert_eq!(g.in_edges.len, 1, "the edge from 2 into 3");
         assert_eq!(&*plan.refs.groups, &[g.slot]);
     }
@@ -4669,7 +4678,10 @@ mod tests {
         assert_eq!(b.group_slot(GroupId(7)), Some(slot));
         let (p2, i2, _) = publish(&mut b, group_desc(), 0);
         assert_eq!(i1.groups.len(), 1);
-        assert!(i2.groups.is_empty(), "the slot continues under its identity");
+        assert!(
+            i2.groups.is_empty(),
+            "the slot continues under its identity"
+        );
         assert_eq!(p2.groups[0].slot, slot);
         b.release(&p1.refs, &p1.event_refs);
 
@@ -4739,7 +4751,10 @@ mod tests {
             b.prepare(&d, 0).err(),
             Some(CompileError::GroupNotContiguous(GroupId(1)))
         );
-        assert!(book().prepare(&d, 0).is_ok(), "only under description order");
+        assert!(
+            book().prepare(&d, 0).is_ok(),
+            "only under description order"
+        );
     }
 
     #[test]
@@ -4895,8 +4910,14 @@ mod tests {
     #[test]
     fn fresh_reads_are_chosen_per_edge() {
         use FreshRead::{Fill, Silence};
-        assert_eq!(fresh_reads(FreshLine::Silence), vec![(false, Silence), (true, Silence)]);
-        assert_eq!(fresh_reads(FreshLine::Prefill), vec![(false, Silence), (true, Silence)]);
+        assert_eq!(
+            fresh_reads(FreshLine::Silence),
+            vec![(false, Silence), (true, Silence)]
+        );
+        assert_eq!(
+            fresh_reads(FreshLine::Prefill),
+            vec![(false, Silence), (true, Silence)]
+        );
         assert_eq!(
             fresh_reads(FreshLine::DirectUntilFilled),
             vec![(false, Fill), (true, Fill)]

@@ -149,7 +149,10 @@ impl Rec {
     /// If more entries were recorded than the recorder holds.
     pub fn take(&self) -> Vec<[u64; 4]> {
         let n = self.len.swap(0, Ordering::SeqCst);
-        assert!(n <= self.entries.len(), "the recorder overflowed: {n} entries");
+        assert!(
+            n <= self.entries.len(),
+            "the recorder overflowed: {n} entries"
+        );
         self.entries[..n]
             .iter()
             .map(|e| core::array::from_fn(|k| e[k].load(Ordering::SeqCst)))
@@ -1315,12 +1318,7 @@ pub fn assert_bits(got: &[f32], want: &[f32], what: &str) {
 #[must_use]
 pub fn steps(len: usize, at: &[(u64, f32)]) -> Vec<f32> {
     (0..len as u64)
-        .map(|t| {
-            at.iter()
-                .rev()
-                .find(|e| e.0 <= t)
-                .map_or(0.0, |e| e.1)
-        })
+        .map(|t| at.iter().rev().find(|e| e.0 <= t).map_or(0.0, |e| e.1))
         .collect()
 }
 

@@ -122,7 +122,9 @@ fn waiting_edge_takes_a_zero_turn() {
         let mut cfg = config(64);
         cfg.silent_turn = turn;
         let (mut control, mut audio) = engine(cfg);
-        control.publish(waiting(false), When::Asap).expect("compiles");
+        control
+            .publish(waiting(false), When::Asap)
+            .expect("compiles");
         render_calls(&mut audio, &[64; 16], 2);
         control.collect();
         let info = control
@@ -150,8 +152,7 @@ fn gone(with_g: bool) -> Description<TestNode> {
         .add(b, TestNode::bits())
         .connect_with(z.port(0), b.port(0), quiet());
     if with_g {
-        d.add(g, TestNode::dc(1.0, 1))
-            .connect(g.port(0), b.port(0));
+        d.add(g, TestNode::dc(1.0, 1)).connect(g.port(0), b.port(0));
     }
     d.connect_output_with(b.port(0), 0, quiet());
     d
@@ -174,9 +175,7 @@ fn gone_edge_takes_no_turn() {
         control.collect();
         control.publish(gone(false), When::Asap).expect("compiles");
         render_calls(&mut audio, &[8], 2);
-        let info = control
-            .publish(gone(false), When::Asap)
-            .expect("compiles");
+        let info = control.publish(gone(false), When::Asap).expect("compiles");
         assert_eq!(
             (info.fading_nodes, info.fading_connections),
             (1, 1),

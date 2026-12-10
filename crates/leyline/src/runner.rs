@@ -99,8 +99,7 @@ const MUTANT_SPLIT_RUN_NOT_REDECIDED: bool = cfg!(leyline_mutant = "split_run_no
 /// Mutant: a plan without groups is cut on the gate grid too.
 const MUTANT_GROUPLESS_SUSPENDABLE: bool = cfg!(leyline_mutant = "groupless_suspendable");
 /// Mutant: the members of a suspended group run anyway.
-const MUTANT_SUSPENDED_MEMBER_PROCESSED: bool =
-    cfg!(leyline_mutant = "suspended_member_processed");
+const MUTANT_SUSPENDED_MEMBER_PROCESSED: bool = cfg!(leyline_mutant = "suspended_member_processed");
 /// Mutant: every suspended run walks the group's members, asking each
 /// whether it is silent.
 const MUTANT_SUSPENDED_WALKS_MEMBERS: bool = cfg!(leyline_mutant = "suspended_walks_members");
@@ -121,8 +120,7 @@ const MUTANT_GROWTH_WAIT_UNCOUNTED: bool = cfg!(leyline_mutant = "growth_wait_un
 /// stepped after it went back to control.
 const MUTANT_GROWTH_STEPS_RETIRED_PLAN: bool = cfg!(leyline_mutant = "growth_steps_retired_plan");
 /// Mutant: `adopted_at` reports the scheduled frame of a late adoption.
-const MUTANT_ADOPTED_AT_SCHEDULED_FRAME: bool =
-    cfg!(leyline_mutant = "adopted_at_scheduled_frame");
+const MUTANT_ADOPTED_AT_SCHEDULED_FRAME: bool = cfg!(leyline_mutant = "adopted_at_scheduled_frame");
 /// Mutant: parameter changes split runs (here: every chunk is cut at its
 /// midpoint).
 const MUTANT_PARAM_EVENT_SPLITS_RUN: bool = cfg!(leyline_mutant = "param_event_splits_run");
@@ -554,9 +552,7 @@ unsafe fn ghost_released<N: Node>(
                 // watches, and the destination slot (`Plan::validate`).
                 unsafe {
                     t.edge_gone(slot)
-                        || (dest_slot != NONE
-                            && t.asleep(dest_slot)
-                            && t.edge_fading_out(slot))
+                        || (dest_slot != NONE && t.asleep(dest_slot) && t.edge_fading_out(slot))
                 }
             }
             Watch::Ghost(slot) => {
@@ -808,7 +804,8 @@ unsafe fn run_plan<N: Node>(
             // slice is alive.
             unsafe { groups::suspended_run(cx, w, pg, group_lists, edges, rec.sc) };
             let seg_end = pg.segment.range().end;
-            let end = pf + prefill[pf..].partition_point(|p| p.key < PrefillEntry::after_op(seg_end as u32));
+            let end = pf
+                + prefill[pf..].partition_point(|p| p.key < PrefillEntry::after_op(seg_end as u32));
             // SAFETY: R1 for the prefilled lines (caller).
             unsafe { mix::write_prefill_zeros(cx, run.n, &prefill[pf..end]) };
             pf = end;
@@ -816,7 +813,15 @@ unsafe fn run_plan<N: Node>(
             continue;
         }
         let op = &ops[i];
-        if skip || (op.group != NONE && rec.sc.gsusp.get(op.group as usize).copied().unwrap_or(false)) {
+        if skip
+            || (op.group != NONE
+                && rec
+                    .sc
+                    .gsusp
+                    .get(op.group as usize)
+                    .copied()
+                    .unwrap_or(false))
+        {
             visit_member();
         }
         let node = &tables[op.table as usize][op.node as usize];
@@ -829,9 +834,7 @@ unsafe fn run_plan<N: Node>(
             // SAFETY: R1 for the op's slot, its watches and its application
             // edges, all held by this plan. A released ghost's state is not
             // touched below.
-            unsafe {
-                ghost_released(cx, node, op, &watches[op.watch.range()], app_out, reporter)
-            }
+            unsafe { ghost_released(cx, node, op, &watches[op.watch.range()], app_out, reporter) }
         } else {
             false
         };
@@ -1279,9 +1282,7 @@ impl<N: Node> Runner<N> {
             unsafe { self.step_growth(&cx) };
         }
 
-        let mid = split
-            .map(|(k, _)| k as usize)
-            .filter(|&k| k > 0 && k < len);
+        let mid = split.map(|(k, _)| k as usize).filter(|&k| k > 0 && k < len);
         {
             let t = cx.t;
             let asleep = |slot: u32| -> bool {

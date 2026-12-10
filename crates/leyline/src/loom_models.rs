@@ -1684,7 +1684,9 @@ fn growth_from_scheduled_retired() {
         let mut cfg = tiny_lines();
         cfg.tap_crossing = TapCrossing::AtAdoption;
         let (mut control, mut audio) = crate::new::<Gx>(cfg).expect("valid config");
-        control.publish(chain(2), When::Asap).expect("plan 1 compiles");
+        control
+            .publish(chain(2), When::Asap)
+            .expect("plan 1 compiles");
         gx_block(&mut audio);
         control.collect();
         assert!(control.status().delay_bytes > 0, "plan 1 has its line");
@@ -1742,7 +1744,9 @@ fn prefill_scheduled_retired() {
         let mut cfg = tiny_lines();
         cfg.fresh_line = FreshLine::Prefill;
         let (mut control, mut audio) = crate::new::<Gx>(cfg).expect("valid config");
-        control.publish(chain(0), When::Asap).expect("plan 1 compiles");
+        control
+            .publish(chain(0), When::Asap)
+            .expect("plan 1 compiles");
         gx_block(&mut audio);
         control.collect();
         let p2 = control

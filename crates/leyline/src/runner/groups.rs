@@ -86,8 +86,7 @@ const MUTANT_EDIT_WAKE_SKIPS_RESUME: bool = cfg!(leyline_mutant = "edit_wake_ski
 /// Mutant: wakes by a plan are not counted.
 const MUTANT_EDIT_WAKE_UNCOUNTED: bool = cfg!(leyline_mutant = "edit_wake_uncounted");
 /// Mutant: ring events due during a suspension are kept and delivered late.
-const MUTANT_SUSPENDED_EVENTS_DELIVERED: bool =
-    cfg!(leyline_mutant = "suspended_events_delivered");
+const MUTANT_SUSPENDED_EVENTS_DELIVERED: bool = cfg!(leyline_mutant = "suspended_events_delivered");
 /// Mutant: ring events dropped at resume are not counted.
 const MUTANT_SUSPENDED_DROP_UNCOUNTED: bool = cfg!(leyline_mutant = "suspended_drop_uncounted");
 /// Mutant: at resume, ring events due at or after the resume frame are
@@ -104,8 +103,7 @@ fn list<T>(v: &[T], s: Span) -> &[T] {
 /// Whether two member lists name the same instances.
 fn same_members(a: &[GroupMember], b: &[GroupMember]) -> bool {
     a.len() == b.len()
-        && a
-            .iter()
+        && a.iter()
             .zip(b)
             .all(|(x, y)| (x.slot, x.inc) == (y.slot, y.inc))
 }
@@ -123,10 +121,7 @@ impl GateParams for GateView<'_> {
     }
 
     fn target(&self, index: ParamIndex) -> f64 {
-        self.targets
-            .get(usize::from(index))
-            .copied()
-            .unwrap_or(0.0)
+        self.targets.get(usize::from(index)).copied().unwrap_or(0.0)
     }
 
     fn value(&self, index: ParamIndex) -> ParamValue {
@@ -280,12 +275,21 @@ unsafe fn suspend<N: Node>(
 /// # Safety
 ///
 /// R1 for the edge and its lines. No line is being written.
-unsafe fn catch_up_edge<N: Node>(cx: &Ctx<'_, N>, plan: &Plan<N>, slot: u32, src_lines: u32, to: u64) {
+unsafe fn catch_up_edge<N: Node>(
+    cx: &Ctx<'_, N>,
+    plan: &Plan<N>,
+    slot: u32,
+    src_lines: u32,
+    to: u64,
+) {
     let t = cx.t;
     let line = if src_lines == NONE {
         NONE
     } else {
-        plan.line_refs.get(src_lines as usize).copied().unwrap_or(NONE)
+        plan.line_refs
+            .get(src_lines as usize)
+            .copied()
+            .unwrap_or(NONE)
     };
     let written = if line == NONE {
         u64::MAX

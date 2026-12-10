@@ -194,13 +194,14 @@ fn from_run_start_wakes_in_the_same_block() {
         let res = Rec::new(8);
         let mut cfg = config(32);
         cfg.param_visibility = mode;
-        let (mut control, mut audio) =
-            leyline::new::<TestNode>(cfg).expect("a valid config");
+        let (mut control, mut audio) = leyline::new::<TestNode>(cfg).expect("a valid config");
         let mut d = Description::new();
         d.add(id(10), TestNode::gate(0.0))
             .add(
                 id(1),
-                TestNode::dc(1.0, 1).without_insert_fade().with_resumes(&res),
+                TestNode::dc(1.0, 1)
+                    .without_insert_fade()
+                    .with_resumes(&res),
             )
             .connect_output_with(id(1).port(0), 0, quiet())
             .group(G, id(10), [id(1)]);
@@ -231,10 +232,7 @@ fn param_events_identical_in_both_modes() {
         control
             .set_param(id(N), 0, Change::Step(0.5), Time::Processing(64))
             .expect("queued");
-        let ramp = Change::Ramp {
-            to: 1.0,
-            frames: 8,
-        };
+        let ramp = Change::Ramp { to: 1.0, frames: 8 };
         control
             .set_param(id(N), 0, ramp, Time::Processing(70))
             .expect("queued");

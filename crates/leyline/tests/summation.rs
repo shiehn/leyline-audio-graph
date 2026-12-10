@@ -107,8 +107,7 @@ fn events_and_params_do_not_split_runs() {
     // parameter events first, then its event inputs.
     let (log, runs) = (Log::new(16), Rec::new(16));
     let n = id(1);
-    let (mut control, mut audio) =
-        leyline::new::<EvNode>(ev_config(64)).expect("a valid config");
+    let (mut control, mut audio) = leyline::new::<EvNode>(ev_config(64)).expect("a valid config");
     let mut d = Description::new();
     d.add(n, EvNode::sink(&log).with_params(1).with_runs(&runs))
         .connect_sends(n.port(0))

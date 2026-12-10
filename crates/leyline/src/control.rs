@@ -1558,7 +1558,10 @@ mod tests {
         );
         assert_eq!(control.group_stats(GroupId(4)), None);
         let s = control.status();
-        assert_eq!((s.suspended_runs, s.frames_skipped, s.group_wakes), (0, 0, 0));
+        assert_eq!(
+            (s.suspended_runs, s.frames_skipped, s.group_wakes),
+            (0, 0, 0)
+        );
         control
             .publish(one(1, &drops), When::Asap)
             .expect("compiles");

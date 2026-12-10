@@ -142,8 +142,7 @@ const MUTANT_RAMP_DROPPED: bool = cfg!(leyline_mutant = "ramp_frames_dropped");
 const MUTANT_SUSPENDED_PARAM_DROPPED: bool = cfg!(leyline_mutant = "suspended_param_dropped");
 /// Mutant: events due during a suspension are kept, and delivered late at
 /// resume, instead of dropped.
-const MUTANT_SUSPENDED_EVENTS_DELIVERED: bool =
-    cfg!(leyline_mutant = "suspended_events_delivered");
+const MUTANT_SUSPENDED_EVENTS_DELIVERED: bool = cfg!(leyline_mutant = "suspended_events_delivered");
 /// Mutant: events dropped for a suspended instance are not counted.
 const MUTANT_SUSPENDED_DROP_UNCOUNTED: bool = cfg!(leyline_mutant = "suspended_drop_uncounted");
 /// Mutant: at resume, events due at or after the resume frame are dropped
@@ -1779,7 +1778,11 @@ mod tests {
         assert!(seen.is_empty(), "the marker at 60 was subsumed");
         r.rx.skip_seeks(2, 0, 70);
         r.rx.take_seeks(2, 0, 64, 128, |f, late| seen.push((2, f, late)));
-        assert_eq!(seen, vec![(2, 36, false)], "a marker at or after resume stays");
+        assert_eq!(
+            seen,
+            vec![(2, 36, false)],
+            "a marker at or after resume stays"
+        );
     }
 
     #[test]

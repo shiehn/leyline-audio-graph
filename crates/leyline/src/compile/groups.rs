@@ -140,7 +140,9 @@ pub(crate) fn check_groups(
         if !ids.insert(g.id) {
             return Err(CompileError::DuplicateGroup(g.id));
         }
-        let gate = *index.get(&g.gate).ok_or(CompileError::UnknownNode(g.gate))?;
+        let gate = *index
+            .get(&g.gate)
+            .ok_or(CompileError::UnknownNode(g.gate))?;
         let mut members = Vec::with_capacity(g.members.len());
         for &m in &g.members {
             let v = *index.get(&m).ok_or(CompileError::UnknownNode(m))?;
@@ -180,7 +182,11 @@ pub(crate) fn check_groups(
 /// Checks that every group is convex in the description graph `graph`
 /// (audio and event connections between nodes), whose node `i` has identity
 /// `ids[i]`. `graph` must be acyclic.
-pub(crate) fn check_convex(graph: &Csr, groups: &Groups, ids: &[NodeId]) -> Result<(), CompileError> {
+pub(crate) fn check_convex(
+    graph: &Csr,
+    groups: &Groups,
+    ids: &[NodeId],
+) -> Result<(), CompileError> {
     if MUTANT_CONVEXITY_UNCHECKED || groups.is_empty() {
         return Ok(());
     }
@@ -278,7 +284,11 @@ impl Units {
     /// The group of node `x` (a member or an absorbed ghost), or `NONE`.
     pub(crate) fn group_of(&self, x: usize) -> u32 {
         let u = self.unit_of[x];
-        if (u as usize) < self.groups() { u } else { NONE }
+        if (u as usize) < self.groups() {
+            u
+        } else {
+            NONE
+        }
     }
 }
 
@@ -426,7 +436,9 @@ impl Combined<'_> {
         let total = self.total();
         let nu = units.groups() + total;
         let mut key = vec![(u32::MAX, u32::MAX); nu];
-        let mut live: Vec<u32> = (0..total as u32).filter(|&x| self.alive[x as usize]).collect();
+        let mut live: Vec<u32> = (0..total as u32)
+            .filter(|&x| self.alive[x as usize])
+            .collect();
         for &x in &live {
             let u = units.unit_of[x as usize] as usize;
             key[u] = key[u].min((levels[x as usize], x));
@@ -497,7 +509,9 @@ impl Combined<'_> {
             }
             anchor[g] = a;
         }
-        let mut order: Vec<u32> = (0..total as u32).filter(|&x| self.alive[x as usize]).collect();
+        let mut order: Vec<u32> = (0..total as u32)
+            .filter(|&x| self.alive[x as usize])
+            .collect();
         order.sort_by_key(|&x| {
             let x = x as usize;
             if x < self.n_new {
@@ -573,8 +587,7 @@ mod tests {
 
     #[test]
     fn groups_are_recorded() {
-        let g = check(&[entry(1, 0, &[2, 1]), entry(2, 3, &[]), entry(3, 3, &[4])])
-            .expect("valid");
+        let g = check(&[entry(1, 0, &[2, 1]), entry(2, 3, &[]), entry(3, 3, &[4])]).expect("valid");
         assert_eq!(g.list[0].members, vec![2, 1]);
         assert_eq!(g.list[1].gate, 3);
         assert_eq!(g.member_of, vec![NONE, 0, 0, NONE, 2, NONE]);
@@ -745,7 +758,10 @@ mod tests {
         let edges = [ge(0, 1, false), ge(3, 2, true)];
         let c = Combined { edges: &edges, ..c };
         assert!(c.group_cuts().is_empty());
-        assert!(c.units().absorbed[0].is_empty(), "3 is not reached from the group");
+        assert!(
+            c.units().absorbed[0].is_empty(),
+            "3 is not reached from the group"
+        );
     }
 
     #[test]

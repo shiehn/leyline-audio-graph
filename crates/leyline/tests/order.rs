@@ -28,7 +28,11 @@ fn engine(cfg: Config) -> (Control<TestNode>, Audio<TestNode>) {
 fn refused<N: Node>(control: &mut Control<N>, d: Description<N>) -> CompileError {
     let checked = control.check(&d).err();
     let e = control.publish(d, When::Asap).expect_err("refused");
-    assert_eq!(checked.as_ref(), Some(&e.error), "check agrees with publish");
+    assert_eq!(
+        checked.as_ref(),
+        Some(&e.error),
+        "check agrees with publish"
+    );
     assert!(control.latest().is_none(), "nothing changed");
     e.error
 }

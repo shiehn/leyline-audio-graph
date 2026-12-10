@@ -232,7 +232,9 @@ pub use crate::config::{
 pub use crate::control::{
     Collected, Control, DeliveryStats, GroupStats, PushStats, Retract, Status, Stopped,
 };
-pub use crate::desc::{Align, ConnectOptions, Description, EventConnectOptions, GroupId, NodeOptions};
+pub use crate::desc::{
+    Align, ConnectOptions, Description, EventConnectOptions, GroupId, NodeOptions,
+};
 pub use crate::error::{CompileError, ConfigError, PublishError, SendError, TakeError};
 pub use crate::event::{
     EventIn, EventInputs, EventOutput, EventOutputs, Incoming, PushError, ResetCause,

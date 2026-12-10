@@ -65,8 +65,7 @@ const MUTANT_RESET_SKIP_REORDER: bool = cfg!(leyline_mutant = "reset_skip_reorde
 const MUTANT_RESET_SKIP_LEAVING: bool = cfg!(leyline_mutant = "reset_skip_leaving");
 /// Mutant: events on their way to a suspended member are kept, and delivered
 /// late at resume, instead of dropped.
-const MUTANT_SUSPENDED_EVENTS_DELIVERED: bool =
-    cfg!(leyline_mutant = "suspended_events_delivered");
+const MUTANT_SUSPENDED_EVENTS_DELIVERED: bool = cfg!(leyline_mutant = "suspended_events_delivered");
 /// Mutant: events dropped for a suspended member are not counted.
 const MUTANT_SUSPENDED_DROP_UNCOUNTED: bool = cfg!(leyline_mutant = "suspended_drop_uncounted");
 

@@ -51,8 +51,7 @@ const MUTANT_LEAD_IGNORES_FIXED: bool = cfg!(leyline_mutant = "lead_ignores_fixe
 /// Mutant: an unaligned audio edge into a node is delayed like an aligned one.
 const MUTANT_UNALIGNED_INPUT_DELAYED: bool = cfg!(leyline_mutant = "unaligned_input_delayed");
 /// Mutant: an unaligned event edge into a node is delayed like an aligned one.
-const MUTANT_UNALIGNED_EVENT_DELAYED: bool =
-    cfg!(leyline_mutant = "unaligned_event_input_delayed");
+const MUTANT_UNALIGNED_EVENT_DELAYED: bool = cfg!(leyline_mutant = "unaligned_event_input_delayed");
 /// Mutant: an edge unaligned through its destination's `NodeOptions` still
 /// raises the destination's arrival time.
 const MUTANT_UNALIGNED_RAISES: bool = cfg!(leyline_mutant = "unaligned_raises_arrival");
@@ -260,7 +259,12 @@ pub(crate) fn compute(
 /// With no unaligned edge, every node is in case 1 or 3, and the result is
 /// the one version 0.2 computed. `order` must be a topological order of the
 /// nodes over every edge in `edges`.
-pub(crate) fn leads(latency: &[u32], order: &[u32], edges: &[LatEdge], timing: &Timing) -> Vec<u64> {
+pub(crate) fn leads(
+    latency: &[u32],
+    order: &[u32],
+    edges: &[LatEdge],
+    timing: &Timing,
+) -> Vec<u64> {
     let n = latency.len();
     let mut aligned_pairs: Vec<(u32, u32)> = Vec::new();
     let mut any_pairs: Vec<(u32, u32)> = Vec::new();
@@ -492,7 +496,11 @@ mod tests {
         assert_eq!(t.latency, 5);
         assert_eq!(t.taps, vec![0, 0]);
         let l = leads(&lat, &order(2), &edges, &t);
-        assert_eq!(l, vec![10 + 5, 5], "node 0 reaches only through an unaligned edge");
+        assert_eq!(
+            l,
+            vec![10 + 5, 5],
+            "node 0 reaches only through an unaligned edge"
+        );
     }
 
     #[test]

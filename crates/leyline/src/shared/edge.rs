@@ -951,7 +951,11 @@ mod tests {
     fn a_fresh_edge_waits_for_its_line() {
         let mut e = fresh(true, 10, 3);
         assert_eq!(e.plan_run(&cx(F, 0, 8)).turn, Turn::Silent);
-        assert_eq!(e.plan_run(&cx(F, 0, 11)).turn, Turn::Silent, "needs tap + block");
+        assert_eq!(
+            e.plan_run(&cx(F, 0, 11)).turn,
+            Turn::Silent,
+            "needs tap + block"
+        );
         assert_eq!(e.fade, Fade::fresh(true, F), "a waiting fade does not move");
         let s = e.plan_run(&cx(F, 0, 16));
         assert_eq!(one(&s), [read(10, Gain::Ramp(Dir::In, 0)), None]);
@@ -961,9 +965,19 @@ mod tests {
     fn a_retap_waits_for_steadiness_and_growth() {
         let mut e = fresh(true, 0, NONE);
         let a = e.apply(&start(1, StartKind::Retap, 20, 5), F, false);
-        assert_eq!(a, Applied { applied: true, deferred: false });
+        assert_eq!(
+            a,
+            Applied {
+                applied: true,
+                deferred: false
+            }
+        );
         let s = e.plan_run(&cx(F, 0, 64));
-        assert_eq!(one(&s), [read(0, Gain::Ramp(Dir::In, 0)), None], "never cut");
+        assert_eq!(
+            one(&s),
+            [read(0, Gain::Ramp(Dir::In, 0)), None],
+            "never cut"
+        );
         let s = e.plan_run(&cx(F, 0, 16));
         assert_eq!(one(&s), [read(0, Gain::Unity), None], "line not grown yet");
         let s = e.plan_run(&cx(F, 0, 32));
@@ -984,15 +998,24 @@ mod tests {
         let out = start(1, StartKind::Out, 0, NONE);
         assert!(e.apply(&out, F, false).applied);
         let _ = e.plan_run(&cx(1, 0, 0));
-        assert!(!e.apply(&out, F, false).applied, "a repeated request is ignored");
+        assert!(
+            !e.apply(&out, F, false).applied,
+            "a repeated request is ignored"
+        );
         assert_eq!(e.fade.pos, 1);
     }
 
     #[test]
     fn a_retap_during_a_fade_out_jumps_when_silent() {
         let mut e = fresh(false, 0, NONE);
-        assert!(e.apply(&start(1, StartKind::Retap, 7, NONE), F, false).applied);
-        assert!(e.apply(&start(2, StartKind::Out, 0, NONE), F, false).applied);
+        assert!(
+            e.apply(&start(1, StartKind::Retap, 7, NONE), F, false)
+                .applied
+        );
+        assert!(
+            e.apply(&start(2, StartKind::Out, 0, NONE), F, false)
+                .applied
+        );
         assert_eq!(e.tap, 0, "still fading out at the old tap");
         let s = e.plan_run(&cx(F, 0, 64));
         assert_eq!(one(&s), [read(0, Gain::Ramp(Dir::Out, 0)), None]);
@@ -1006,7 +1029,10 @@ mod tests {
     #[test]
     fn an_out_while_waiting_is_gone_at_once() {
         let mut e = fresh(true, 10, 2);
-        assert!(e.apply(&start(1, StartKind::Out, 10, NONE), F, false).applied);
+        assert!(
+            e.apply(&start(1, StartKind::Out, 10, NONE), F, false)
+                .applied
+        );
         assert!(e.is_gone());
         assert_eq!(e.plan_run(&cx(F, 0, 0)).turn, Turn::Gone);
     }
@@ -1019,7 +1045,10 @@ mod tests {
         assert_eq!(s.turn, Turn::Sound);
         let segs = s.as_slice();
         assert_eq!(segs.len(), 2);
-        assert_eq!((segs[0].off, segs[0].len, segs[0].reads), (0, 3, [None, None]));
+        assert_eq!(
+            (segs[0].off, segs[0].len, segs[0].reads),
+            (0, 3, [None, None])
+        );
         assert_eq!(
             (segs[1].off, segs[1].len, segs[1].reads),
             (3, 5, [read(3, Gain::Ramp(Dir::In, 0)), None])
@@ -1053,7 +1082,10 @@ mod tests {
         let s = e.plan_run(&cx(4, 6, 64));
         let segs = s.as_slice();
         assert_eq!(segs.len(), 2);
-        assert_eq!((segs[0].off, segs[0].reads), (0, [read(0, Gain::Unity), None]));
+        assert_eq!(
+            (segs[0].off, segs[0].reads),
+            (0, [read(0, Gain::Unity), None])
+        );
         assert_eq!(
             (segs[1].off, segs[1].reads),
             (
@@ -1107,7 +1139,13 @@ mod tests {
     fn a_deferred_retap_starts_at_the_exact_frame_the_fade_ends() {
         let mut e = fresh(true, 0, NONE);
         let a = e.apply(&start(1, StartKind::Retap, 5, NONE), F, true);
-        assert_eq!(a, Applied { applied: true, deferred: true });
+        assert_eq!(
+            a,
+            Applied {
+                applied: true,
+                deferred: true
+            }
+        );
         let s = e.plan_run(&cx(8, 8, 64));
         let segs = s.as_slice();
         assert_eq!(segs.len(), 2);
@@ -1131,7 +1169,13 @@ mod tests {
     fn a_retap_on_an_idle_edge_is_not_deferred() {
         let mut e = fresh(false, 0, NONE);
         let a = e.apply(&start(1, StartKind::Retap, 5, NONE), F, true);
-        assert_eq!(a, Applied { applied: true, deferred: false });
+        assert_eq!(
+            a,
+            Applied {
+                applied: true,
+                deferred: false
+            }
+        );
         let s = e.plan_run(&cx(4, 4, 64));
         assert_eq!(
             one(&s),
@@ -1151,7 +1195,10 @@ mod tests {
         // The line holds 10 frames: tap 9 over a 4-frame run needs 13.
         let s = e.plan_run(&cx(4, 10, 64));
         let segs = s.as_slice();
-        assert_eq!((segs[0].off, segs[0].reads), (0, [read(3, Gain::Unity), None]));
+        assert_eq!(
+            (segs[0].off, segs[0].reads),
+            (0, [read(3, Gain::Unity), None])
+        );
         assert_eq!(
             (segs[1].off, segs[1].reads),
             (
@@ -1169,7 +1216,10 @@ mod tests {
     fn an_out_during_a_fill_keeps_the_crossfade_and_clears_it_when_gone() {
         let mut e = edge(false, 4, NONE, 0, FreshRead::Fill);
         let _ = e.plan_run(&cx(4, 4, 64));
-        assert!(e.apply(&start(1, StartKind::Out, 0, NONE), F, false).applied);
+        assert!(
+            e.apply(&start(1, StartKind::Out, 0, NONE), F, false)
+                .applied
+        );
         let s = e.plan_run(&cx(4, 6, 64));
         assert_eq!(
             s.as_slice()[1].reads,
@@ -1188,7 +1238,10 @@ mod tests {
         e.catch_up(50, 0, |_| 64, BLOCK, F);
         assert_eq!(e.caught_up, 50, "an unset frame is only set");
         assert_eq!(e.fade.kind, FadeKind::In);
-        assert!(e.apply(&start(1, StartKind::Retap, 8, NONE), F, false).applied);
+        assert!(
+            e.apply(&start(1, StartKind::Retap, 8, NONE), F, false)
+                .applied
+        );
         e.catch_up(52, 0, |_| 64, BLOCK, F);
         assert_eq!(e.fade, Fade::STEADY, "the fade-in ended while unheard");
         e.catch_up(60, 0, |_| 64, BLOCK, F);

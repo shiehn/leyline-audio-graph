@@ -322,13 +322,22 @@ impl fmt::Display for CompileError {
                 }
             }
             CompileError::GateInGroup { group, gate } => {
-                write!(f, "the gate {gate} of group {group} is itself a group member")
+                write!(
+                    f,
+                    "the gate {gate} of group {group} is itself a group member"
+                )
             }
             CompileError::GroupNotConvex { group, via } => {
-                write!(f, "a path leaves group {group} through node {via} and re-enters it")
+                write!(
+                    f,
+                    "a path leaves group {group} through node {via} and re-enters it"
+                )
             }
             CompileError::GroupNotContiguous(id) => {
-                write!(f, "the members of group {id} are not contiguous in description order")
+                write!(
+                    f,
+                    "the members of group {id} are not contiguous in description order"
+                )
             }
             CompileError::TooManyGroups { count, cap } => {
                 write!(f, "{count} groups exceed the cap of {cap}")
@@ -340,7 +349,10 @@ impl fmt::Display for CompileError {
                 write!(f, "every group slot is held by a plan in flight")
             }
             CompileError::OutOfOrder { from, to } => {
-                write!(f, "the connection from {from} to {to} runs against description order")
+                write!(
+                    f,
+                    "the connection from {from} to {to} runs against description order"
+                )
             }
             CompileError::GrowthTooSlow {
                 blocks,
@@ -350,7 +362,10 @@ impl fmt::Display for CompileError {
                 "delay lines need {blocks} blocks to grow, but only {frames_left} frames remain"
             ),
             CompileError::RetapWhileFading { to } => {
-                write!(f, "a delay change into {to} would land while it is still fading")
+                write!(
+                    f,
+                    "a delay change into {to} would land while it is still fading"
+                )
             }
         }
     }

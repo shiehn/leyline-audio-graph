@@ -63,7 +63,10 @@ fn fill_expect(t: u64, fade: bool, source: bool) -> f32 {
     let k = t - D;
     if k < F {
         let direct = read(read_gain(level(fade, t), Some(fade_out(k, F))), x(t));
-        let line = read(read_gain(level(fade, t - off), Some(fade_in(k, F))), x(t - D));
+        let line = read(
+            read_gain(level(fade, t - off), Some(fade_in(k, F))),
+            x(t - D),
+        );
         return direct + line;
     }
     read(level(fade, t - off), x(t - D))
@@ -84,7 +87,9 @@ fn direct_until_filled_sample_by_sample() {
             cfg.fresh_line = FreshLine::DirectUntilFilled;
             cfg.fade_placement = placement;
             let (mut control, mut audio) = engine(cfg);
-            control.publish(fill_plan(fade), When::Asap).expect("compiles");
+            control
+                .publish(fill_plan(fade), When::Asap)
+                .expect("compiles");
             let out = render_calls(&mut audio, cut, 2).swap_remove(0);
             let source = placement == FadePlacement::AtSource;
             let want: Vec<f32> = (0..64).map(|t| fill_expect(t, fade, source)).collect();
@@ -136,7 +141,11 @@ fn direct_unless_fading_in_per_edge() {
         })
         .collect();
     assert_bits(&out, &want, "per connection");
-    assert_eq!(control.status().fill_crossfades, 1, "only E's connection fills");
+    assert_eq!(
+        control.status().fill_crossfades,
+        1,
+        "only E's connection fills"
+    );
 }
 
 // ===== retaps from 0 =====
@@ -199,9 +208,7 @@ fn switch(fresh: FreshLine, before: usize, when: When) -> (Vec<f32>, Control<Tes
         .publish(align_switch(false), When::Asap)
         .expect("compiles");
     let mut out = render_calls(&mut audio, &vec![64; before], 2).swap_remove(0);
-    control
-        .publish(align_switch(true), when)
-        .expect("compiles");
+    control.publish(align_switch(true), when).expect("compiles");
     out.extend(render_calls(&mut audio, &vec![64; 5 - before], 2).swap_remove(0));
     (out, control)
 }
@@ -209,7 +216,9 @@ fn switch(fresh: FreshLine, before: usize, when: When) -> (Vec<f32>, Control<Tes
 #[test]
 fn retap_from_zero_under_each_fresh_line() {
     let (out, control) = switch(FreshLine::Silence, 2, When::Asap);
-    let want: Vec<f32> = (0..320).map(|t| switch_expect(t, 128, Mode::Silence)).collect();
+    let want: Vec<f32> = (0..320)
+        .map(|t| switch_expect(t, 128, Mode::Silence))
+        .collect();
     assert_bits(&out, &want, "Silence: a crossfade into silence");
     assert_eq!(control.status().fill_crossfades, 0);
 
@@ -220,7 +229,9 @@ fn retap_from_zero_under_each_fresh_line() {
     assert_eq!(control.status().prefill_short, 0);
 
     let (out, control) = switch(FreshLine::DirectUntilFilled, 2, When::Asap);
-    let want: Vec<f32> = (0..320).map(|t| switch_expect(t, 128, Mode::Fill)).collect();
+    let want: Vec<f32> = (0..320)
+        .map(|t| switch_expect(t, 128, Mode::Fill))
+        .collect();
     assert_bits(&out, &want, "DirectUntilFilled: tap 0 until 138");
     assert_eq!(control.status().fill_crossfades, 1);
 }

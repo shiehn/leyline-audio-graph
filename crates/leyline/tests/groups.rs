@@ -20,8 +20,8 @@ use common::{
     id, lookup, quiet, render_calls, reset, steps,
 };
 use leyline::{
-    Align, Audio, Change, CompileError, Config, Control, Description, EventConnectOptions,
-    GroupId, Node, ResetCause, RunOrder, Time, When,
+    Align, Audio, Change, CompileError, Config, Control, Description, EventConnectOptions, GroupId,
+    Node, ResetCause, RunOrder, Time, When,
 };
 
 const G: GroupId = GroupId(7);
@@ -104,7 +104,11 @@ fn refused<N: Node>(control: &mut Control<N>, d: Description<N>) -> CompileError
     let checked = control.check(&d).err();
     let e = control.publish(d, When::Asap).expect_err("refused");
     assert_eq!(control.latest().map(|i| i.id), before, "nothing changed");
-    assert_eq!(checked.as_ref(), Some(&e.error), "check agrees with publish");
+    assert_eq!(
+        checked.as_ref(),
+        Some(&e.error),
+        "check agrees with publish"
+    );
     e.error
 }
 
@@ -436,7 +440,11 @@ fn state_frozen_across_suspension() {
     assert_eq!(pc.dropped(), 0);
     assert_eq!(pc.state_addr(), addr, "the same state, at the same address");
     let want: Vec<f32> = (160..170).map(inner_expect).collect();
-    assert_bits(&out[160..170], &want, "the delay's ring resumes where it was");
+    assert_bits(
+        &out[160..170],
+        &want,
+        "the delay's ring resumes where it was",
+    );
 }
 
 #[test]
@@ -639,7 +647,10 @@ fn events_dropped_and_counted() {
         .group(G, id(GATE), [m]);
     let (mut control, mut audio) = ev_engine(ev_config(32));
     let info = control.publish(d, When::Asap).expect("compiles");
-    assert_eq!(info.ring_event_connections, 1, "only R2 delivers through a ring");
+    assert_eq!(
+        info.ring_event_connections, 1,
+        "only R2 delivers through a ring"
+    );
     assert_eq!(control.lead(r1), Some(0));
     assert_eq!(control.lead(r2), Some(10));
     control
@@ -648,7 +659,9 @@ fn events_dropped_and_counted() {
     control
         .send(r2, 0, 2, Time::Processing(120))
         .expect("queued");
-    control.send(m, 0, 3, Time::Processing(140)).expect("queued");
+    control
+        .send(m, 0, 3, Time::Processing(140))
+        .expect("queued");
     control.send(m, 0, 9, Time::Processing(20)).expect("queued");
     render_calls(&mut audio, &[32; 10], 2);
     assert_eq!(
@@ -761,7 +774,9 @@ fn member_leaves_while_suspended() {
             .group(G, id(GATE), members.iter().map(|&n| id(n)));
         d
     };
-    control.publish(plan(&[1, 2]), When::Asap).expect("compiles");
+    control
+        .publish(plan(&[1, 2]), When::Asap)
+        .expect("compiles");
     let mut out = [Vec::new(), Vec::new()];
     both(&mut audio, 4, &mut out);
     control.publish(plan(&[2]), When::Asap).expect("compiles");
@@ -792,7 +807,12 @@ fn joining_node_plays_on_without_gap() {
     let plan = |members: &[u128]| {
         let mut d = Description::new();
         d.add(id(GATE), TestNode::gate(0.0))
-            .add(id(1), TestNode::dc(0.5, 1).without_insert_fade().with_resumes(&res))
+            .add(
+                id(1),
+                TestNode::dc(0.5, 1)
+                    .without_insert_fade()
+                    .with_resumes(&res),
+            )
             .add(id(2), TestNode::dc(1.0, 1).without_insert_fade())
             .connect_output_with(id(2).port(0), 0, quiet())
             .connect_output_with(id(1).port(0), 1, quiet())
@@ -802,7 +822,9 @@ fn joining_node_plays_on_without_gap() {
     control.publish(plan(&[1]), When::Asap).expect("compiles");
     let mut out = [Vec::new(), Vec::new()];
     both(&mut audio, 4, &mut out);
-    control.publish(plan(&[1, 2]), When::Asap).expect("compiles");
+    control
+        .publish(plan(&[1, 2]), When::Asap)
+        .expect("compiles");
     control
         .set_param(id(GATE), 0, Change::Step(1.0), Time::Processing(128))
         .expect("sent");

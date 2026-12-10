@@ -45,7 +45,9 @@ fn source_fade_arrives_tap_later() {
     let mut cfg = config(8);
     cfg.fade_placement = FadePlacement::AtSource;
     let (mut control, mut audio) = engine(cfg);
-    control.publish(src_desc(true), When::Asap).expect("compiles");
+    control
+        .publish(src_desc(true), When::Asap)
+        .expect("compiles");
     let out = out0(&mut audio, 8);
     let want: Vec<f32> = (0..64_u64)
         .map(|t| match t {
@@ -56,7 +58,9 @@ fn source_fade_arrives_tap_later() {
         .collect();
     assert_bits(&out, &want, "the fade-in arrives 10 frames later");
 
-    let info = control.publish(src_desc(false), When::Asap).expect("compiles");
+    let info = control
+        .publish(src_desc(false), When::Asap)
+        .expect("compiles");
     assert_eq!(info.fading_connections, 1);
     let out = out0(&mut audio, 8);
     let want: Vec<f32> = (64..128_u64)
@@ -91,15 +95,23 @@ fn source_fade_lengthens_ghost_life() {
         let mut cfg = config(8);
         cfg.fade_placement = placement;
         let (mut control, mut audio) = engine(cfg);
-        control.publish(ghost_desc(true), When::Asap).expect("compiles");
+        control
+            .publish(ghost_desc(true), When::Asap)
+            .expect("compiles");
         out0(&mut audio, 8);
         control.collect();
-        let info = control.publish(ghost_desc(false), When::Asap).expect("compiles");
+        let info = control
+            .publish(ghost_desc(false), When::Asap)
+            .expect("compiles");
         assert_eq!(info.fading_nodes, 1, "{placement:?}");
         out0(&mut audio, 3);
         assert_eq!(control.collect().states_dropped, after_88, "{placement:?}");
         out0(&mut audio, 3);
-        assert_eq!(control.collect().states_dropped, 1 - after_88, "{placement:?}");
+        assert_eq!(
+            control.collect().states_dropped,
+            1 - after_88,
+            "{placement:?}"
+        );
     }
 }
 
@@ -123,11 +135,15 @@ fn the_first_plan_may_start_at_full_level() {
     let mut cfg = config(8);
     cfg.fade_first_plan = false;
     let (mut control, mut audio) = engine(cfg);
-    control.publish(sources(false), When::Asap).expect("compiles");
+    control
+        .publish(sources(false), When::Asap)
+        .expect("compiles");
     assert_bits(&out0(&mut audio, 4), &[1.0; 32], "the first plan");
 
     // The base has a connection: the new one fades in.
-    control.publish(sources(true), When::Asap).expect("compiles");
+    control
+        .publish(sources(true), When::Asap)
+        .expect("compiles");
     let outs = render_blocks(&mut audio, 8, 4, 2);
     assert_bits(&outs[0], &[1.0; 32], "the kept source");
     let want: Vec<f32> = (0..32_u64)
@@ -136,10 +152,14 @@ fn the_first_plan_may_start_at_full_level() {
     assert_bits(&outs[1], &want, "a later plan fades");
 
     // An empty description, once its ghosts are gone, makes "first" again.
-    control.publish(Description::new(), When::Asap).expect("compiles");
+    control
+        .publish(Description::new(), When::Asap)
+        .expect("compiles");
     out0(&mut audio, 4);
     control.collect();
-    control.publish(Description::new(), When::Asap).expect("compiles");
+    control
+        .publish(Description::new(), When::Asap)
+        .expect("compiles");
     out0(&mut audio, 1);
     control.collect();
     let mut d = Description::new();
@@ -164,11 +184,15 @@ fn a_replacement_fades_by_fade_on_replace() {
         d.add(id(1), n).connect_output(id(1).port(0), 0);
         d
     };
-    control.publish(one(node(1.0, 0)), When::Asap).expect("compiles");
+    control
+        .publish(one(node(1.0, 0)), When::Asap)
+        .expect("compiles");
     assert_bits(&out0(&mut audio, 4), &[1.0; 32], "no insert fade");
 
     // Replaced: the new instance (run first) fades in, the ghost fades out.
-    let info = control.publish(one(node(0.5, 1)), When::Asap).expect("compiles");
+    let info = control
+        .publish(one(node(0.5, 1)), When::Asap)
+        .expect("compiles");
     assert_eq!((info.fresh_states, info.fading_nodes), (1, 1));
     let out = out0(&mut audio, 4);
     let want: Vec<f32> = (0..32_u64)
