@@ -1390,9 +1390,7 @@ impl<N: Node> Runner<N> {
             return;
         }
         if let Some(h) = self.current.as_deref() {
-            self.pipeline
-                .queue
-                .load(h.plan.id, &h.nodes, call, from);
+            self.pipeline.queue.load(h.plan.id, &h.nodes, call, from);
         }
     }
 
@@ -1867,7 +1865,11 @@ impl<N: Node> Runner<N> {
             // `plan` runs no source of its inheritances.
             unsafe { adopt_inherits(cx, cur, &plan.plan, &mut self.reporter) };
         }
-        for c in plan.carried.iter().filter(|_| !MUTANT_CARRIED_PARAM_SKIPPED) {
+        for c in plan
+            .carried
+            .iter()
+            .filter(|_| !MUTANT_CARRIED_PARAM_SKIPPED)
+        {
             let w = Window {
                 slot: c.slot,
                 inc: c.inc,
@@ -1884,14 +1886,10 @@ impl<N: Node> Runner<N> {
         let old = self.current.replace(plan);
         // What the previous plan's values had not reached by now is dropped.
         self.load_queue(call, frame);
-        if MUTANT_AUDIO_PARAM_TO_GHOST
-            && let Some(o) = old.as_deref()
-        {
+        if MUTANT_AUDIO_PARAM_TO_GHOST && let Some(o) = old.as_deref() {
             self.pipeline.queue.load(id, &o.nodes, call, frame);
         }
-        if MUTANT_AUDIO_PARAM_BEFORE_CARRIED
-            && let Some(h) = self.current.as_deref()
-        {
+        if MUTANT_AUDIO_PARAM_BEFORE_CARRIED && let Some(h) = self.current.as_deref() {
             self.pipeline.queue.carried_last(&h.carried, frame);
         }
         self.adopt_frame = frame;

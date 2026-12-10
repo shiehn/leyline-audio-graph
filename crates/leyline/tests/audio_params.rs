@@ -638,20 +638,14 @@ fn a_later_value_supersedes() {
         // An earlier offset.
         (&[(Some(20), 1.0), (Some(8), 2.0)], &[(8, 2.0)]),
         // A later offset: both stay.
-        (
-            &[(Some(8), 1.0), (Some(20), 2.0)],
-            &[(8, 1.0), (20, 2.0)],
-        ),
+        (&[(Some(8), 1.0), (Some(20), 2.0)], &[(8, 1.0), (20, 2.0)]),
         // In between: only the one after it goes.
         (
             &[(Some(4), 1.0), (Some(20), 2.0), (Some(8), 3.0)],
             &[(4, 1.0), (8, 3.0)],
         ),
         // A run-start value after in-run values removes them all.
-        (
-            &[(Some(8), 1.0), (Some(20), 2.0), (None, 3.0)],
-            &[(0, 3.0)],
-        ),
+        (&[(Some(8), 1.0), (Some(20), 2.0), (None, 3.0)], &[(0, 3.0)]),
         // Offset 0 after a run-start value.
         (&[(None, 1.0), (Some(0), 2.0)], &[(0, 2.0)]),
     ];

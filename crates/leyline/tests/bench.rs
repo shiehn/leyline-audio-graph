@@ -527,7 +527,13 @@ fn audio_param_queue() {
             "{call:<20} | no queue           | excess p50 {base50:>8.2} µs, p99 {base99:>8.2} µs \
              | publish p50 {publish50:>8.1} µs"
         );
-        for (queued, in_run) in [(0, false), (16, false), (16, true), (256, false), (256, true)] {
+        for (queued, in_run) in [
+            (0, false),
+            (16, false),
+            (16, true),
+            (256, false),
+            (256, true),
+        ] {
             let case = ParamCase {
                 capacity: 256,
                 queued,
@@ -539,7 +545,11 @@ fn audio_param_queue() {
             println!(
                 "{call:<20} | {queued:>3} {} | excess p50 {p50:>8.2} µs, p99 {p99:>8.2} µs \
                  | each: applied {:>6.3} µs, queued {:>6.3} µs",
-                if in_run { "in-run values " } else { "run-start     " },
+                if in_run {
+                    "in-run values "
+                } else {
+                    "run-start     "
+                },
                 (p50 - base50) / each,
                 queue50 / each,
             );
