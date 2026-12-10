@@ -103,8 +103,8 @@ fn runs_follow_description_order() {
         let seen: Vec<f64> = runs.take().iter().map(|w| f64::from_bits(w[3])).collect();
         assert_eq!(seen, want, "{order:?}");
     }
-    for ch in 0..2 {
-        assert_bits(&outs[0][ch], &outs[1][ch], "the same audio either way");
+    for (a, b) in outs[0].iter().zip(&outs[1]).take(2) {
+        assert_bits(a, b, "the same audio either way");
     }
 }
 
