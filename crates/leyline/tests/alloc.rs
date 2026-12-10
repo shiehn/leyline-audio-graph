@@ -14,6 +14,18 @@
 //!   attached and detached by request, removed connections, retractions,
 //!   resets and seeks.
 //!
+//! **Version 0.3 paths**, in the last two sessions:
+//! - gate decisions, transitions to suspended, suspended runs with boundary
+//!   buffers, boundary lines and application connections;
+//! - resumes with collapsed parameter changes, store events and ring events
+//!   dropped, `Suspended` resets, and catch-up of in-connections;
+//! - membership wakes, and a member replaced while asleep;
+//! - the `FromRunStart` peek, and decisions on a `gate_period` grid;
+//! - a growth wait and a deferred retap under `TapCrossing::AtAdoption`;
+//! - fill crossfades, with and without a fade-in;
+//! - prefill writes;
+//! - `WriteZero` turns of a waiting connection.
+//!
 //! **Locks** cannot be counted portably. The crate denies the lock types and
 //! waiting functions through `clippy.toml`. On Linux CI, the ignored test at
 //! the end runs under `strace` to show that the audio thread makes no system
@@ -26,9 +38,11 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use common::{EvNode, Log, TestNode, config, ev_config, id};
+use common::{EvNode, Log, TestNode, align_switch, config, ev_config, id, quiet};
 use leyline::{
-    Audio, Change, CompileError, Control, Description, Io, Node, Processed, Retract, Time, When,
+    Align, Audio, BusyRetap, Change, CompileError, Config, Control, Description,
+    EventConnectOptions, FreshLine, GroupId, Io, Node, ParamVisibility, Processed, Retract,
+    SilentTurn, TapCrossing, Time, When,
 };
 
 // ===== the counting allocator =====
@@ -529,4 +543,383 @@ fn audio_thread_makes_no_system_calls() {
     assert_no_audio_heap_traffic();
     control.shutdown().expect("the audio thread has stopped");
     drop(audio);
+}
+
+// ===== the new audio paths of version 0.3 =====
+
+const GROUP: GroupId = GroupId(1);
+const GATE: u128 = 10;
+/// Call lengths around `max_block` (64): shorter, longer and of one frame.
+const NEW_SIZES: [usize; 6] = [64, 100, 17, 128, 1, 200];
+
+/// Renders `n` calls, with lengths from `sizes` in turn, then collects.
+fn run_calls<N: Node>(
+    control: &mut Control<N>,
+    audio: &mut Audio<N>,
+    buffers: &mut Buffers,
+    k: &mut usize,
+    sizes: &[usize],
+    n: usize,
+) {
+    for _ in 0..n {
+        buffers.call(audio, sizes[*k % sizes.len()]);
+        *k += 1;
+    }
+    control.collect();
+}
+
+/// The group session's description.
+///
+/// - Gate `10`, closed by default (parameter 0 is 0).
+/// - Members of group `GROUP` from `members`: ramp `1`, delay `2`
+///   (10 frames, compatibility `c_compat`), gain `3`, with `1 -> 2 -> 3`
+///   and `1 -> 3` through a line read only inside; `3 ->` output 0 is a
+///   member's application connection.
+/// - Outside: delay `4` reads `1`, and gain `5` reads `4` and `1` through a
+///   line that is shared with the outside; `5 ->` output 1.
+/// - Constant `6 ->` output 1, which joins the group when listed.
+fn group_stage(members: &[u128], c_compat: u32) -> Description<TestNode> {
+    let (a, c, b, x, o, j) = (id(1), id(2), id(3), id(4), id(5), id(6));
+    let mut d = Description::new();
+    d.add(id(GATE), TestNode::gate(0.0))
+        .add(a, TestNode::ramp())
+        .add(c, TestNode::delay(10).with_compat(c_compat))
+        .add(b, TestNode::gain(1))
+        .add(x, TestNode::delay(10))
+        .add(o, TestNode::gain(1))
+        .add(j, TestNode::dc(0.25, 1))
+        .connect(a.port(0), c.port(0))
+        .connect(c.port(0), b.port(0))
+        .connect(a.port(0), b.port(0))
+        .connect_output(b.port(0), 0)
+        .connect(a.port(0), x.port(0))
+        .connect(x.port(0), o.port(0))
+        .connect(a.port(0), o.port(0))
+        .connect_output(o.port(0), 1)
+        .connect_output(j.port(0), 1)
+        .group(GROUP, id(GATE), members.iter().map(|&n| id(n)));
+    d
+}
+
+/// Decisions, suspension, suspended runs with every kind of boundary, a
+/// member replaced while asleep (released at once), membership wakes,
+/// collapsed parameter changes and resumes by decision.
+fn audio_groups(cfg: Config) {
+    let (mut control, mut audio) = leyline::new::<TestNode>(cfg).expect("a valid config");
+    let mut buffers = Buffers::new();
+    let mut k = 0;
+    let sizes = &NEW_SIZES;
+    let gain = id(3);
+
+    // The new group runs to the first decision, then the closed gate
+    // suspends it.
+    control
+        .publish(group_stage(&[1, 2, 3], 0), When::Asap)
+        .expect("compiles");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
+
+    // Changes for an asleep member: compacted, then applied at its resume.
+    control
+        .set_param(gain, 0, Change::Step(0.5), Time::Now)
+        .expect("a change");
+    let ramp = Change::Ramp {
+        to: 0.75,
+        frames: 64,
+    };
+    control
+        .set_param(gain, 0, ramp, Time::NowPlus(10))
+        .expect("a change");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
+
+    // The delay is replaced while asleep: its ghost is released at once,
+    // and the changed member set wakes the group.
+    control
+        .publish(group_stage(&[1, 2, 3], 1), When::Asap)
+        .expect("compiles");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
+
+    // Node 6 joins the suspended group: another wake.
+    control
+        .publish(group_stage(&[1, 2, 3, 6], 1), When::Asap)
+        .expect("compiles");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
+
+    // The gate opens, then closes again: a resume and a suspension by
+    // decision.
+    control
+        .set_param(id(GATE), 0, Change::Step(1.0), Time::Now)
+        .expect("a change");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
+    control
+        .set_param(id(GATE), 0, Change::Step(0.0), Time::Now)
+        .expect("a change");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
+
+    let s = control.status();
+    assert!(s.suspended_runs > 0, "the group was suspended");
+    assert!(s.group_wakes >= 1, "a plan woke the group");
+    assert!(
+        s.delivery.params_applied_suspended >= 1,
+        "changes were applied at a resume"
+    );
+    assert_eq!(s.return_overflow, 0);
+    assert_eq!(s.queue_full + s.room_full, 0);
+    control.shutdown().expect("no callback is running");
+}
+
+/// The event group session's description.
+///
+/// - Gate `10`, closed by default.
+/// - Member `4`: a sink with audio from source `1` (latency 10), whose one
+///   event input is fed by relay `2` (unaligned, undelayed), relay `3`
+///   (aligned, tap 10, through a ring) and control.
+/// - Sink `5`, fed by control, joins the group with `extra`.
+fn ev_group_stage(log: &Arc<Log>, extra: bool) -> Description<EvNode> {
+    let (src, r1, r2, m, m2) = (id(1), id(2), id(3), id(4), id(5));
+    let mut d = Description::new();
+    d.add(id(GATE), EvNode::gate(None))
+        .add(src, EvNode::src(10))
+        .add(r1, EvNode::relay())
+        .add(r2, EvNode::relay())
+        .add(m, EvNode::sink(log).with_audio_in().with_params(1))
+        .add(m2, EvNode::sink(log))
+        .connect(src.port(0), m.port(0))
+        .connect_sends(r1.port(0))
+        .connect_sends(r2.port(0))
+        .connect_events_with(
+            r1.port(0),
+            m.port(0),
+            EventConnectOptions::new().with_align(Align::Unaligned),
+        )
+        .connect_events(r2.port(0), m.port(0))
+        .connect_sends(m.port(0))
+        .connect_sends(m2.port(0))
+        .connect_output(m.port(0), 0)
+        .connect_output(m2.port(0), 1);
+    let members: &[u128] = if extra { &[4, 5] } else { &[4] };
+    d.group(GROUP, id(GATE), members.iter().map(|&n| id(n)));
+    d
+}
+
+/// Store, ring and undelayed events into asleep members (dropped and
+/// counted), `Suspended` resets, parameter compaction, membership wakes and
+/// resumes by decision.
+fn event_groups(period: Option<u32>, visibility: ParamVisibility) {
+    let log = Log::new(1 << 14);
+    let mut cfg = ev_config(64);
+    cfg.fade_frames = 32;
+    cfg.gate_period = period;
+    cfg.param_visibility = visibility;
+    let (mut control, mut audio) = leyline::new::<EvNode>(cfg).expect("a valid config");
+    let mut buffers = Buffers::new();
+    let mut k = 0;
+    let sizes = &NEW_SIZES;
+    let (r1, r2, m, m2) = (id(2), id(3), id(4), id(5));
+    for (i, &extra) in [false, true, false, true].iter().enumerate() {
+        control
+            .publish(ev_group_stage(&log, extra), When::Asap)
+            .expect("compiles");
+        for round in 0..3_u32 {
+            let now = control.status().frame;
+            let c = 10 * i as u32 + round;
+            control.send(r1, 0, c, Time::Now).expect("a send");
+            control
+                .send(r2, 0, 100 + c, Time::NowPlus(5))
+                .expect("a send");
+            control
+                .send(m, 0, 200 + c, Time::Processing(now + 50))
+                .expect("a send");
+            control
+                .send(m2, 0, 300 + c, Time::Processing(now + 20))
+                .expect("a send");
+            control
+                .set_param(m, 0, Change::Step(f64::from(c)), Time::Processing(now + 30))
+                .expect("a change");
+            let open = if round == 1 { 1.0 } else { 0.0 };
+            control
+                .set_param(id(GATE), 0, Change::Step(open), Time::Now)
+                .expect("a change");
+            run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 3);
+            let _ = log.take();
+        }
+    }
+    let s = control.status();
+    assert!(
+        s.delivery.events_dropped_suspended > 0,
+        "events reached asleep members"
+    );
+    assert!(s.delivery.resets > 0, "members resumed with a reset");
+    assert_eq!(s.return_overflow, 0);
+    assert_eq!(s.queue_full + s.room_full, 0);
+    control.shutdown().expect("no callback is running");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri")]
+fn group_paths_never_allocate_or_free() {
+    // Decisions at every run start, the FromRunStart peek and WriteZero
+    // turns.
+    let mut first = config(64);
+    first.fade_frames = 32;
+    first.param_visibility = ParamVisibility::FromRunStart;
+    first.silent_turn = SilentTurn::WriteZero;
+    audio_groups(first);
+    event_groups(None, ParamVisibility::FromRunStart);
+
+    // Decisions on a grid, with runs cut on it.
+    let mut second = config(64);
+    second.fade_frames = 32;
+    second.gate_period = Some(48);
+    audio_groups(second);
+    event_groups(Some(48), ParamVisibility::AfterRun);
+
+    assert_no_audio_heap_traffic();
+}
+
+/// Ramp `1` into delay `2` (`d` frames), to output 1, both quiet. With
+/// `out0`, the ramp also goes to output 0 with the default fade, at tap `d`.
+fn tri(d: u32, out0: bool) -> Description<TestNode> {
+    let (a, dl) = (id(1), id(2));
+    let mut desc = Description::new();
+    desc.add(a, TestNode::ramp())
+        .add(dl, TestNode::delay(d))
+        .connect_with(a.port(0), dl.port(0), quiet())
+        .connect_output_with(dl.port(0), 1, quiet());
+    if out0 {
+        desc.connect_output(a.port(0), 0);
+    }
+    desc
+}
+
+/// A deferred retap and growth waits under `TapCrossing::AtAdoption`.
+fn growth_and_deferral() {
+    let mut cfg = config(64);
+    cfg.fade_frames = 128;
+    cfg.max_delay_frames = 1_024;
+    cfg.tap_crossing = TapCrossing::AtAdoption;
+    cfg.busy_retap = BusyRetap::Defer;
+    let (mut control, mut audio) = leyline::new::<TestNode>(cfg).expect("a valid config");
+    let mut buffers = Buffers::new();
+    let mut k = 0;
+    let sizes = &[64_usize];
+    control.publish(tri(10, false), When::Asap).expect("compiles");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 2);
+    // A fresh connection fading in over 128 frames ...
+    control.publish(tri(10, true), When::Asap).expect("compiles");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 1);
+    // ... is retapped half way through: deferred to the fade's end.
+    control.publish(tri(5, true), When::Asap).expect("compiles");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
+    // The line grows from a ring of 128 frames to one of 512: two blocks,
+    // so the Asap adoption waits.
+    let info = control.publish(tri(300, true), When::Asap).expect("compiles");
+    assert!(info.grown_lines >= 1, "the line grows");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 8);
+    // Back down, without growth.
+    control.publish(tri(10, true), When::Asap).expect("compiles");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
+    let s = control.status();
+    assert!(s.retaps_deferred >= 1, "a retap was deferred");
+    assert!(s.adoptions_waited_for_growth >= 1, "an adoption waited");
+    assert_eq!(s.return_overflow, 0);
+    control.shutdown().expect("no callback is running");
+}
+
+/// Fill crossfades: a fresh connection with a fade-in, then a retap from 0.
+fn fill_crossfades() {
+    let mut cfg = config(64);
+    cfg.fade_frames = 32;
+    cfg.fresh_line = FreshLine::DirectUntilFilled;
+    let (mut control, mut audio) = leyline::new::<TestNode>(cfg).expect("a valid config");
+    let mut buffers = Buffers::new();
+    let mut k = 0;
+    let sizes = &NEW_SIZES;
+    control.publish(tri(10, true), When::Asap).expect("compiles");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 4);
+    control
+        .publish(align_switch(false), When::Asap)
+        .expect("compiles");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 4);
+    control
+        .publish(align_switch(true), When::Asap)
+        .expect("compiles");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 4);
+    let s = control.status();
+    assert!(s.fill_crossfades >= 1, "a fill crossfade ran");
+    assert_eq!(s.return_overflow, 0);
+    control.shutdown().expect("no callback is running");
+}
+
+/// Prefill writes from the take to the adoption.
+fn prefill() {
+    let mut cfg = config(64);
+    cfg.fade_frames = 32;
+    cfg.fresh_line = FreshLine::Prefill;
+    let (mut control, mut audio) = leyline::new::<TestNode>(cfg).expect("a valid config");
+    let mut buffers = Buffers::new();
+    let mut k = 0;
+    let sizes = &NEW_SIZES;
+    control
+        .publish(align_switch(false), When::Asap)
+        .expect("compiles");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 2);
+    let at = control.status().frame + 200;
+    let info = control
+        .publish(align_switch(true), When::AtFrame(at))
+        .expect("compiles");
+    assert_eq!(info.prefilled_lines, 1, "the fresh line is prefilled");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 8);
+    assert_eq!(control.status().return_overflow, 0);
+    control.shutdown().expect("no callback is running");
+}
+
+/// As `silent_turn::waiting`: constant `-0.0` into a 1,000-frame delay read
+/// by a gain; with `fresh`, the constant also feeds that gain first, at
+/// tap 1,000, on a line that must grow, so the connection waits.
+fn waiting(fresh: bool) -> Description<TestNode> {
+    let (z, x, b, y, w) = (id(1), id(2), id(3), id(4), id(5));
+    let mut d = Description::new();
+    d.add(z, TestNode::dc(-0.0, 1))
+        .add(x, TestNode::delay(1_000))
+        .add(b, TestNode::gain(1))
+        .add(y, TestNode::delay(10))
+        .add(w, TestNode::gain(1))
+        .connect_with(z.port(0), x.port(0), quiet());
+    if fresh {
+        d.connect_with(z.port(0), b.port(0), quiet());
+    }
+    d.connect_with(x.port(0), b.port(0), quiet())
+        .connect_output_with(b.port(0), 0, quiet())
+        .connect_with(z.port(0), y.port(0), quiet())
+        .connect_with(y.port(0), w.port(0), quiet())
+        .connect_with(z.port(0), w.port(0), quiet())
+        .connect_output_with(w.port(0), 1, quiet());
+    d
+}
+
+/// `WriteZero` turns of a connection that waits for its line to grow.
+fn write_zero_turns() {
+    let mut cfg = config(64);
+    cfg.silent_turn = SilentTurn::WriteZero;
+    let (mut control, mut audio) = leyline::new::<TestNode>(cfg).expect("a valid config");
+    let mut buffers = Buffers::new();
+    let mut k = 0;
+    let sizes = &[64_usize];
+    control.publish(waiting(false), When::Asap).expect("compiles");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 16);
+    let info = control.publish(waiting(true), When::Asap).expect("compiles");
+    assert!(info.grown_lines >= 1, "the connection waits for growth");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
+    assert_eq!(control.status().return_overflow, 0);
+    control.shutdown().expect("no callback is running");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri")]
+fn delay_line_paths_never_allocate_or_free() {
+    growth_and_deferral();
+    fill_crossfades();
+    prefill();
+    write_zero_turns();
+    assert_no_audio_heap_traffic();
 }

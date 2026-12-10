@@ -2,6 +2,96 @@
 
 Both crates of this workspace, `leyline` and `leyline-notes`, share one version.
 
+## 0.3.0
+
+Unaligned connections, suspendable groups, and a set of smaller options. Every option defaults to version 0.2's
+behaviour, and the default path is bit-identical: an application that compiled against 0.2.0 compiles unchanged and
+renders the same samples.
+
+### Added
+
+- **Connections outside delay compensation.**
+  - `Align` (`Inherit`, `Aligned`, `Unaligned`), set per connection with `ConnectOptions::with_align` and
+    `EventConnectOptions::with_align`.
+  - `Description::connect_events_with` and `Description::add_with`, with `NodeOptions::align_inputs`.
+  - An unaligned connection is never delayed and does not raise its destination's arrival time. Unaligned
+    connections to application outputs are allowed: tap 0, not counted in the total latency.
+  - A node that reaches an output only through unaligned connections takes the largest lead among its paths.
+- **Suspendable groups.**
+  - `Description::group` and `group_count`, with `GroupId`.
+  - The provided methods `Node::gate` and `Node::resume`, and the types `GateContext` and `Resume`.
+  - `ResetCause::Suspended`.
+  - `Control::group_stats` and `GroupStats`.
+  - `Config::max_groups`, `max_group_members` and `gate_period`.
+  - While a group is suspended, its members are not processed, their outputs read as silence outside, parameter
+    changes are collapsed and applied at resume, and events are dropped, counted and replaced by one reset per fed
+    input. A plan that changes a group's member set runs the group from its adoption frame.
+- **Taps that cross at the adoption frame.** `Config::tap_crossing` (`TapCrossing::{Settle, AtAdoption}`) and
+  `Config::busy_retap` (`BusyRetap::{Defer, Refuse}`). Under `AtAdoption`, growth runs ahead from the take, and a
+  retap that reaches a fading connection is deferred to the exact frame its fade ends.
+- **The adoption frame.** `Process::adopted_at` and `GateContext::adopted_at` give the frame the running plan actually
+  took over.
+- **Description order.** `Config::run_order` (`RunOrder::{Levels, Description}`).
+- **Fades.**
+  - `Config::fade_first_plan`, and the provided method `Node::fade_on_replace`.
+  - `Config::fade_placement` (`FadePlacement::{AtRead, AtSource}`): under `AtSource` a fade travels with the signal
+    through the delay.
+- **Fresh delay lines.** `Config::fresh_line` (`FreshLine::{Silence, Prefill, DirectUntilFilled,
+  DirectUnlessFadingIn}`) chooses what a connection reads when its tap grows on a line without enough history.
+- **Parameter visibility.** `Config::param_visibility` (`ParamVisibility::{AfterRun, FromRunStart}`).
+- **Silent turns.** `Config::silent_turn` (`SilentTurn::{Skip, WriteZero}`). The rule for the first contribution to
+  a summed input is now stated in the docs of `ConnectOptions` and `SilentTurn`. In particular, a fresh delayed
+  connection under `FreshLine::Silence` that reads its zeroed line is sounding, and is copied as `+0.0`.
+- **Counters.**
+  - `Status` gains `suspended_runs`, `frames_skipped`, `group_wakes`, `adoptions_waited_for_growth`,
+    `retaps_deferred`, `fill_crossfades` and `prefill_short`.
+  - `DeliveryStats` gains `events_dropped_suspended` and `params_applied_suspended`.
+  - `PlanInfo` gains `groups`, `unaligned_connections` and `prefilled_lines`.
+- **Errors.** `CompileError` gains `DuplicateGroup`, `NodeInTwoGroups`, `GateInGroup`, `GroupNotConvex`,
+  `GroupNotContiguous`, `TooManyGroups`, `TooManyGroupMembers`, `GroupSlotsBusy`, `OutOfOrder`, `GrowthTooSlow` and
+  `RetapWhileFading`.
+- **Tests.**
+  - New integration tests: `tests/groups.rs`, `tap_crossing.rs`, `adoption.rs`, `fresh_line.rs`, `fades.rs`,
+    `summation.rs`, `silent_turn.rs`, `align.rs` and `order.rs`.
+  - Visibility tests in `tests/params.rs`.
+  - `tests/reference.rs` gains three models: alignment, groups (audio) and groups (events). The two group models
+    run with `gate_period` both unset and set.
+  - `tests/alloc.rs` gains two sessions over every new audio path.
+  - New loom models: `group_slot_reuse`, `asleep_ghost_release`, `growth_from_scheduled_retired` and
+    `prefill_scheduled_retired`.
+- **Mutants.**
+  - Every new mutant is listed in `check-cfg` and in `scripts/mutants.sh`.
+  - The behaviour section can now also name unit tests of the library as catchers, written `lib::PATH`.
+
+### Changed
+
+- The crate docs state the new conditions for offline-equals-live:
+  - with groups and `gate_period: None`, the same sequence of call lengths;
+  - under `TapCrossing::AtAdoption`, no adoption counted late;
+  - under `FreshLine::Prefill`, no prefill counted short.
+- `Process::param` documents both visibility modes, and states that a node reading only `param()` depends on how
+  runs are cut in both modes.
+- The docs of `Io` and `Description::connect_output` state that a lone `-0.0` reaching an application output
+  becomes `+0.0`.
+- `Config::return_capacity` is unchanged. Groups push no report of their own.
+- The test helper `common::Log` decodes `ResetCause::Suspended`, where it used to panic on any cause it did not
+  know. No existing test was changed in what it checks.
+
+### Kept
+
+- The audio thread never allocates, frees, locks, waits or makes a system call. Every new path walks tables sized at
+  creation.
+- The hand-over files (`mailbox`, `ring`, `owner`, `sync`) are unchanged. The one protocol change is that the runner
+  acts on a scheduled plan, for growth under `AtAdoption` and for prefill. It is covered by the existing access
+  rules and by the new loom models.
+- `leyline` gains no dependency.
+
+### Migrating from 0.2
+
+Nothing is required.
+- A `match` on `ResetCause` or `CompileError` already needs a wildcard arm, because both are `#[non_exhaustive]`.
+- New `Config` fields take their defaults from `Config::new`.
+
 ## 0.2.0
 
 Version 2: event ports and timed delivery. It breaks the version 1 interface. "Migrating from version 1" below lists

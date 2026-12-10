@@ -23,10 +23,22 @@ use crate::node::Node;
 /// - the same parameter changes are sent before the same calls;
 /// - the sequence of call lengths is the same, unless your nodes do not
 ///   depend on it;
+/// - with groups and [`Config::gate_period`] `None`, the sequence of call
+///   lengths is the same, whatever your nodes do: suspension spans follow
+///   run starts;
+/// - under [`TapCrossing::AtAdoption`](crate::TapCrossing::AtAdoption), no
+///   adoption is counted late (`Status::late_adoptions` unchanged over the
+///   render);
+/// - under [`FreshLine::Prefill`](crate::FreshLine::Prefill), no prefill is
+///   counted short (`Status::prefill_short` unchanged);
 /// - the build and the machine are the same;
 /// - **the floating-point environment is the same.** If your device thread
 ///   flushes denormals to zero, set the same mode on the thread that renders
 ///   offline. This crate does not change it.
+///
+/// Deferred retaps, fill crossfades, `ParamVisibility::FromRunStart`,
+/// `FadePlacement::AtSource` and `gate_period: Some(p)` add no condition:
+/// each depends only on frames.
 pub struct Offline<N: Node> {
     /// The control half: publish, set parameters, collect.
     pub control: Control<N>,

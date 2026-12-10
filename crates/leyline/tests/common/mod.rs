@@ -1,9 +1,14 @@
 //! Shared helpers for the integration tests:
-//! - a node type that covers every audio feature the engine has;
-//! - an event-port node that logs what it sees without allocating;
-//! - counters for checking state survival;
+//! - a node type that covers every audio feature the engine has, including
+//!   gates (scripted or parameter-driven), resume recording and a node that
+//!   shows the bit pattern of its input;
+//! - an event-port node that logs what it sees without allocating, and can
+//!   also gate a group;
+//! - counters and allocation-free recorders for checking what nodes did;
 //! - render helpers that work the same for `Audio`, `Offline` and
-//!   `Stopped`.
+//!   `Stopped`;
+//! - the fade gains of the read model, computed as the engine computes its
+//!   tables, and small builders shared by several files.
 
 #![allow(
     dead_code,
@@ -14,8 +19,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use leyline::{
-    Audio, Change, Config, Description, Env, EventIn, EventPorts, Incoming, Io, Node, NodeId,
-    Offline, ParamEvent, ParamIndex, ParamValue, Ports, Process, Processed, ResetCause, Stopped,
+    Align, Audio, Change, Config, ConnectOptions, Description, Env, EventIn, EventPorts,
+    GateContext, Incoming, Io, Node, NodeId, Offline, ParamEvent, ParamIndex, ParamValue, Ports,
+    Process, Processed, ResetCause, Resume, Stopped,
 };
 
 /// Shorthand for a node identity.
@@ -50,6 +56,8 @@ pub struct Probe {
     runs: AtomicUsize,
     state_addr: AtomicUsize,
     last_frame: AtomicU64,
+    resumes: AtomicUsize,
+    silent_calls: AtomicUsize,
 }
 
 impl Probe {
@@ -90,6 +98,87 @@ impl Probe {
     pub fn last_frame(&self) -> u64 {
         self.last_frame.load(Ordering::SeqCst)
     }
+
+    /// Calls to `Node::resume`.
+    #[must_use]
+    pub fn resumes(&self) -> usize {
+        self.resumes.load(Ordering::SeqCst)
+    }
+
+    /// Calls to `Node::is_silent`.
+    #[must_use]
+    pub fn silent_calls(&self) -> usize {
+        self.silent_calls.load(Ordering::SeqCst)
+    }
+}
+
+/// An allocation-free recorder of four-word entries, written on the audio
+/// thread and read by the test.
+#[derive(Debug)]
+pub struct Rec {
+    entries: Box<[[AtomicU64; 4]]>,
+    len: AtomicUsize,
+}
+
+impl Rec {
+    /// A recorder with room for `capacity` entries.
+    #[must_use]
+    pub fn new(capacity: usize) -> Arc<Rec> {
+        Arc::new(Rec {
+            entries: (0..capacity)
+                .map(|_| core::array::from_fn(|_| AtomicU64::new(0)))
+                .collect(),
+            len: AtomicUsize::new(0),
+        })
+    }
+
+    /// Records one entry. Entries beyond the room are counted, not stored.
+    pub fn push(&self, words: [u64; 4]) {
+        let i = self.len.fetch_add(1, Ordering::SeqCst);
+        if let Some(e) = self.entries.get(i) {
+            for (a, w) in e.iter().zip(words) {
+                a.store(w, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Everything recorded since the last call, in order.
+    ///
+    /// # Panics
+    ///
+    /// If more entries were recorded than the recorder holds.
+    pub fn take(&self) -> Vec<[u64; 4]> {
+        let n = self.len.swap(0, Ordering::SeqCst);
+        assert!(n <= self.entries.len(), "the recorder overflowed: {n} entries");
+        self.entries[..n]
+            .iter()
+            .map(|e| core::array::from_fn(|k| e[k].load(Ordering::SeqCst)))
+            .collect()
+    }
+}
+
+/// A gate's decision table: `(frame, run)`, sorted by frame. The decision
+/// at frame `D` is the entry with the largest frame not above `D`, and
+/// "run" before the first entry.
+pub type Script = &'static [(u64, bool)];
+
+/// The value a gate records as `suspended_for` while its group runs.
+pub const NOT_SUSPENDED: u64 = u64::MAX;
+
+/// The decision of a scripted table at frame `d`.
+#[must_use]
+pub fn lookup(script: &[(u64, bool)], d: u64) -> bool {
+    script.iter().rev().find(|e| e.0 <= d).is_none_or(|e| e.1)
+}
+
+/// How the test gates decide: by `script` at the decision frame, or, with
+/// no script, by parameter 0 (run at 0.5 and above).
+#[must_use]
+pub fn decide(script: Option<Script>, cx: &GateContext<'_>) -> bool {
+    match script {
+        Some(s) => lookup(s, cx.frame()),
+        None => cx.param(0) >= 0.5,
+    }
 }
 
 /// What a [`TestNode`] does.
@@ -118,11 +207,22 @@ pub enum Kind {
     },
     /// A source that writes silence and says it is silent.
     Silent,
+    /// A gate: writes silence, and decides its groups by `script`, or by
+    /// parameter 0 (default `open`) without one.
+    Gate {
+        /// The default of parameter 0.
+        open: f64,
+        /// The decision table, if any.
+        script: Option<Script>,
+    },
+    /// Writes the bit pattern of each input sample as a value:
+    /// `+0.0` becomes `0.0` and `-0.0` becomes `2147483648.0`.
+    Bits,
 }
 
 impl Kind {
     fn has_input(&self) -> bool {
-        matches!(self, Kind::Gain | Kind::Delay { .. })
+        matches!(self, Kind::Gain | Kind::Delay { .. } | Kind::Bits)
     }
 }
 
@@ -138,8 +238,17 @@ pub struct TestNode {
     pub compat: u32,
     /// The answer to `fade_on_insert`.
     pub fade: bool,
+    /// The answer to `fade_on_replace`, or `None` for the default.
+    pub replace_fade: Option<bool>,
     /// Where to record what it does, if anywhere.
     pub probe: Option<Arc<Probe>>,
+    /// Records each run: `[frame, frames, adopted_at, param(0) bits]`.
+    pub runs: Option<Arc<Rec>>,
+    /// Records each gate decision:
+    /// `[frame, run, suspended_for or NOT_SUSPENDED, adopted_at]`.
+    pub decisions: Option<Arc<Rec>>,
+    /// Records each resume: `[frames, since, 0, 0]`.
+    pub resumes: Option<Arc<Rec>>,
     ins: Vec<u16>,
     outs: Vec<u16>,
 }
@@ -158,7 +267,11 @@ impl TestNode {
             channels,
             compat: 0,
             fade: true,
+            replace_fade: None,
             probe: None,
+            runs: None,
+            decisions: None,
+            resumes: None,
             ins,
             outs: vec![channels],
         }
@@ -200,6 +313,31 @@ impl TestNode {
         Self::new(Kind::Silent, 1)
     }
 
+    /// A gate driven by parameter 0, whose default is `open`: it runs its
+    /// groups while the parameter is at least 0.5.
+    #[must_use]
+    pub fn gate(open: f64) -> Self {
+        Self::new(Kind::Gate { open, script: None }, 1)
+    }
+
+    /// A gate driven by a decision table.
+    #[must_use]
+    pub fn gate_script(script: Script) -> Self {
+        Self::new(
+            Kind::Gate {
+                open: 1.0,
+                script: Some(script),
+            },
+            1,
+        )
+    }
+
+    /// A mono node that writes the bit pattern of its input as a value.
+    #[must_use]
+    pub fn bits() -> Self {
+        Self::new(Kind::Bits, 1)
+    }
+
     /// Sets the compatibility tag. A different tag forces a fresh state.
     #[must_use]
     pub fn with_compat(mut self, compat: u32) -> Self {
@@ -218,6 +356,34 @@ impl TestNode {
     #[must_use]
     pub fn without_insert_fade(mut self) -> Self {
         self.fade = false;
+        self
+    }
+
+    /// Sets the answer to `fade_on_replace`.
+    #[must_use]
+    pub fn with_replace_fade(mut self, fade: bool) -> Self {
+        self.replace_fade = Some(fade);
+        self
+    }
+
+    /// Records each run into `rec`.
+    #[must_use]
+    pub fn with_runs(mut self, rec: &Arc<Rec>) -> Self {
+        self.runs = Some(rec.clone());
+        self
+    }
+
+    /// Records each gate decision into `rec`.
+    #[must_use]
+    pub fn with_decisions(mut self, rec: &Arc<Rec>) -> Self {
+        self.decisions = Some(rec.clone());
+        self
+    }
+
+    /// Records each resume into `rec`.
+    #[must_use]
+    pub fn with_resumes(mut self, rec: &Arc<Rec>) -> Self {
+        self.resumes = Some(rec.clone());
         self
     }
 
@@ -281,7 +447,7 @@ impl Node for TestNode {
 
     fn param_count(&self) -> u16 {
         match self.kind {
-            Kind::Dc { .. } | Kind::Gain => 1,
+            Kind::Dc { .. } | Kind::Gain | Kind::Gate { .. } => 1,
             _ => 0,
         }
     }
@@ -289,6 +455,7 @@ impl Node for TestNode {
     fn param_default(&self, _index: ParamIndex) -> f64 {
         match self.kind {
             Kind::Dc { level } => level,
+            Kind::Gate { open, .. } => open,
             _ => 1.0,
         }
     }
@@ -299,6 +466,10 @@ impl Node for TestNode {
 
     fn fade_on_insert(&self) -> bool {
         self.fade
+    }
+
+    fn fade_on_replace(&self) -> bool {
+        self.replace_fade.unwrap_or(self.fade)
     }
 
     fn make_state(&self, _env: &Env) -> TestState {
@@ -328,6 +499,9 @@ impl Node for TestNode {
                 Ordering::SeqCst,
             );
             p.last_frame.store(frame, Ordering::SeqCst);
+        }
+        if let Some(r) = &self.runs {
+            r.push([frame, n as u64, cx.adopted_at(), cx.param(0).to_bits()]);
         }
         let mut events = [ParamEvent {
             frame: 0,
@@ -410,17 +584,57 @@ impl Node for TestNode {
                     state.pos = (state.pos + n) % len;
                 }
             }
-            Kind::Silent => {
+            Kind::Silent | Kind::Gate { .. } => {
                 let mut outputs = cx.outputs();
                 for mut port in outputs.iter_mut() {
                     port.fill(0.0);
+                }
+            }
+            Kind::Bits => {
+                let (inputs, mut outputs) = cx.split();
+                let input = inputs.port(0);
+                let mut out = outputs.port(0);
+                for c in 0..out.channels() {
+                    let src = input.channel(c);
+                    for (d, s) in out.channel(c).iter_mut().zip(src) {
+                        *d = s.to_bits() as f32;
+                    }
                 }
             }
         }
     }
 
     fn is_silent(&self, _state: &TestState) -> bool {
+        if let Some(p) = &self.probe {
+            p.silent_calls.fetch_add(1, Ordering::SeqCst);
+        }
         matches!(self.kind, Kind::Silent)
+    }
+
+    fn gate(&self, _state: &TestState, cx: &GateContext<'_>) -> bool {
+        let script = match self.kind {
+            Kind::Gate { script, .. } => script,
+            _ => None,
+        };
+        let open = decide(script, cx);
+        if let Some(r) = &self.decisions {
+            r.push([
+                cx.frame(),
+                u64::from(open),
+                cx.suspended_for().unwrap_or(NOT_SUSPENDED),
+                cx.adopted_at(),
+            ]);
+        }
+        open
+    }
+
+    fn resume(&self, _state: &mut TestState, resume: Resume) {
+        if let Some(p) = &self.probe {
+            p.resumes.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(r) = &self.resumes {
+            r.push([resume.frames, resume.since, 0, 0]);
+        }
     }
 }
 
@@ -562,7 +776,8 @@ impl Log {
                     ResetCause::FeedChanged => 0,
                     ResetCause::Leaving => 1,
                     ResetCause::Seek => 2,
-                    _ => 3,
+                    ResetCause::Suspended => 3,
+                    _ => 4,
                 },
             ),
         };
@@ -631,6 +846,7 @@ fn decode(words: [u64; 3]) -> Item {
             0 => ResetCause::FeedChanged,
             1 => ResetCause::Leaving,
             2 => ResetCause::Seek,
+            3 => ResetCause::Suspended,
             _ => panic!("an unknown reset cause"),
         }),
         _ => What::Param {
@@ -661,6 +877,8 @@ const NO_PORTS: &[u16] = &[];
 /// - Otherwise, with an event output, it forwards every event of input 0,
 ///   `copies` times at the same frame (codes `v * 10 + k` when `copies > 1`).
 /// - It writes silence on its audio outputs.
+/// - As a gate ([`EvNode::gate`]) it decides its groups by a decision table
+///   or by parameter 0.
 #[derive(Clone)]
 pub struct EvNode {
     latency: u32,
@@ -672,6 +890,10 @@ pub struct EvNode {
     copies: u32,
     script: Option<&'static [(u32, Ev)]>,
     log: Option<Arc<Log>>,
+    is_gate: bool,
+    gate_script: Option<Script>,
+    runs: Option<Arc<Rec>>,
+    resumes: Option<Arc<Rec>>,
 }
 
 /// The state of an [`EvNode`].
@@ -691,6 +913,10 @@ impl EvNode {
             copies: 1,
             script: None,
             log: None,
+            is_gate: false,
+            gate_script: None,
+            runs: None,
+            resumes: None,
         }
     }
 
@@ -741,6 +967,18 @@ impl EvNode {
         EvNode {
             events: EventPorts::new(0, 1),
             script: Some(script),
+            ..Self::base()
+        }
+    }
+
+    /// A gate without ports: by `script`, or, with `None`, by parameter 0
+    /// (one parameter, 0 in a fresh state, so the gate starts closed).
+    #[must_use]
+    pub fn gate(script: Option<Script>) -> Self {
+        EvNode {
+            is_gate: true,
+            gate_script: script,
+            params: u16::from(script.is_none()),
             ..Self::base()
         }
     }
@@ -800,6 +1038,21 @@ impl EvNode {
         self.events = EventPorts::new(inputs, outputs);
         self
     }
+
+    /// Records each run into `rec`: `[frame, frames, adopted_at, param(0)
+    /// bits]`.
+    #[must_use]
+    pub fn with_runs(mut self, rec: &Arc<Rec>) -> Self {
+        self.runs = Some(rec.clone());
+        self
+    }
+
+    /// Records each resume into `rec`: `[frames, since, 0, 0]`.
+    #[must_use]
+    pub fn with_resumes(mut self, rec: &Arc<Rec>) -> Self {
+        self.resumes = Some(rec.clone());
+        self
+    }
 }
 
 impl Node for EvNode {
@@ -830,6 +1083,7 @@ impl Node for EvNode {
             && self.audio_in == older.audio_in
             && self.audio_out == older.audio_out
             && self.script.is_some() == older.script.is_some()
+            && self.is_gate == older.is_gate
     }
 
     fn make_state(&self, _env: &Env) -> EvState {
@@ -838,6 +1092,14 @@ impl Node for EvNode {
 
     fn process(&self, state: &mut EvState, cx: &mut Process<'_, Ev>) {
         let base = cx.frame();
+        if let Some(r) = &self.runs {
+            r.push([
+                base,
+                cx.frames() as u64,
+                cx.adopted_at(),
+                cx.param(0).to_bits(),
+            ]);
+        }
         if let Some(log) = &self.log {
             for e in cx.param_events() {
                 log.param(base, e);
@@ -875,6 +1137,20 @@ impl Node for EvNode {
             port.fill(0.0);
         }
         state.ran = true;
+    }
+
+    fn gate(&self, _state: &EvState, cx: &GateContext<'_>) -> bool {
+        if self.is_gate {
+            decide(self.gate_script, cx)
+        } else {
+            true
+        }
+    }
+
+    fn resume(&self, _state: &mut EvState, resume: Resume) {
+        if let Some(r) = &self.resumes {
+            r.push([resume.frames, resume.since, 0, 0]);
+        }
     }
 }
 
@@ -986,6 +1262,19 @@ pub fn render_blocks(
     all
 }
 
+/// Renders one call per entry of `sizes`, with no inputs, and returns each
+/// output channel concatenated.
+pub fn render_calls(r: &mut impl Renderer, sizes: &[usize], outputs: usize) -> Vec<Vec<f32>> {
+    let mut all = vec![Vec::new(); outputs];
+    for &n in sizes {
+        let (_, outs) = render(r, n, &[], outputs);
+        for (a, c) in all.iter_mut().zip(outs) {
+            a.extend(c);
+        }
+    }
+    all
+}
+
 /// Renders `blocks` calls of `block` frames of an event engine.
 pub fn ev_blocks(audio: &mut Audio<EvNode>, block: usize, blocks: usize) {
     let _ = render_blocks(audio, block, blocks, 2);
@@ -996,4 +1285,123 @@ pub fn ev_blocks(audio: &mut Audio<EvNode>, block: usize, blocks: usize) {
 #[must_use]
 pub fn bits(samples: &[f32]) -> Vec<u32> {
     samples.iter().map(|s| s.to_bits()).collect()
+}
+
+/// Asserts that `got` equals `want` bit for bit, naming the first frame
+/// that differs.
+///
+/// # Panics
+///
+/// If the lengths or any bit pattern differ.
+pub fn assert_bits(got: &[f32], want: &[f32], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: length");
+    if let Some(i) = got
+        .iter()
+        .zip(want)
+        .position(|(g, w)| g.to_bits() != w.to_bits())
+    {
+        panic!(
+            "{what}: frame {i} differs: got {} ({:#010x}), want {} ({:#010x})",
+            got[i],
+            got[i].to_bits(),
+            want[i],
+            want[i].to_bits()
+        );
+    }
+}
+
+/// A piecewise-constant signal of `len` frames: from each `(frame, value)`,
+/// sorted by frame, the value holds until the next entry.
+#[must_use]
+pub fn steps(len: usize, at: &[(u64, f32)]) -> Vec<f32> {
+    (0..len as u64)
+        .map(|t| {
+            at.iter()
+                .rev()
+                .find(|e| e.0 <= t)
+                .map_or(0.0, |e| e.1)
+        })
+        .collect()
+}
+
+// ===== the read model's gains =====
+
+/// The fade-in gain at position `i` of a fade of `frames` frames (also the
+/// retap and fill crossfade's rising gain), computed exactly as the engine
+/// computes its table.
+#[must_use]
+pub fn fade_in(i: u64, frames: u64) -> f32 {
+    let x = core::f64::consts::PI * (i as f64 + 0.5) / frames as f64;
+    (0.5 - 0.5 * x.cos()) as f32
+}
+
+/// The fade-out gain at position `i`: the fade-in curve, mirrored.
+#[must_use]
+pub fn fade_out(i: u64, frames: u64) -> f32 {
+    fade_in(frames - 1 - i, frames)
+}
+
+/// The gain of one read: a level gain (`None` for unity) times a cross gain
+/// (`None` for unity), in that order, with no unity gain multiplied in.
+#[must_use]
+pub fn read_gain(level: Option<f32>, cross: Option<f32>) -> Option<f32> {
+    match (level, cross) {
+        (None, None) => None,
+        (Some(l), None) => Some(l),
+        (None, Some(c)) => Some(c),
+        (Some(l), Some(c)) => Some(l * c),
+    }
+}
+
+/// One read's contribution: `gain × x`, or `x` itself at unity.
+#[must_use]
+pub fn read(gain: Option<f32>, x: f32) -> f32 {
+    gain.map_or(x, |g| g * x)
+}
+
+// ===== shared builders =====
+
+/// Connection options without fades.
+#[must_use]
+pub fn quiet() -> ConnectOptions {
+    ConnectOptions::new().with_fade(false)
+}
+
+/// A ramp straight to output 0, and through a delay of `delay` frames to
+/// output 1. Output 0 is compensated by a line on the ramp's port.
+#[must_use]
+pub fn ramp_through(delay: u32) -> Description<TestNode> {
+    let mut d = Description::new();
+    d.add(id(1), TestNode::ramp())
+        .add(id(2), TestNode::delay(delay))
+        .connect(id(1).port(0), id(2).port(0))
+        .connect_output(id(1).port(0), 0)
+        .connect_output(id(2).port(0), 1);
+    d
+}
+
+/// The alignment switch of design §1.1: ramp `1` into delay `2` (10 frames)
+/// and gain `3`; `2 -> 3` first, then `1 -> 3`, aligned (tap 10) or
+/// unaligned (tap 0); `3` to output 0. Only `1 -> 3` fades.
+#[must_use]
+pub fn align_switch(aligned: bool) -> Description<TestNode> {
+    let align = if aligned {
+        Align::Aligned
+    } else {
+        Align::Unaligned
+    };
+    let (src, delay, gain) = (id(1), id(2), id(3));
+    let mut d = Description::new();
+    d.add(src, TestNode::ramp())
+        .add(delay, TestNode::delay(10))
+        .add(gain, TestNode::gain(1))
+        .connect_with(src.port(0), delay.port(0), quiet())
+        .connect_with(delay.port(0), gain.port(0), quiet())
+        .connect_with(
+            src.port(0),
+            gain.port(0),
+            ConnectOptions::new().with_align(align),
+        )
+        .connect_output_with(gain.port(0), 0, quiet());
+    d
 }

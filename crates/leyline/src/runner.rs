@@ -6,15 +6,24 @@
 //! 2. **Pop messages from control** into the private inbox. This comes
 //!    before step 3, so a message sent after a publish is judged against
 //!    that plan.
-//! 3. **Take from the mailbox.** A plan already waiting is retired.
+//! 3. **Take from the mailbox.** A plan already waiting is retired. Under
+//!    `TapCrossing::AtAdoption`, the taken plan's growths start now. Under
+//!    `FreshLine::Prefill`, its prefill table is mapped onto the running
+//!    plan.
 //! 4. **Cut the call into chunks** of at most `max_block` frames. For each
 //!    chunk:
-//!    1. find the adoption point of the scheduled plan, and adopt at 0 if
-//!       that is the point;
-//!    2. take one growth step on every line the running plan grows;
-//!    3. route the collected messages into the timed-send store, the
+//!    1. under `AtAdoption`, take one growth step on every line of every
+//!       plan held, then find the adoption point, which waits for complete
+//!       growth; under `Settle`, find the adoption point, adopt at 0 if that
+//!       is the point, then step the running plan's growths;
+//!    2. route the collected messages into the timed-send store, the
 //!       retractions and the seek ring;
-//!    4. run, split at the adoption point if it falls inside;
+//!    3. cut the chunk into runs: at the adoption point, and, when the
+//!       running plan has groups and `Config::gate_period` is `Some(p)`, at
+//!       multiples of `p`;
+//!    4. for each run: decide the groups if it starts at a decision point,
+//!       resume what must resume, run the ops (skipping suspended segments
+//!       and writing their boundary silence), and write the prefilled lines;
 //!    5. end the chunk: retire seek markers every op is past, give credits
 //!       back, and add the chunk's counts to the statistics.
 //! 5. **Publish the engine frame.**
@@ -22,92 +31,125 @@
 //! # Adoption
 //!
 //! Besides growths, edge requests and ring requests, an adoption:
+//! - records `adopted_at`, the frame it actually happened, for every op and
+//!   gate of the plan;
+//! - counts prefilled lines that were short;
 //! - discards the items still in the rings of event connections the new
-//!   plan drops, and counts them;
-//! - records an edit reset for every event input whose feeds changed
-//!   (`FeedChanged`: a connection or control feed removed, a source removed
-//!   or replaced, or the feeds reordered), or whose live instance became a
-//!   ghost (`Leaving`). The new plan's first run delivers them at frame 0;
+//!   plan drops, and records the edit resets (see `events.rs`);
 //! - sets each event connection's tap;
 //! - fixes the frames of `Now` sends that waited for it, and drops the sends
-//!   it shows gone.
+//!   it shows gone;
+//! - carries the groups across (`groups.rs`): wakes on membership changes,
+//!   resumes, and catch-up of edges into asleep readers before their
+//!   requests apply.
 //!
-//! # One op's events in a run
-//!
-//! 1. **Outputs.** Each output's room is its region and the free entries of
-//!    every ring it feeds.
-//! 2. **Inputs.** A direct input with no reset reads its source's output
-//!    region. Every other input is merged into its own region: the waiting
-//!    sources (rings, control's sends, a detached ring's source) are staged
-//!    at the region's end, within `max_events_per_input`, then everything is
-//!    merged from the region's start by (frame, resets first, feed). The
-//!    writes never overtake an unread staged item, because the region has
-//!    room for every item.
-//! 3. **Parameters** due in the run are taken from the store.
-//! 4. **The node runs.** Then each push goes into every ring its port feeds,
-//!    at `max(frame + tap, last)`, so one connection never reorders.
+//! The event half lives in `events.rs`, the groups in `groups.rs`, and the
+//! segmented mixing and prefill writes in `mix.rs`.
 //!
 //! # Safety
 //!
 //! Every access to the shared tables is made with the *runner role*. Each
-//! access cites rule R1 of `shared.rs`: a plan the runner holds refers to the
-//! slot. The audio buffer views rest on `Plan::validate`, and so do the
-//! event views: the regions an op writes are disjoint from each other and
-//! from every region it reads.
+//! access cites rule R1 of `shared.rs`: a plan the runner holds (running or
+//! scheduled) refers to the slot. The audio buffer views rest on
+//! `Plan::validate`, and so do the event views: the regions an op writes are
+//! disjoint from each other and from every region it reads.
 
+mod events;
+mod groups;
+mod mix;
+
+use core::cell::Cell;
 use core::mem::MaybeUninit;
 
+use self::mix::PrefillEntry;
 use crate::audio::{Io, Processed};
-use crate::config::Config;
+use crate::config::{Config, ParamVisibility, SilentTurn, TapCrossing};
 use crate::control::DeliveryStats;
-use crate::delay::{Gain, mix_slice};
-use crate::event::{
-    EventIn, EventInputs, EventOutputs, InSpan, Incoming, OutCursor, PushTally, ResetCause,
-};
-use crate::fade::FadeTable;
+use crate::event::{EventIn, EventInputs, EventOutputs, InSpan, OutCursor, PushTally, ResetCause};
+use crate::fade::{Fade, FadeTable};
 use crate::node::Node;
-use crate::params::{Chunk, Lookup, Pipeline, Window, apply_events};
+use crate::params::{Chunk, Lookup, Pipeline, Window, apply_events, apply_run_start};
 use crate::plan::{
-    Edge, EventEdge, EventFeed, EventInKind, EventInPort, EventOutPort, InKind, InPort, NONE, Op,
-    OpIndex, OutPort, Plan, RingKind, Watch, When,
+    Edge, EventEdge, EventFeed, EventInPort, EventOutPort, InKind, InPort, NONE, Op, OpIndex,
+    OutPort, Plan, PrefillSource, RingKind, Watch, When,
 };
 use crate::process::{Arena, ParamEvent, Process, ProcessParts};
-use crate::shared::{Core, EdgeSlot, EventSlot, Report, Reporter, SlotData, Tables, newer};
+use crate::shared::{
+    Core, EdgeSlot, EventSlot, Report, Reporter, SlotData, SlotParts, Stats, Tables, newer,
+};
 use crate::sync::UnsafeCell;
 
 /// Mutant: hand a retired plan back before the runner's last access to its slots.
 const MUTANT_RETIRE_PUSH_EARLY: bool = cfg!(leyline_mutant = "retire_push_early");
 /// Mutant: report a released ghost before the runner's last access to its state.
 const MUTANT_GHOST_DONE_EARLY: bool = cfg!(leyline_mutant = "ghost_done_early");
-/// Mutant: at one frame, a higher feed position merges first.
-const MUTANT_FEED_ORDER_REVERSED: bool = cfg!(leyline_mutant = "merge_feed_order_reversed");
-/// Mutant: at one frame, resets merge after the events.
-const MUTANT_RESET_AFTER_EVENTS: bool = cfg!(leyline_mutant = "merge_reset_after_events");
-/// Mutant: a push enters a ring without its connection's tap.
-const MUTANT_EDGE_UNCOMPENSATED: bool = cfg!(leyline_mutant = "event_edge_uncompensated");
-/// Mutant: a push enters a ring at `frame + tap`, even before the last item
-/// of its connection.
-const MUTANT_SKIP_ORDER_CLAMP: bool = cfg!(leyline_mutant = "delay_skip_order_clamp");
-/// Mutant: a draining connection (tap 0, ring not yet detached) delivers new
-/// pushes directly instead of behind the ring.
-const MUTANT_DRAIN_BYPASSES_RING: bool = cfg!(leyline_mutant = "drain_bypasses_ring");
-/// Mutant: a removed connection or control feed resets nothing.
-const MUTANT_RESET_SKIP_REMOVED: bool = cfg!(leyline_mutant = "reset_skip_connection_removed");
-/// Mutant: a removed or replaced source resets nothing.
-const MUTANT_RESET_SKIP_REPLACED: bool = cfg!(leyline_mutant = "reset_skip_source_replaced");
-/// Mutant: reordered feeds reset nothing.
-const MUTANT_RESET_SKIP_REORDER: bool = cfg!(leyline_mutant = "reset_skip_reorder");
-/// Mutant: an instance that becomes a ghost is not told it is leaving.
-const MUTANT_RESET_SKIP_LEAVING: bool = cfg!(leyline_mutant = "reset_skip_leaving");
 /// Mutant: a detach takes the ring out even while it holds events, which are
 /// lost with it.
 const MUTANT_DETACH_NONEMPTY: bool = cfg!(leyline_mutant = "event_ring_detach_nonempty");
 /// Mutant: a ring handed back by a ring request is freed on the audio thread.
 const MUTANT_RING_DROPPED_ON_AUDIO: bool = cfg!(leyline_mutant = "event_ring_dropped_on_audio");
+/// Mutant: with `gate_period: None`, groups are decided only at the start of
+/// a call, not at every run start.
+const MUTANT_GATE_DECIDES_PER_BLOCK: bool = cfg!(leyline_mutant = "gate_decides_per_block");
+/// Mutant: runs are not cut at multiples of the gate period.
+const MUTANT_GATE_GRID_UNSPLIT: bool = cfg!(leyline_mutant = "gate_grid_unsplit");
+/// Mutant: a plan adopted inside a block is not decided at its adoption
+/// frame.
+const MUTANT_SPLIT_RUN_NOT_REDECIDED: bool = cfg!(leyline_mutant = "split_run_not_redecided");
+/// Mutant: a plan without groups is cut on the gate grid too.
+const MUTANT_GROUPLESS_SUSPENDABLE: bool = cfg!(leyline_mutant = "groupless_suspendable");
+/// Mutant: the members of a suspended group run anyway.
+const MUTANT_SUSPENDED_MEMBER_PROCESSED: bool =
+    cfg!(leyline_mutant = "suspended_member_processed");
+/// Mutant: every suspended run walks the group's members, asking each
+/// whether it is silent.
+const MUTANT_SUSPENDED_WALKS_MEMBERS: bool = cfg!(leyline_mutant = "suspended_walks_members");
+/// Mutant: a ghost that is asleep in a suspended group runs its fade instead
+/// of being released at once.
+const MUTANT_ASLEEP_GHOST_FADES: bool = cfg!(leyline_mutant = "asleep_ghost_fades");
+/// Mutant: an asleep or absorbed ghost is reported released before the
+/// runner's last access to its state.
+const MUTANT_ASLEEP_GHOST_DONE_EARLY: bool = cfg!(leyline_mutant = "asleep_ghost_done_early");
+/// Mutant: under `AtAdoption`, growth starts only once the adoption point is
+/// reached, not at the take.
+const MUTANT_GROWTH_STARTS_AT_ADOPTION: bool = cfg!(leyline_mutant = "growth_starts_at_adoption");
+/// Mutant: under `AtAdoption`, a plan is adopted with its growth incomplete.
+const MUTANT_ADOPT_BEFORE_GROWTH: bool = cfg!(leyline_mutant = "adopt_before_growth");
+/// Mutant: adoptions that waited for growth are not counted.
+const MUTANT_GROWTH_WAIT_UNCOUNTED: bool = cfg!(leyline_mutant = "growth_wait_uncounted");
+/// Mutant: the lines a displaced scheduled plan was growing keep being
+/// stepped after it went back to control.
+const MUTANT_GROWTH_STEPS_RETIRED_PLAN: bool = cfg!(leyline_mutant = "growth_steps_retired_plan");
+/// Mutant: `adopted_at` reports the scheduled frame of a late adoption.
+const MUTANT_ADOPTED_AT_SCHEDULED_FRAME: bool =
+    cfg!(leyline_mutant = "adopted_at_scheduled_frame");
+/// Mutant: parameter changes split runs (here: every chunk is cut at its
+/// midpoint).
+const MUTANT_PARAM_EVENT_SPLITS_RUN: bool = cfg!(leyline_mutant = "param_event_splits_run");
+/// Mutant: under `AfterRun`, `param()` already shows the changes of the run.
+const MUTANT_PARAM_VISIBLE_SAME_RUN: bool = cfg!(leyline_mutant = "param_visible_same_run");
+/// Mutant: under `FromRunStart`, frame-0 changes are missing from
+/// `param_events`.
+const MUTANT_PARAM_START_NOT_DELIVERED: bool = cfg!(leyline_mutant = "param_start_not_delivered");
+/// Mutant: short prefills are not counted.
+const MUTANT_PREFILL_SHORT_UNCOUNTED: bool = cfg!(leyline_mutant = "prefill_short_uncounted");
+/// Mutant: the prefill map of a displaced scheduled plan is kept, so its
+/// lines keep being written after it went back to control.
+const MUTANT_PREFILL_WRITES_RETIRED_PLAN: bool =
+    cfg!(leyline_mutant = "prefill_writes_retired_plan");
 
-/// What an edge reads in one run: up to two taps with their gains, in
-/// summation order.
-type Reads = [Option<(u32, Gain)>; 2];
+#[cfg(test)]
+thread_local! {
+    /// Member ops visited while their group was suspended, on this thread.
+    static MEMBER_VISITS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts a visit of a member op while its group is suspended.
+#[inline]
+fn visit_member() {
+    #[cfg(test)]
+    MEMBER_VISITS.with(|c| c.set(c.get() + 1));
+}
 
 /// Zeroes the first `io.frames` samples of every output channel, or the whole
 /// channel if it is shorter.
@@ -129,7 +171,7 @@ fn copy_input(dst: &mut [f32], src: &[f32], start: usize) {
 }
 
 /// Where the scheduled plan takes over in a chunk of `len` frames starting at
-/// engine frame `start`.
+/// engine frame `start`, and how late.
 fn adoption_point(when: When, start: u64, len: usize) -> Option<(u32, u64)> {
     match when {
         When::Asap => Some((0, 0)),
@@ -200,6 +242,13 @@ struct Ctx<'r, N: Node> {
     fl: u32,
     /// `max_block`.
     block: usize,
+    /// `Config::silent_turn`.
+    silent_turn: SilentTurn,
+    /// `Config::param_visibility` is `FromRunStart`.
+    from_run_start: bool,
+    /// Fill crossfades that started after their plan's adoption, in this
+    /// chunk.
+    fills: Cell<u64>,
 }
 
 impl<'r, N: Node> Ctx<'r, N> {
@@ -210,6 +259,9 @@ impl<'r, N: Node> Ctx<'r, N> {
             fades: &core.fades,
             fl: core.fades.frames(),
             block: core.config.max_block as usize,
+            silent_turn: core.config.silent_turn,
+            from_run_start: core.config.param_visibility == ParamVisibility::FromRunStart,
+            fills: Cell::new(0),
         }
     }
 }
@@ -235,6 +287,8 @@ struct Wires<'p> {
     line_refs: &'p [u32],
     n: usize,
     frame: u64,
+    /// The frame the running plan was adopted, as reported to nodes.
+    adopted_at: u64,
 }
 
 /// The plan's event arena and event tables, for one run.
@@ -290,7 +344,7 @@ struct ResetItem {
     late: bool,
 }
 
-/// The runner's per-run event records, sized at creation.
+/// The runner's per-run records, sized at creation.
 struct Scratch {
     /// Items pushed in this run, per event output of the running plan.
     out_pushed: Box<[u32]>,
@@ -303,12 +357,20 @@ struct Scratch {
     edit: Box<[Option<ResetCause>]>,
     /// The next run is the first of the plan last adopted.
     edit_live: bool,
+    /// Per event input of the running plan: a `Suspended` reset is due at
+    /// frame 0 of its next run. It subsumes the edit reset.
+    susp_reset: Box<[bool]>,
     /// Event-edge slots of the plan being adopted.
     mark: Box<[bool]>,
     params: Vec<ParamEvent>,
     params_cap: usize,
     /// `max_events_per_input`.
     wait_room: usize,
+    /// Per group of the running plan: suspended in this run.
+    gsusp: Box<[bool]>,
+    /// Per op of the running plan: the group whose non-empty segment starts
+    /// there, or `NONE`. Built at adoption.
+    seg_at: Box<[u32]>,
 }
 
 impl Scratch {
@@ -323,14 +385,17 @@ impl Scratch {
             cursors: Vec::with_capacity(ports),
             spans: Vec::with_capacity(ports),
             heads: Vec::with_capacity(config.max_event_connections as usize + 1),
-            resets: Vec::with_capacity(seeks + 1),
+            resets: Vec::with_capacity(seeks + 2),
             seeks: Vec::with_capacity(seeks),
             edit: vec![None; ops * ports].into_boxed_slice(),
             edit_live: false,
+            susp_reset: vec![false; ops * ports].into_boxed_slice(),
             mark: vec![false; config.event_slot_capacity()].into_boxed_slice(),
             params: Vec::with_capacity(params),
             params_cap: params,
             wait_room: wait,
+            gsusp: vec![false; config.max_groups as usize].into_boxed_slice(),
+            seg_at: vec![NONE; ops].into_boxed_slice(),
         }
     }
 }
@@ -351,150 +416,6 @@ struct Records<'a, E> {
 }
 
 // ===== audio helpers =====
-
-/// Prepares edge `slot` for one run. Returns what it reads, or `None` if it
-/// is silent in this run, in which case it must not be advanced.
-///
-/// # Safety
-///
-/// R1 for `slot` and for every line slot the edge may wait on.
-#[inline]
-unsafe fn begin_edge<N: Node>(cx: &Ctx<'_, N>, slot: u32) -> Option<Reads> {
-    let t = cx.t;
-    let line_len = |line: u32| {
-        // SAFETY: R1. A line an edge waits on belongs to the edge's source,
-        // and every plan holding the edge holds that line. No mutable access
-        // to any line is in progress while an edge is prepared.
-        unsafe { t.line_len(line) }
-    };
-    let (block, frames) = (cx.block, cx.fl);
-    let body = |e: &mut EdgeSlot| {
-        if e.prepare(line_len, block, frames) {
-            Some(e.reads())
-        } else {
-            None
-        }
-    };
-    // SAFETY: R1 for `slot`, by the caller. `body` touches only line cells,
-    // never this edge cell.
-    unsafe { t.with_edge(slot, body) }
-}
-
-/// Advances edge `slot` by `n` rendered frames.
-///
-/// # Safety
-///
-/// R1 for `slot`.
-#[inline]
-unsafe fn end_edge<N: Node>(cx: &Ctx<'_, N>, slot: u32, n: usize) {
-    let frames = cx.fl;
-    // SAFETY: R1 for `slot`, by the caller. The closure touches nothing else.
-    unsafe { cx.t.with_edge(slot, |e| e.advance(n as u32, frames)) };
-}
-
-/// Mixes channel `c` of edge `e`, read as `reads`, into `dst`.
-///
-/// It writes if `first` is set, and adds otherwise. If `dst` is shorter than
-/// the run, it takes the run's first `dst.len()` frames; a line read then
-/// uses a tap later by the difference, so the alignment is kept.
-///
-/// # Safety
-///
-/// - R1 for the line slots of `e`.
-/// - No mutable slice of `e`'s source buffers is alive.
-/// - `dst` is not one of those buffers.
-#[inline]
-unsafe fn mix_channel<N: Node>(
-    cx: &Ctx<'_, N>,
-    w: Wires<'_>,
-    e: &Edge,
-    c: usize,
-    reads: &Reads,
-    dst: &mut [f32],
-    first: bool,
-) {
-    let m = dst.len().min(w.n);
-    let dst = &mut dst[..m];
-    let shift = (w.n - m) as u32;
-    let mut first = first;
-    for &(tap, gain) in reads.iter().flatten() {
-        if tap == 0 && e.src_bufs != NONE {
-            let b = w.bufs[e.src_bufs as usize + c];
-            // SAFETY: by the caller, no mutable slice of the source buffer
-            // is alive, and `dst` is a different buffer or lies outside the
-            // arena.
-            let src = unsafe { w.arena.read(b, m) };
-            mix_slice(cx.fades, dst, src, gain, first);
-        } else {
-            let slot = if e.src_lines == NONE {
-                NONE
-            } else {
-                w.line_refs[e.src_lines as usize + c]
-            };
-            if slot == NONE {
-                if first {
-                    dst.fill(0.0);
-                }
-            } else {
-                let fades = cx.fades;
-                // SAFETY: R1 for the line, by the caller. Lines are written
-                // only between ops, never while a mix is in progress, so no
-                // mutable access to this line exists now.
-                unsafe {
-                    cx.t.with_line_ref(slot, |l| {
-                        l.mix_tap(fades, dst, tap + shift, gain, first);
-                    });
-                };
-            }
-        }
-        first = false;
-    }
-}
-
-/// Sums every edge of mixed input `port` into its scratch buffers.
-///
-/// # Safety
-///
-/// - R1 for the port's edges and their lines.
-/// - No slice of the arena is alive.
-/// - The scratch buffers are distinct from every source the port reads
-///   (`Plan::validate`).
-unsafe fn mix_port<N: Node>(cx: &Ctx<'_, N>, w: Wires<'_>, edges: &[Edge], port: &InPort) {
-    let scratch = &w.bufs[port.bufs as usize..][..usize::from(port.channels)];
-    if cfg!(debug_assertions) {
-        for &b in scratch {
-            // SAFETY: no other slice of the arena is alive (caller), and this
-            // slice dies at the end of the statement.
-            unsafe { w.arena.write(b, w.n) }.fill(f32::NAN);
-        }
-    }
-    let mut first = true;
-    for e in &edges[port.edges.range()] {
-        // SAFETY: R1 for the edge and the lines it waits on (caller).
-        let reads = unsafe { begin_edge(cx, e.slot) };
-        let Some(reads) = reads else {
-            continue;
-        };
-        for (c, &b) in scratch.iter().enumerate() {
-            // SAFETY: the scratch buffers are written only by this op and are
-            // distinct from every source it reads (`Plan::validate`). This is
-            // the only slice of `b` alive.
-            let dst = unsafe { w.arena.write(b, w.n) };
-            // SAFETY: R1 for the edge's lines (caller). No mutable slice of a
-            // source buffer is alive, and `dst` is not a source.
-            unsafe { mix_channel(cx, w, e, c, &reads, dst, first) };
-        }
-        first = false;
-        // SAFETY: R1 for the edge (caller).
-        unsafe { end_edge(cx, e.slot, w.n) };
-    }
-    if first {
-        for &b in scratch {
-            // SAFETY: as above. The slice dies at the end of the statement.
-            unsafe { w.arena.write(b, w.n) }.fill(0.0);
-        }
-    }
-}
 
 /// Fills every channel of `outs` with `value`.
 ///
@@ -532,56 +453,83 @@ unsafe fn write_lines<N: Node>(cx: &Ctx<'_, N>, w: Wires<'_>, outs: &[OutPort]) 
     }
 }
 
-/// Adds an op's application-output edges into the application's buffers.
-///
-/// They were zeroed at the start of the call, so every contribution adds.
+/// Silences an edge for good: it takes no turn from now on. A waiting tap
+/// move is kept for a later fade-in.
+fn force_gone(e: &mut EdgeSlot) {
+    e.fade = Fade::GONE;
+    e.pending = None;
+    e.delay = 0;
+    e.cross = None;
+    e.fill = None;
+    e.waiting = false;
+    e.wait_line = NONE;
+    if let Some(q) = e.queued.take() {
+        e.next = Some(q);
+    }
+}
+
+/// Releases ghost `slot` at once: every edge it feeds (its watched edges and
+/// its application edges) becomes `Gone`, then the released flag is set and
+/// `GhostDone` pushed.
 ///
 /// # Safety
 ///
-/// - R1 for the edges and their lines.
-/// - No mutable slice of the op's output buffers is alive.
-unsafe fn mix_app_outs<N: Node>(
+/// R1 for `slot` and for every edge named. The slot's released flag is
+/// clear. The caller never touches `slot`'s state cell again.
+unsafe fn release_now<N: Node>(
     cx: &Ctx<'_, N>,
-    w: Wires<'_>,
-    edges: &[Edge],
-    io: &mut Io<'_, '_>,
-    start: usize,
+    slot: u32,
+    watches: &[Watch],
+    app_out: &[Edge],
+    reporter: &mut Reporter<N>,
 ) {
-    for e in edges {
-        // SAFETY: R1 for the edge and the lines it waits on (caller).
-        let reads = unsafe { begin_edge(cx, e.slot) };
-        let Some(reads) = reads else {
-            continue;
-        };
-        for c in 0..usize::from(e.channels) {
-            let Some(out) = io.outputs.get_mut(e.dest as usize + c) else {
-                continue;
-            };
-            if start >= out.len() {
-                continue;
-            }
-            let end = (start + w.n).min(out.len());
-            // SAFETY: R1 for the lines (caller). The destination lies in the
-            // application's memory, not the arena, and no mutable slice of a
-            // source buffer is alive.
-            unsafe { mix_channel(cx, w, e, c, &reads, &mut out[start..end], false) };
+    let t = cx.t;
+    for w in watches {
+        if let Watch::Edge { slot: e, .. } = *w {
+            // SAFETY: R1: a plan holding a ghost holds every edge it watches.
+            unsafe { t.with_edge(e, force_gone) };
         }
-        // SAFETY: R1 for the edge (caller).
-        unsafe { end_edge(cx, e.slot, w.n) };
+    }
+    for e in app_out {
+        // SAFETY: R1: the plan holds the ghost's application edges.
+        unsafe { t.with_edge(e.slot, force_gone) };
+    }
+    if MUTANT_ASLEEP_GHOST_DONE_EARLY {
+        reporter.send(Report::GhostDone { slot }, &cx.core.stats);
+        // SAFETY: none. This mutant breaks R1 on purpose: the state is
+        // touched after the report that hands it to control. Loom must
+        // report the race.
+        unsafe {
+            t.with_state(slot, |d| {
+                let _ = d.split().0.is_some();
+            });
+        };
+        // SAFETY: R1: the plan refers to the slot.
+        unsafe { t.set_released(slot) };
+    } else {
+        // SAFETY: R1. The flag is set before `GhostDone` is pushed, and the
+        // caller never touches the state cell again.
+        unsafe { t.set_released(slot) };
+        reporter.send(Report::GhostDone { slot }, &cx.core.stats);
     }
 }
 
 /// Decides whether ghost `op` is released, releasing it now if it should be.
 ///
+/// A ghost asleep in a suspended group is released at once: fading out from
+/// silence is silence, and running it would replay a stale state.
+///
 /// # Safety
 ///
-/// R1 for `op.slot` and for every watched slot. If this returns `true`, the
-/// caller must not touch `op.slot`'s state cell again.
+/// R1 for `op.slot`, for every watched slot and for its application edges.
+/// If this returns `true`, the caller must not touch `op.slot`'s state cell
+/// again.
 unsafe fn ghost_released<N: Node>(
     cx: &Ctx<'_, N>,
     node: &N,
     op: &Op,
     watches: &[Watch],
+    app_out: &[Edge],
     reporter: &mut Reporter<N>,
 ) -> bool {
     let t = cx.t;
@@ -590,13 +538,26 @@ unsafe fn ghost_released<N: Node>(
     if released {
         return true;
     }
+    // SAFETY: R1, as above.
+    let asleep = unsafe { t.asleep(op.slot) };
+    if asleep && !MUTANT_ASLEEP_GHOST_FADES {
+        // SAFETY: R1 for the slot and its edges (caller); the released flag
+        // is clear (checked above), and the caller stops touching the state.
+        unsafe { release_now(cx, op.slot, watches, app_out, reporter) };
+        return true;
+    }
     let mut quiet = true;
     for watch in watches {
         let done = match *watch {
-            Watch::Edge(slot) => {
+            Watch::Edge { slot, dest_slot } => {
                 // SAFETY: R1: a plan holding a ghost holds every edge it
-                // watches.
-                unsafe { t.edge_gone(slot) }
+                // watches, and the destination slot (`Plan::validate`).
+                unsafe {
+                    t.edge_gone(slot)
+                        || (dest_slot != NONE
+                            && t.asleep(dest_slot)
+                            && t.edge_fading_out(slot))
+                }
             }
             Watch::Ghost(slot) => {
                 // SAFETY: R1: a plan holding a ghost holds every downstream
@@ -638,499 +599,6 @@ unsafe fn ghost_released<N: Node>(
     quiet
 }
 
-// ===== events =====
-
-/// Opens every event output of `op` for one run: its cursor, with the room
-/// left in the rings it feeds, into `sc.cursors`. Its pushes start at 0.
-///
-/// # Safety
-///
-/// R1 for every event-edge slot the op's outputs feed.
-unsafe fn open_outputs<N: Node>(cx: &Ctx<'_, N>, ev: &Ev<'_, N::Event>, op: &Op, sc: &mut Scratch) {
-    sc.cursors.clear();
-    for g in op.event_outs.range() {
-        let port = ev.outs[g];
-        let mut ring_room = u32::MAX;
-        for &e in &ev.out_edges[port.edges.range()] {
-            let edge = ev.edges[e as usize];
-            if !edge.ring {
-                continue;
-            }
-            let room = |s: &mut EventSlot<N::Event>| s.ring.as_ref().map_or(0, |r| r.room());
-            // SAFETY: R1: the running plan refers to every event-edge slot
-            // of its connections (caller). The closure touches only this
-            // slot.
-            let room = unsafe { cx.core.event_slots.with_slot(edge.slot, room) };
-            ring_room = ring_room.min(u32::try_from(room).unwrap_or(u32::MAX));
-        }
-        sc.cursors.push(OutCursor {
-            start: port.region.start,
-            cap: port.region.len,
-            ring_room,
-            pushed: 0,
-            last: 0,
-        });
-        if let Some(x) = sc.out_pushed.get_mut(g) {
-            *x = 0;
-        }
-    }
-}
-
-/// Builds every event input of `op` for one run, into `sc.spans`.
-///
-/// # Safety
-///
-/// - R1 for every event-edge slot the op's feeds name.
-/// - No reference into the event arena is alive.
-/// - Every op upstream of `op` has run in this run and recorded its pushes
-///   in `sc.out_pushed`.
-unsafe fn open_inputs<N: Node>(
-    cx: &Ctx<'_, N>,
-    ev: &Ev<'_, N::Event>,
-    pipeline: &mut Pipeline<N::Event>,
-    sc: &mut Scratch,
-    d: &mut DeliveryStats,
-    op: &Op,
-    win: Window,
-) {
-    sc.spans.clear();
-    sc.seeks.clear();
-    if op.event_inputs == 0 {
-        return;
-    }
-    let seeks = &mut sc.seeks;
-    pipeline.take_seeks(op.slot, op.lead, win.start, win.end, |frame, late| {
-        if seeks.len() < seeks.capacity() {
-            seeks.push(ResetItem {
-                frame,
-                cause: ResetCause::Seek,
-                late,
-            });
-        }
-    });
-    // The merge keys: frame, then resets before events, then feed.
-    let reset_key = |frame: u32| {
-        if MUTANT_RESET_AFTER_EVENTS {
-            (frame, true, u16::MAX)
-        } else {
-            (frame, false, 0)
-        }
-    };
-    let feed_key = |feed: u16| {
-        if MUTANT_FEED_ORDER_REVERSED {
-            u16::MAX - feed
-        } else {
-            feed
-        }
-    };
-    for (p, g) in op.event_ins.range().enumerate() {
-        let port = ev.ins[g];
-        let feeds = &ev.feeds[port.feeds.range()];
-        let fed = !feeds.is_empty();
-        sc.resets.clear();
-        if sc.edit_live
-            && let Some(Some(cause)) = sc.edit.get(g).copied()
-        {
-            sc.resets.push(ResetItem {
-                frame: 0,
-                cause,
-                late: false,
-            });
-        }
-        sc.resets.extend_from_slice(&sc.seeks);
-        d.resets += sc.resets.len() as u64;
-
-        if sc.resets.is_empty() {
-            match port.kind {
-                EventInKind::Unfed => {
-                    sc.spans.push(InSpan {
-                        start: port.region.start,
-                        len: 0,
-                        fed,
-                    });
-                    continue;
-                }
-                EventInKind::Direct => {
-                    if let Some(f) = feeds.first()
-                        && let Some(e) = ev.edges.get(f.edge as usize)
-                    {
-                        let from = e.from as usize;
-                        sc.spans.push(InSpan {
-                            start: ev.outs[from].region.start,
-                            len: sc.out_pushed.get(from).copied().unwrap_or(0),
-                            fed,
-                        });
-                        continue;
-                    }
-                }
-                EventInKind::Mixed => {}
-            }
-        }
-
-        // Stage the waiting sources at the region's end, then merge.
-        let rstart = port.region.start as usize;
-        let rend = rstart + port.region.len as usize;
-        let stage = rend.saturating_sub(sc.wait_room).max(rstart);
-        let mut staged = 0_usize;
-        sc.heads.clear();
-        for (pos, f) in feeds.iter().enumerate() {
-            let feed = pos as u16;
-            if f.edge == NONE {
-                let at = stage + staged;
-                let room = sc.wait_room.saturating_sub(staged);
-                let mut k = 0_usize;
-                let n = pipeline.take_events(&win, p as u16, feed, room, d, |item| {
-                    // SAFETY: `at + k` lies in this input's staging area,
-                    // inside its region (`k` stays below `room`), and nothing
-                    // references it.
-                    unsafe { ev.put(at + k, item) };
-                    k += 1;
-                });
-                if sc.heads.len() < sc.heads.capacity() {
-                    sc.heads.push(Head {
-                        pos: at as u32,
-                        end: (at + n) as u32,
-                        feed,
-                    });
-                }
-                staged += n;
-                continue;
-            }
-            let Some(e) = ev.edges.get(f.edge as usize).copied() else {
-                continue;
-            };
-            if e.ring {
-                let at = stage + staged;
-                let room = sc.wait_room.saturating_sub(staged);
-                let (start, end) = (win.start, win.end);
-                let drain = |s: &mut EventSlot<N::Event>| -> (usize, u32) {
-                    let tap = s.tap;
-                    let Some(ring) = s.ring.as_mut() else {
-                        return (0, tap);
-                    };
-                    let mut n = 0;
-                    while n < room {
-                        let Some(front) = ring.front() else {
-                            break;
-                        };
-                        if front.frame >= end {
-                            break;
-                        }
-                        let _ = ring.pop();
-                        let deferred = front.frame < start;
-                        d.events_deferred += u64::from(deferred);
-                        let item = EventIn {
-                            frame: front.frame.saturating_sub(start) as u32,
-                            late: false,
-                            deferred,
-                            feed,
-                            kind: Incoming::Event(front.event),
-                        };
-                        // SAFETY: `at + n` lies in this input's staging area,
-                        // inside its region (`n` stays below `room`), and
-                        // nothing references it.
-                        unsafe { ev.put(at + n, item) };
-                        n += 1;
-                    }
-                    (n, tap)
-                };
-                // SAFETY: R1: the running plan refers to the connection's
-                // slot (caller). The closure touches only this slot.
-                let (n, tap) = unsafe { cx.core.event_slots.with_slot(e.slot, drain) };
-                if sc.heads.len() < sc.heads.capacity() {
-                    sc.heads.push(Head {
-                        pos: at as u32,
-                        end: (at + n) as u32,
-                        feed,
-                    });
-                }
-                staged += n;
-                if MUTANT_DRAIN_BYPASSES_RING && tap == 0 {
-                    // The mutant reads a draining connection's new pushes
-                    // directly, beside the ring.
-                    let from = e.from as usize;
-                    let src = ev.outs[from].region.start;
-                    let pushed = sc.out_pushed.get(from).copied().unwrap_or(0);
-                    if sc.heads.len() < sc.heads.capacity() {
-                        sc.heads.push(Head {
-                            pos: src,
-                            end: src + pushed,
-                            feed,
-                        });
-                    }
-                }
-            } else {
-                let from = e.from as usize;
-                let src = ev.outs[from].region.start;
-                let pushed = sc.out_pushed.get(from).copied().unwrap_or(0);
-                if sc.heads.len() < sc.heads.capacity() {
-                    sc.heads.push(Head {
-                        pos: src,
-                        end: src + pushed,
-                        feed,
-                    });
-                }
-            }
-        }
-
-        let mut w = rstart;
-        let mut ri = 0_usize;
-        loop {
-            let mut best: Option<((u32, bool, u16), usize)> =
-                sc.resets.get(ri).map(|r| (reset_key(r.frame), usize::MAX));
-            for (h, head) in sc.heads.iter().enumerate() {
-                if head.pos >= head.end {
-                    continue;
-                }
-                // SAFETY: the item lies in an initialised prefix: pushed by
-                // an upstream op in this run, or staged above. No mutable
-                // reference into the arena is alive.
-                let item = unsafe { ev.get(head.pos as usize) };
-                let key = (item.frame, true, feed_key(head.feed));
-                if best.is_none_or(|(b, _)| key < b) {
-                    best = Some((key, h));
-                }
-            }
-            let Some((_, which)) = best else {
-                break;
-            };
-            let item = if which == usize::MAX {
-                let r = sc.resets[ri];
-                ri += 1;
-                EventIn {
-                    frame: r.frame,
-                    late: r.late,
-                    deferred: false,
-                    feed: 0,
-                    kind: Incoming::Reset(r.cause),
-                }
-            } else {
-                let head = &mut sc.heads[which];
-                // SAFETY: as above.
-                let mut item = unsafe { ev.get(head.pos as usize) };
-                head.pos += 1;
-                item.feed = head.feed;
-                item
-            };
-            if w >= rend {
-                break;
-            }
-            // SAFETY: `w` lies in this input's region. It never passes an
-            // unread staged item, because the region has room for every
-            // item of every source (see the module documentation), and no
-            // reference into the arena is alive.
-            unsafe { ev.put(w, item) };
-            w += 1;
-        }
-        sc.spans.push(InSpan {
-            start: port.region.start,
-            len: (w - rstart) as u32,
-            fed,
-        });
-    }
-}
-
-/// Closes every event output of `op` after its run: records its pushes, and
-/// copies them into every ring the port feeds.
-///
-/// # Safety
-///
-/// - R1 for every event-edge slot the op's outputs feed.
-/// - No mutable reference into the event arena is alive.
-unsafe fn close_outputs<N: Node>(
-    cx: &Ctx<'_, N>,
-    ev: &Ev<'_, N::Event>,
-    op: &Op,
-    sc: &mut Scratch,
-    run_frame: u64,
-    d: &mut DeliveryStats,
-) {
-    for (k, g) in op.event_outs.range().enumerate() {
-        let Some(cur) = sc.cursors.get(k).copied() else {
-            continue;
-        };
-        if let Some(x) = sc.out_pushed.get_mut(g) {
-            *x = cur.pushed;
-        }
-        if cur.pushed == 0 {
-            continue;
-        }
-        let port = ev.outs[g];
-        for &e in &ev.out_edges[port.edges.range()] {
-            let edge = ev.edges[e as usize];
-            if !edge.ring {
-                continue;
-            }
-            let push = |s: &mut EventSlot<N::Event>| -> u64 {
-                if MUTANT_DRAIN_BYPASSES_RING && s.tap == 0 {
-                    // The mutant delivers these pushes directly instead.
-                    return 0;
-                }
-                let tap = if MUTANT_EDGE_UNCOMPENSATED {
-                    0
-                } else {
-                    u64::from(s.tap)
-                };
-                let mut held = 0_u64;
-                for i in 0..cur.pushed as usize {
-                    // SAFETY: the pushed prefix of the port's region is
-                    // initialised, and the node's views are gone.
-                    let item = unsafe { ev.get(cur.start as usize + i) };
-                    let Incoming::Event(event) = item.kind else {
-                        continue;
-                    };
-                    let due = run_frame + u64::from(item.frame) + tap;
-                    let deliver = if MUTANT_SKIP_ORDER_CLAMP {
-                        due
-                    } else {
-                        due.max(s.last)
-                    };
-                    let Some(ring) = s.ring.as_mut() else {
-                        break;
-                    };
-                    if !ring.push(deliver, event) {
-                        break;
-                    }
-                    s.last = deliver;
-                    held += u64::from(deliver > due);
-                }
-                held
-            };
-            // SAFETY: R1 for the slot (caller). The closure touches only it.
-            d.events_held_for_order += unsafe { cx.core.event_slots.with_slot(edge.slot, push) };
-        }
-    }
-}
-
-/// Whether the source of `old`'s feed `f` no longer runs, as the same live
-/// instance, in `new`: it was removed or replaced. A control feed has no
-/// source, so this is `false` for it.
-fn source_gone<N: Node>(old: &Plan<N>, new: &Plan<N>, f: &EventFeed) -> bool {
-    let Some(e) = old.event_edges.get(f.edge as usize) else {
-        return false;
-    };
-    let from = e.from as usize;
-    let Some(src) = old
-        .ops
-        .iter()
-        .find(|o| o.event_outs.range().contains(&from))
-    else {
-        return true;
-    };
-    let inc = inc_of(&old.op_index, src.slot);
-    !op_of(new, src.slot, inc).is_some_and(|o| !o.ghost)
-}
-
-/// The edit reset of an event input whose feeds were `before` in `old` and
-/// are `after` in `new`, if any.
-///
-/// Feeds are kept when `before` is a prefix of `after` (by slot). Otherwise
-/// the input is told `FeedChanged`, for one of three causes: a connection
-/// or control feed was removed, a source was removed or replaced, or the
-/// same feeds were reordered.
-fn feed_change<N: Node>(
-    old: &Plan<N>,
-    new: &Plan<N>,
-    before: &[EventFeed],
-    after: &[EventFeed],
-) -> Option<ResetCause> {
-    let kept =
-        after.len() >= before.len() && before.iter().zip(after).all(|(a, b)| a.slot == b.slot);
-    if kept {
-        return None;
-    }
-    let (mut removed, mut replaced) = (false, false);
-    for a in before {
-        if after.iter().any(|b| b.slot == a.slot) {
-            continue;
-        }
-        if source_gone(old, new, a) {
-            replaced = true;
-        } else {
-            removed = true;
-        }
-    }
-    let reordered = !removed && !replaced;
-    let told = (removed && !MUTANT_RESET_SKIP_REMOVED)
-        || (replaced && !MUTANT_RESET_SKIP_REPLACED)
-        || (reordered && !MUTANT_RESET_SKIP_REORDER);
-    told.then_some(ResetCause::FeedChanged)
-}
-
-/// The event side of adopting `new` after `old`: discards what the rings of
-/// dropped connections still carry, and records the edit reset of every
-/// event input of `new`.
-///
-/// # Safety
-///
-/// R1 for the event-edge slots of `old` and of `new`: the runner holds both.
-unsafe fn edit_events<N: Node>(
-    cx: &Ctx<'_, N>,
-    old: Option<&Plan<N>>,
-    new: &Plan<N>,
-    sc: &mut Scratch,
-    d: &mut DeliveryStats,
-) {
-    let n_in = new.event_ins.len().min(sc.edit.len());
-    sc.edit[..n_in].fill(None);
-    sc.edit_live = true;
-    let Some(old) = old else {
-        return;
-    };
-    for e in new.event_edges.iter() {
-        if let Some(m) = sc.mark.get_mut(e.slot as usize) {
-            *m = true;
-        }
-    }
-    for e in old.event_edges.iter() {
-        if sc.mark.get(e.slot as usize).copied().unwrap_or(false) {
-            continue;
-        }
-        let clear = |s: &mut EventSlot<N::Event>| s.ring.as_mut().map_or(0, |r| r.clear());
-        // SAFETY: R1: the runner still holds `old`, which refers to the slot
-        // (caller). The closure touches only this slot.
-        let cut = unsafe { cx.core.event_slots.with_slot(e.slot, clear) };
-        d.events_cut_by_edit += cut as u64;
-    }
-    for e in new.event_edges.iter() {
-        if let Some(m) = sc.mark.get_mut(e.slot as usize) {
-            *m = false;
-        }
-    }
-    for o in new.op_index.iter() {
-        let Some(new_op) = new.ops.get(o.op as usize) else {
-            continue;
-        };
-        if new_op.event_inputs == 0 {
-            continue;
-        }
-        let Some(old_op) = op_of(old, o.slot, o.inc) else {
-            // A fresh instance: nothing ever came through it.
-            continue;
-        };
-        let leaving = new_op.ghost && !old_op.ghost;
-        for p in 0..usize::from(new_op.event_inputs) {
-            let before = if p < usize::from(old_op.event_inputs) {
-                feeds_of(old, old_op, p)
-            } else {
-                &[]
-            };
-            if before.is_empty() {
-                continue;
-            }
-            let cause = if leaving {
-                (!MUTANT_RESET_SKIP_LEAVING).then_some(ResetCause::Leaving)
-            } else {
-                feed_change(old, new, before, feeds_of(new, new_op, p))
-            };
-            let g = new_op.event_ins.start as usize + p;
-            if let Some(x) = sc.edit.get_mut(g) {
-                *x = cause;
-            }
-        }
-    }
-}
-
 // ===== one node =====
 
 /// What a node's call sees of its parameters and events.
@@ -1142,6 +610,9 @@ struct NodeEvents<'a, E> {
 
 /// Calls the node of `op` for one run, then records its last parameter
 /// changes. Returns whether it ran.
+///
+/// Under `ParamVisibility::FromRunStart`, the run's on-time frame-0 changes
+/// are recorded before the call.
 ///
 /// # Safety
 ///
@@ -1157,11 +628,28 @@ unsafe fn call_node<N: Node>(
     events: NodeEvents<'_, N::Event>,
 ) -> bool {
     let env = &cx.core.env;
+    let from_start = cx.from_run_start;
     let NodeEvents { params, ins, outs } = events;
     let body = |d: &mut SlotData<N::State>| -> bool {
-        let parts = d.parts();
-        let Some(state) = parts.state else {
+        let SlotParts {
+            state,
+            params: targets,
+            ramps,
+            since,
+        } = d.parts();
+        let Some(state) = state else {
             return false;
+        };
+        if from_start {
+            apply_run_start(&mut *targets, &mut *ramps, &mut *since, w.frame, params);
+        } else if MUTANT_PARAM_VISIBLE_SAME_RUN {
+            apply_events(&mut *targets, &mut *ramps, &mut *since, w.frame, params);
+        }
+        let delivered = if MUTANT_PARAM_START_NOT_DELIVERED && from_start {
+            let k = params.iter().take_while(|e| e.frame == 0).count();
+            &params[k..]
+        } else {
+            params
         };
         {
             // SAFETY: `Plan::validate` checked that the op's output buffers
@@ -1172,15 +660,16 @@ unsafe fn call_node<N: Node>(
                 Process::from_parts(ProcessParts {
                     frames: w.n,
                     frame: w.frame,
+                    adopted_at: w.adopted_at,
                     env,
                     arena: w.arena,
                     inputs: ports.ins,
                     outputs: ports.outs,
                     bufs: w.bufs,
-                    params: &*parts.params,
-                    ramps: &*parts.ramps,
-                    since: &*parts.since,
-                    events: params,
+                    params: &*targets,
+                    ramps: &*ramps,
+                    since: &*since,
+                    events: delivered,
                     lead: op.lead,
                     events_in: ins,
                     events_out: outs,
@@ -1188,7 +677,7 @@ unsafe fn call_node<N: Node>(
             };
             node.process(state, &mut pcx);
         }
-        apply_events(parts.params, parts.ramps, parts.since, w.frame, params);
+        apply_events(targets, ramps, since, w.frame, params);
         true
     };
     // SAFETY: R1 for `op.slot` with the released flag clear (caller). `body`
@@ -1203,10 +692,17 @@ unsafe fn call_node<N: Node>(
 
 /// Runs `plan` over one run.
 ///
+/// Segments of suspended groups (`rec.sc.gsusp`, set by
+/// `groups::begin_run`) are skipped in one jump, and their boundary silence
+/// written at the segment's end. `prefill` holds the lines of the scheduled
+/// plan to write from this plan's buffers.
+///
 /// # Safety
 ///
 /// The caller holds the runner role and holds `plan` as its running plan
-/// (R1 for every slot the plan refers to).
+/// (R1 for every slot the plan refers to), and holds the scheduled plan whose
+/// lines `prefill` names.
+#[allow(clippy::too_many_arguments, reason = "one run's whole context")]
 unsafe fn run_plan<N: Node>(
     cx: &Ctx<'_, N>,
     plan: &mut Plan<N>,
@@ -1214,6 +710,8 @@ unsafe fn run_plan<N: Node>(
     reporter: &mut Reporter<N>,
     io: &mut Io<'_, '_>,
     run: Run,
+    prefill: &[PrefillEntry],
+    adopted_at: u64,
 ) {
     let Plan {
         tables,
@@ -1235,6 +733,8 @@ unsafe fn run_plan<N: Node>(
         event_out_edges,
         op_index,
         event_arena,
+        groups,
+        group_lists,
         ..
     } = plan;
     let arena = Arena::new(&mut arena[..], *stride);
@@ -1249,6 +749,7 @@ unsafe fn run_plan<N: Node>(
         line_refs,
         n: run.n,
         frame: run.frame,
+        adopted_at,
     };
     let ev = Ev {
         base: event_arena.as_mut_ptr(),
@@ -1261,12 +762,13 @@ unsafe fn run_plan<N: Node>(
     };
     let io_start = run.off + run.a;
     let frames = run.n as u32;
+    let inputs: &[&[f32]] = io.inputs;
 
     for f in feeds.iter() {
         // SAFETY: feed buffers are pairwise distinct and never the silent
         // buffer (`Plan::validate`), and no other slice of the arena is alive.
         let dst = unsafe { arena.write(f.buf, run.n) };
-        match io.inputs.get(usize::from(f.channel)) {
+        match inputs.get(usize::from(f.channel)) {
             Some(src) => copy_input(dst, src, io_start),
             None => dst.fill(0.0),
         }
@@ -1279,24 +781,64 @@ unsafe fn run_plan<N: Node>(
             }
         }
     }
+    let mut pf = prefill.partition_point(|p| p.key < PrefillEntry::after_op(0));
+    // SAFETY: R1 for the prefilled lines (the scheduled plan, caller). No
+    // mutable arena slice is alive.
+    unsafe { mix::write_prefill(cx, w, &prefill[..pf], inputs, io_start) };
 
-    for op in ops.iter() {
+    let mut i = 0_usize;
+    while i < ops.len() {
+        let g = rec.sc.seg_at.get(i).copied().unwrap_or(NONE);
+        let skip = g != NONE && rec.sc.gsusp.get(g as usize).copied().unwrap_or(false);
+        if skip && !MUTANT_SUSPENDED_MEMBER_PROCESSED {
+            let pg = &groups[g as usize];
+            if MUTANT_SUSPENDED_WALKS_MEMBERS {
+                for m in &group_lists.members[pg.members.range()] {
+                    let mop = &ops[m.op as usize];
+                    let node = &tables[mop.table as usize][mop.node as usize];
+                    let ask =
+                        |d: &mut SlotData<N::State>| d.split().0.is_some_and(|s| node.is_silent(s));
+                    // SAFETY: R1: the plan refers to every member, and members
+                    // are live instances, never released.
+                    let _ = unsafe { cx.t.with_state(m.slot, ask) };
+                    visit_member();
+                }
+            }
+            // SAFETY: R1 for the group's boundary lines and edges. No arena
+            // slice is alive.
+            unsafe { groups::suspended_run(cx, w, pg, group_lists, edges, rec.sc) };
+            let seg_end = pg.segment.range().end;
+            let end = pf + prefill[pf..].partition_point(|p| p.key < PrefillEntry::after_op(seg_end as u32));
+            // SAFETY: R1 for the prefilled lines (caller).
+            unsafe { mix::write_prefill_zeros(cx, run.n, &prefill[pf..end]) };
+            pf = end;
+            i = seg_end.max(i + 1);
+            continue;
+        }
+        let op = &ops[i];
+        if skip || (op.group != NONE && rec.sc.gsusp.get(op.group as usize).copied().unwrap_or(false)) {
+            visit_member();
+        }
         let node = &tables[op.table as usize][op.node as usize];
         let ports = OpPorts {
             ins: &in_ports[op.inputs.range()],
             outs: &out_ports[op.outputs.range()],
         };
+        let app_out = &edges[op.app_out.range()];
         let silent = if op.ghost {
-            // SAFETY: R1 for the op's slot and its watches, all held by this
-            // plan. A released ghost's state is not touched below.
-            unsafe { ghost_released(cx, node, op, &watches[op.watch.range()], reporter) }
+            // SAFETY: R1 for the op's slot, its watches and its application
+            // edges, all held by this plan. A released ghost's state is not
+            // touched below.
+            unsafe {
+                ghost_released(cx, node, op, &watches[op.watch.range()], app_out, reporter)
+            }
         } else {
             false
         };
         for p in ports.ins.iter().filter(|p| p.kind == InKind::Mix) {
             // SAFETY: R1 for the port's edges and lines. No arena slice is
             // alive, and scratch is distinct from sources (`Plan::validate`).
-            unsafe { mix_port(cx, w, edges, p) };
+            unsafe { mix::mix_port(cx, w, edges, p) };
         }
         if silent {
             // SAFETY: no arena slice is alive.
@@ -1322,10 +864,12 @@ unsafe fn run_plan<N: Node>(
             if has_events {
                 // SAFETY: R1 for the slots of the op's connections, all held
                 // by this plan.
-                unsafe { open_outputs(cx, &ev, op, rec.sc) };
+                unsafe { events::open_outputs(cx, &ev, op, win.end, rec.sc, rec.delivery) };
                 // SAFETY: as above. No reference into the event arena is
                 // alive, and every upstream op ran earlier in this run.
-                unsafe { open_inputs(cx, &ev, rec.pipeline, rec.sc, rec.delivery, op, win) };
+                unsafe {
+                    events::open_inputs(cx, &ev, rec.pipeline, rec.sc, rec.delivery, op, win)
+                };
             }
             let cap = rec.sc.params_cap;
             rec.pipeline
@@ -1368,7 +912,7 @@ unsafe fn run_plan<N: Node>(
                 unsafe { call_node(cx, w, node, op, ports, events) };
                 // SAFETY: R1 for the slots of the op's connections. The
                 // node's views are gone.
-                unsafe { close_outputs(cx, &ev, op, rec.sc, run.frame, rec.delivery) };
+                unsafe { events::close_outputs(cx, &ev, op, rec.sc, run.frame, rec.delivery) };
             } else {
                 let mut no_items: [MaybeUninit<EventIn<N::Event>>; 0] = [];
                 let mut no_ports: [OutCursor; 0] = [];
@@ -1383,16 +927,91 @@ unsafe fn run_plan<N: Node>(
         }
         // SAFETY: R1 for the lines. No mutable arena slice is alive.
         unsafe { write_lines(cx, w, ports.outs) };
+        let end = pf + prefill[pf..].partition_point(|p| p.key <= PrefillEntry::after_op(i as u32));
+        // SAFETY: R1 for the prefilled lines (caller). No mutable arena slice
+        // is alive.
+        unsafe { mix::write_prefill(cx, w, &prefill[pf..end], inputs, io_start) };
+        pf = end;
         // SAFETY: R1 for the edges and lines. No mutable arena slice is alive.
-        unsafe { mix_app_outs(cx, w, &edges[op.app_out.range()], io, io_start) };
+        unsafe { mix::mix_app_outs(cx, w, app_out, io, io_start) };
+        i += 1;
     }
+    // SAFETY: R1 for the prefilled lines (caller). No mutable arena slice is
+    // alive.
+    unsafe { mix::write_prefill(cx, w, &prefill[pf..], inputs, io_start) };
+}
+
+// ===== growth =====
+
+/// Starts every growth of `plan`, handing abandoned rings back.
+///
+/// # Safety
+///
+/// R1: the runner holds `plan`.
+unsafe fn start_growths<N: Node>(
+    t: &Tables<N::State>,
+    reporter: &mut Reporter<N>,
+    stats: &Stats,
+    plan: &mut Plan<N>,
+) {
+    for g in plan.grows.iter_mut() {
+        let line = g.line;
+        // SAFETY: R1: the runner holds `plan`, which refers to `line`. The
+        // closure touches only this line.
+        let back = unsafe { t.with_line(line, |l| l.start_growth(g)) };
+        if let Some(ring) = back {
+            reporter.send(Report::RingBack(ring), stats);
+        }
+    }
+}
+
+/// Takes one growth step on each of `lines`, reporting each growth that
+/// completes.
+///
+/// # Safety
+///
+/// R1 for every line.
+unsafe fn step_lines<N: Node>(
+    cx: &Ctx<'_, N>,
+    reporter: &mut Reporter<N>,
+    lines: impl Iterator<Item = u32>,
+) {
+    let block = cx.block;
+    for line in lines {
+        // SAFETY: R1 for the line (caller). The closure touches only it.
+        let grown = unsafe { cx.t.with_line(line, |l| l.step(block)) };
+        if let Some(gr) = grown {
+            reporter.send(
+                Report::LineGrown {
+                    line,
+                    generation: gr.generation,
+                    len: gr.len,
+                    old: gr.old,
+                },
+                &cx.core.stats,
+            );
+        }
+    }
+}
+
+/// Whether every growth of `plan` is complete.
+///
+/// # Safety
+///
+/// R1: the runner holds `plan`.
+unsafe fn growth_complete<N: Node>(t: &Tables<N::State>, plan: &Plan<N>) -> bool {
+    plan.grows.iter().all(|g| {
+        // SAFETY: R1: the plan refers to the line. No mutable access to it
+        // is in progress.
+        unsafe { t.with_line_ref(g.line, |l| l.growth_done(g.generation)) }
+    })
 }
 
 // ===== the runner =====
 
 /// The audio-private state: the running and scheduled plans, the message
-/// pipeline, the event scratch, the refused pushes, the delivery counts and
-/// the frame counter.
+/// pipeline, the per-run scratch, the prefill map, the refused pushes, the
+/// delivery counts and the frame counter.
 ///
 /// It lives in an [`Engine`] and is reached only with the runner role.
 pub(crate) struct Runner<N: Node> {
@@ -1404,6 +1023,22 @@ pub(crate) struct Runner<N: Node> {
     pushes: PushTally,
     delivery: DeliveryStats,
     frame: u64,
+    /// The adoption frame of the running plan, as reported to nodes.
+    adopted_at: u64,
+    /// The adoption frame of the running plan, as it happened.
+    adopt_frame: u64,
+    /// The engine frame at which the scheduled plan was taken.
+    take_frame: u64,
+    /// The scheduled plan's growths have started.
+    grows_started: bool,
+    /// The scheduled plan's adoption waited for its growth.
+    waited: bool,
+    /// The scheduled plan's prefilled lines, mapped onto the running plan.
+    prefill: Box<[PrefillEntry]>,
+    prefill_len: usize,
+    /// For a mutant only: lines of displaced plans still stepped.
+    retired_lines: Box<[u32]>,
+    retired_len: usize,
 }
 
 impl<N: Node> Runner<N> {
@@ -1413,6 +1048,12 @@ impl<N: Node> Runner<N> {
         reporter: Reporter<N>,
         pipeline: Pipeline<N::Event>,
     ) -> Self {
+        let lines = config.max_delay_lines as usize;
+        let retired = if MUTANT_GROWTH_STEPS_RETIRED_PLAN {
+            lines
+        } else {
+            0
+        };
         Runner {
             current: None,
             scheduled: None,
@@ -1422,6 +1063,15 @@ impl<N: Node> Runner<N> {
             pushes: PushTally::default(),
             delivery: DeliveryStats::default(),
             frame: 0,
+            adopted_at: 0,
+            adopt_frame: 0,
+            take_frame: 0,
+            grows_started: false,
+            waited: false,
+            prefill: vec![PrefillEntry::EMPTY; lines].into_boxed_slice(),
+            prefill_len: 0,
+            retired_lines: vec![NONE; retired].into_boxed_slice(),
+            retired_len: 0,
         }
     }
 
@@ -1443,10 +1093,10 @@ impl<N: Node> Runner<N> {
         let frames = io.frames;
         silence(io);
         self.pipeline.collect();
-        if let Some(plan) = core.mailbox.take()
-            && let Some(old) = self.scheduled.replace(plan)
-        {
-            self.reporter.send(Report::Retired(old), &core.stats);
+        if let Some(plan) = core.mailbox.take() {
+            // SAFETY: forwarded from the caller (runner role). The runner now
+            // holds `plan`.
+            unsafe { self.take(core, plan) };
         }
         let block = core.config.max_block as usize;
         let mut any = self.current.is_some();
@@ -1465,6 +1115,120 @@ impl<N: Node> Runner<N> {
         }
     }
 
+    /// Takes `plan` from the mailbox as the scheduled plan, retiring a plan
+    /// that was already waiting.
+    ///
+    /// # Safety
+    ///
+    /// As [`process`](Self::process).
+    unsafe fn take(&mut self, core: &Core<N>, mut plan: Box<Plan<N>>) {
+        if let Some(old) = self.scheduled.take() {
+            if MUTANT_GROWTH_STEPS_RETIRED_PLAN {
+                for g in old.grows.iter() {
+                    if self.retired_len < self.retired_lines.len() {
+                        self.retired_lines[self.retired_len] = g.line;
+                        self.retired_len += 1;
+                    }
+                }
+            }
+            if !MUTANT_PREFILL_WRITES_RETIRED_PLAN {
+                self.prefill_len = 0;
+            }
+            self.reporter.send(Report::Retired(old), &core.stats);
+        }
+        self.take_frame = self.frame;
+        self.grows_started = false;
+        self.waited = false;
+        if core.config.tap_crossing == TapCrossing::AtAdoption && !MUTANT_GROWTH_STARTS_AT_ADOPTION
+        {
+            // SAFETY: R1: the runner holds `plan`.
+            unsafe { start_growths(&core.tables, &mut self.reporter, &core.stats, &mut plan) };
+            self.grows_started = true;
+        }
+        self.scheduled = Some(plan);
+        self.build_prefill();
+    }
+
+    /// Maps the scheduled plan's prefill table onto the running plan.
+    fn build_prefill(&mut self) {
+        let Runner {
+            current,
+            scheduled,
+            prefill,
+            prefill_len,
+            ..
+        } = self;
+        let Some(plan) = scheduled.as_deref() else {
+            return;
+        };
+        let cur = current.as_deref();
+        for p in plan.prefill.iter() {
+            if *prefill_len >= prefill.len() {
+                break;
+            }
+            let entry = match p.source {
+                PrefillSource::Node {
+                    slot,
+                    inc,
+                    port,
+                    channel,
+                } => {
+                    let found = cur.and_then(|c| {
+                        let k = c
+                            .op_index
+                            .binary_search_by_key(&(slot, inc), |o| (o.slot, o.inc))
+                            .ok()?;
+                        let op_i = c.op_index[k].op;
+                        let op = c.ops.get(op_i as usize)?;
+                        if u32::from(port) >= op.outputs.len {
+                            return None;
+                        }
+                        let out = c
+                            .out_ports
+                            .get(op.outputs.start as usize + usize::from(port))?;
+                        if channel >= out.channels {
+                            return None;
+                        }
+                        let buf = *c.bufs.get(out.bufs as usize + usize::from(channel))?;
+                        Some((op_i, buf))
+                    });
+                    match found {
+                        Some((op, buf)) => PrefillEntry {
+                            key: PrefillEntry::after_op(op),
+                            line: p.line,
+                            buf,
+                            app: NONE,
+                        },
+                        None => PrefillEntry {
+                            key: PrefillEntry::SILENT,
+                            line: p.line,
+                            buf: NONE,
+                            app: NONE,
+                        },
+                    }
+                }
+                PrefillSource::App { channel } => {
+                    let feed = cur
+                        .and_then(|c| c.feeds.iter().find(|f| f.channel == channel))
+                        .map(|f| f.buf);
+                    PrefillEntry {
+                        key: PrefillEntry::FEEDS,
+                        line: p.line,
+                        buf: feed.unwrap_or(NONE),
+                        app: if feed.is_some() {
+                            NONE
+                        } else {
+                            u32::from(channel)
+                        },
+                    }
+                }
+            };
+            prefill[*prefill_len] = entry;
+            *prefill_len += 1;
+        }
+        prefill[..*prefill_len].sort_unstable_by_key(|p| p.key);
+    }
+
     /// Renders one chunk of `len` frames at offset `off` of the call. Returns
     /// whether a plan rendered any of it.
     ///
@@ -1480,66 +1244,116 @@ impl<N: Node> Runner<N> {
     ) -> bool {
         let cx = Ctx::new(core);
         let start = self.frame;
-        let split = self
+        let at_adoption = core.config.tap_crossing == TapCrossing::AtAdoption;
+        if at_adoption {
+            // SAFETY: forwarded from the caller.
+            unsafe { self.step_held(&cx) };
+        }
+        let mut split = self
             .scheduled
             .as_deref()
             .and_then(|p| adoption_point(p.when, start, len));
+        if at_adoption && split.is_some() {
+            if !self.grows_started
+                && let Some(plan) = self.scheduled.as_deref_mut()
+            {
+                // SAFETY: R1: the runner holds the scheduled plan.
+                unsafe { start_growths(cx.t, &mut self.reporter, &core.stats, plan) };
+                self.grows_started = true;
+            }
+            let done = self.scheduled.as_deref().is_some_and(|p| {
+                // SAFETY: R1: the runner holds the scheduled plan.
+                unsafe { growth_complete(cx.t, p) }
+            });
+            if !done && !MUTANT_ADOPT_BEFORE_GROWTH {
+                split = None;
+                self.waited = true;
+            }
+        }
         if let Some((0, late)) = split {
             // SAFETY: forwarded from the caller (runner role).
             unsafe { self.adopt(&cx, start, late, start) };
         }
-        // SAFETY: forwarded from the caller.
-        unsafe { self.step_growth(&cx) };
+        if !at_adoption {
+            // SAFETY: forwarded from the caller.
+            unsafe { self.step_growth(&cx) };
+        }
 
-        let mid = split.map(|(k, _)| k).filter(|&k| k > 0);
-        let c = Chunk {
-            cur: self.current.as_deref().map(|p| p as &dyn Lookup),
-            next: self.scheduled.as_deref().map(|p| p as &dyn Lookup),
-            split: mid,
-            start,
-        };
-        self.pipeline.route(&c, &mut self.delivery);
+        let mid = split
+            .map(|(k, _)| k as usize)
+            .filter(|&k| k > 0 && k < len);
+        {
+            let t = cx.t;
+            let asleep = |slot: u32| -> bool {
+                // SAFETY: R1: routing asks only about instances a held plan
+                // runs, so a held plan refers to `slot`.
+                unsafe { t.asleep(slot) }
+            };
+            let c = Chunk {
+                cur: self.current.as_deref().map(|p| p as &dyn Lookup),
+                next: self.scheduled.as_deref().map(|p| p as &dyn Lookup),
+                split: mid.map(|k| k as u32),
+                start,
+            };
+            self.pipeline.route_with(&c, &asleep, &mut self.delivery);
+        }
 
-        let rendered = match mid {
-            Some(k) => {
-                let k = k as usize;
-                let first = Run {
-                    off,
-                    a: 0,
-                    n: k,
-                    frame: start,
-                };
-                // SAFETY: forwarded from the caller.
-                unsafe { self.run_current(&cx, io, first) };
-                let at = start + k as u64;
+        let period = core.config.gate_period;
+        let mut rendered = false;
+        let mut pos = 0_usize;
+        while pos < len {
+            if mid == Some(pos) {
+                let at = start + pos as u64;
                 // SAFETY: forwarded from the caller.
                 unsafe { self.adopt(&cx, at, 0, start) };
-                // SAFETY: forwarded. Growths that just started take their
-                // first step before the new plan writes anything.
-                unsafe { self.step_growth(&cx) };
-                let second = Run {
-                    off,
-                    a: k,
-                    n: len - k,
-                    frame: at,
-                };
-                // SAFETY: forwarded from the caller.
-                unsafe { self.run_current(&cx, io, second) };
-                true
+                if !at_adoption {
+                    // SAFETY: forwarded. Growths that just started take their
+                    // first step before the new plan writes anything.
+                    unsafe { self.step_growth(&cx) };
+                }
             }
-            None => {
-                let had = self.current.is_some();
-                let whole = Run {
-                    off,
-                    a: 0,
-                    n: len,
-                    frame: start,
-                };
-                // SAFETY: forwarded from the caller.
-                unsafe { self.run_current(&cx, io, whole) };
-                had
+            let frame = start + pos as u64;
+            let mut end = len;
+            if let Some(k) = mid
+                && k > pos
+            {
+                end = end.min(k);
             }
-        };
+            let has_groups = self
+                .current
+                .as_deref()
+                .is_some_and(|p| !p.groups.is_empty());
+            if let Some(p) = period
+                && !MUTANT_GATE_GRID_UNSPLIT
+                && (has_groups || MUTANT_GROUPLESS_SUSPENDABLE)
+            {
+                let p = u64::from(p);
+                let next = (frame / p + 1) * p;
+                end = end.min(pos + (next - frame) as usize);
+            }
+            if MUTANT_PARAM_EVENT_SPLITS_RUN && pos == 0 && len >= 2 {
+                end = end.min(len / 2);
+            }
+            let at_adopt = self.current.is_some() && frame == self.adopt_frame;
+            let mut decide = match period {
+                None => !MUTANT_GATE_DECIDES_PER_BLOCK || (off == 0 && pos == 0),
+                Some(p) => frame % u64::from(p) == 0 || at_adopt,
+            };
+            if MUTANT_SPLIT_RUN_NOT_REDECIDED && at_adopt && pos > 0 {
+                decide = false;
+            }
+            let run = Run {
+                off,
+                a: pos,
+                n: end - pos,
+                frame,
+            };
+            rendered |= self.current.is_some();
+            // SAFETY: forwarded from the caller.
+            unsafe { self.run_current(&cx, io, run, decide) };
+            pos = end;
+        }
+
         let end = start + len as u64;
         self.pipeline
             .end_chunk(end, &core.credits, &core.seek_credits);
@@ -1547,16 +1361,18 @@ impl<N: Node> Runner<N> {
         core.stats.add_pushes(&pushes);
         let delivery = core::mem::take(&mut self.delivery);
         core.stats.add_delivery(&delivery);
+        core.stats.add_fill_crossfades(cx.fills.get());
         self.frame = end;
         rendered
     }
 
-    /// Runs the current plan, if any, over `run`.
+    /// Runs the current plan, if any, over `run`: decides its groups if
+    /// `decide`, resumes what must resume, then runs its ops.
     ///
     /// # Safety
     ///
     /// As [`process`](Self::process).
-    unsafe fn run_current(&mut self, cx: &Ctx<'_, N>, io: &mut Io<'_, '_>, run: Run) {
+    unsafe fn run_current(&mut self, cx: &Ctx<'_, N>, io: &mut Io<'_, '_>, run: Run, decide: bool) {
         if run.n == 0 {
             return;
         }
@@ -1567,6 +1383,9 @@ impl<N: Node> Runner<N> {
             reporter,
             pushes,
             delivery,
+            prefill,
+            prefill_len,
+            adopted_at,
             ..
         } = self;
         let Some(plan) = current.as_deref_mut() else {
@@ -1580,17 +1399,22 @@ impl<N: Node> Runner<N> {
         };
         // SAFETY: the caller holds the runner role, and the runner holds
         // `plan` as its running plan, which gives R1 for its slots.
-        unsafe { run_plan(cx, plan, &mut rec, reporter, io, run) };
+        unsafe { groups::begin_run(cx, &*plan, run, decide, *adopted_at, &mut rec, reporter) };
+        let prefill = &prefill[..*prefill_len];
+        // SAFETY: as above; the runner also holds the scheduled plan whose
+        // lines `prefill` names.
+        unsafe { run_plan(cx, plan, &mut rec, reporter, io, run, prefill, *adopted_at) };
         self.sc.edit_live = false;
     }
 
     /// Makes the scheduled plan current at engine frame `frame`, `late` frames
     /// after its requested frame, in the chunk that starts at `start`.
     ///
-    /// It starts the plan's growths, discards what dropped event connections
-    /// carry, records the edit resets, applies its event ring requests, its
-    /// taps and its edge requests, settles the timed sends, reports the
-    /// adoption and retires the previous plan.
+    /// It starts the plan's growths unless they started at the take, counts
+    /// short prefills, discards what dropped event connections carry, records
+    /// the edit resets, applies its event ring requests and taps, settles the
+    /// timed sends, carries the groups across, applies its edge requests,
+    /// reports the adoption and retires the previous plan.
     ///
     /// # Safety
     ///
@@ -1600,7 +1424,7 @@ impl<N: Node> Runner<N> {
             return;
         };
         debug_assert!(
-            plan.ops.windows(2).all(|w| w[0].level <= w[1].level),
+            plan.levels.is_empty() || plan.ops.windows(2).all(|w| w[0].level <= w[1].level),
             "ops run level by level"
         );
         debug_assert!(
@@ -1610,19 +1434,31 @@ impl<N: Node> Runner<N> {
             "every instance a plan runs is one it refers to"
         );
         let stats = &cx.core.stats;
-        for g in plan.grows.iter_mut() {
-            let line = g.line;
-            // SAFETY: R1: the runner now holds `plan`, which refers to
-            // `line`. The closure touches only this line.
-            let back = unsafe { cx.t.with_line(line, |l| l.start_growth(g)) };
-            if let Some(ring) = back {
-                self.reporter.send(Report::RingBack(ring), stats);
+        if !self.grows_started {
+            // SAFETY: R1: the runner holds `plan`.
+            unsafe { start_growths(cx.t, &mut self.reporter, stats, &mut plan) };
+        }
+        self.grows_started = false;
+        if !plan.prefill.is_empty() && !MUTANT_PREFILL_SHORT_UNCOUNTED {
+            let ahead = frame.saturating_sub(self.take_frame);
+            let short = plan
+                .prefill
+                .iter()
+                .filter(|p| u64::from(p.max_tap) > ahead)
+                .count();
+            stats.add_prefill_short(short as u64);
+        }
+        self.prefill_len = 0;
+        if self.waited {
+            if !MUTANT_GROWTH_WAIT_UNCOUNTED {
+                stats.add_waited_for_growth();
             }
+            self.waited = false;
         }
         // SAFETY: R1: the runner holds both the plan it runs and `plan`, so
         // every event-edge slot either refers to.
         unsafe {
-            edit_events(
+            events::edit_events(
                 cx,
                 self.current.as_deref(),
                 &plan,
@@ -1668,16 +1504,58 @@ impl<N: Node> Runner<N> {
             // connections. The closure touches only this slot.
             unsafe { cx.core.event_slots.with_slot(e.slot, |s| s.tap = tap) };
         }
-        let fl = cx.fl;
-        for s in plan.starts.iter() {
-            // SAFETY: R1: the runner holds `plan`, which refers to every edge
-            // its requests name. The closure touches only this edge.
-            unsafe { cx.t.with_edge(s.slot, |e| e.apply(s, fl)) };
+        let n_in = plan.event_ins.len().min(self.sc.susp_reset.len());
+        self.sc.susp_reset[..n_in].fill(false);
+        let n_ops = plan.ops.len().min(self.sc.seg_at.len());
+        self.sc.seg_at[..n_ops].fill(NONE);
+        for (gi, g) in plan.groups.iter().enumerate() {
+            if !g.segment.is_empty()
+                && let Some(x) = self.sc.seg_at.get_mut(g.segment.start as usize)
+            {
+                *x = gi as u32;
+            }
         }
         self.pipeline
             .adopt(&*plan, frame, start, &mut self.delivery);
+        {
+            let mut rec = Records {
+                pipeline: &mut self.pipeline,
+                sc: &mut self.sc,
+                pushes: &mut self.pushes,
+                delivery: &mut self.delivery,
+            };
+            // SAFETY: R1: the runner holds both plans. Edge requests have not
+            // been applied yet, so edges into asleep readers are caught up
+            // first.
+            unsafe {
+                groups::adopt_groups(
+                    cx,
+                    self.current.as_deref(),
+                    &plan,
+                    frame,
+                    &mut rec,
+                    &mut self.reporter,
+                );
+            };
+        }
+        let fl = cx.fl;
+        let exact = cx.core.config.tap_crossing == TapCrossing::AtAdoption;
+        let mut deferred = 0_u64;
+        for s in plan.starts.iter() {
+            // SAFETY: R1: the runner holds `plan`, which refers to every edge
+            // its requests name. The closure touches only this edge.
+            let a = unsafe { cx.t.with_edge(s.slot, |e| e.apply(s, fl, exact)) };
+            deferred += u64::from(a.deferred);
+        }
+        stats.add_retaps_deferred(deferred);
         let id = plan.id;
         let old = self.current.replace(plan);
+        self.adopt_frame = frame;
+        self.adopted_at = if MUTANT_ADOPTED_AT_SCHEDULED_FRAME {
+            frame - late
+        } else {
+            frame
+        };
         stats.set_current(id);
         if late > 0 {
             stats.add_late(late);
@@ -1707,32 +1585,51 @@ impl<N: Node> Runner<N> {
         }
     }
 
-    /// Takes one growth step on every line the current plan grows. It reports
-    /// each growth that completes.
+    /// Takes one growth step on every line the current plan grows
+    /// (`TapCrossing::Settle`).
     ///
     /// # Safety
     ///
     /// As [`process`](Self::process).
     unsafe fn step_growth(&mut self, cx: &Ctx<'_, N>) {
-        let Some(plan) = self.current.as_deref() else {
+        let Runner {
+            current, reporter, ..
+        } = self;
+        let Some(plan) = current.as_deref() else {
             return;
         };
-        for g in plan.grows.iter() {
-            let block = cx.block;
-            // SAFETY: R1: the current plan refers to the line. The closure
-            // touches only this line.
-            let grown = unsafe { cx.t.with_line(g.line, |l| l.step(block)) };
-            if let Some(gr) = grown {
-                self.reporter.send(
-                    Report::LineGrown {
-                        line: g.line,
-                        generation: gr.generation,
-                        len: gr.len,
-                        old: gr.old,
-                    },
-                    &cx.core.stats,
-                );
-            }
+        // SAFETY: R1: the current plan refers to every line it grows.
+        unsafe { step_lines(cx, reporter, plan.grows.iter().map(|g| g.line)) };
+    }
+
+    /// Takes one growth step on every line of every plan held
+    /// (`TapCrossing::AtAdoption`). A line in both plans is stepped twice.
+    ///
+    /// # Safety
+    ///
+    /// As [`process`](Self::process).
+    unsafe fn step_held(&mut self, cx: &Ctx<'_, N>) {
+        let Runner {
+            current,
+            scheduled,
+            reporter,
+            retired_lines,
+            retired_len,
+            ..
+        } = self;
+        for plan in [current.as_deref(), scheduled.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            // SAFETY: R1: the runner holds `plan`, which refers to every line
+            // it grows.
+            unsafe { step_lines(cx, reporter, plan.grows.iter().map(|g| g.line)) };
+        }
+        if MUTANT_GROWTH_STEPS_RETIRED_PLAN {
+            let lines = retired_lines[..*retired_len].iter().copied();
+            // SAFETY: none. This mutant breaks R1 on purpose: it steps lines
+            // of plans already handed back. Loom must report the race.
+            unsafe { step_lines(cx, reporter, lines) };
         }
     }
 
@@ -1757,6 +1654,10 @@ impl<N: Node> Runner<N> {
         };
         core.stats.add_delivery(&gone);
         self.sc.edit_live = false;
+        self.prefill_len = 0;
+        self.retired_len = 0;
+        self.grows_started = false;
+        self.waited = false;
     }
 }
 
@@ -1851,10 +1752,11 @@ mod tests {
     use crate::audio::Audio;
     use crate::config::Env;
     use crate::control::Control;
-    use crate::desc::Description;
+    use crate::desc::{Description, GroupId};
+    use crate::event::Incoming;
     use crate::ids::NodeId;
-    use crate::node::{EventPorts, Ports};
-    use crate::time::Time;
+    use crate::node::{EventPorts, GateContext, Ports, Resume};
+    use crate::time::{Change, Time};
     use std::sync::Arc as StdArc;
     use std::sync::atomic::{
         AtomicU64 as StdAtomicU64, AtomicUsize as StdAtomicUsize, Ordering as StdOrdering,
@@ -1894,12 +1796,29 @@ mod tests {
         assert_eq!(b, [0.0, 0.0], "a short channel is zeroed whole");
     }
 
+    #[test]
+    fn a_forced_gone_edge_keeps_its_tap_move() {
+        let mut e = EdgeSlot::EMPTY;
+        e.fade = Fade::STEADY;
+        e.queued = Some(crate::shared::Queued {
+            tap: 4,
+            wait_line: NONE,
+            fresh: crate::plan::FreshRead::Silence,
+            exact: false,
+        });
+        force_gone(&mut e);
+        assert!(e.is_gone());
+        assert_eq!(e.queued, None);
+        assert_eq!(e.next.map(|q| q.tap), Some(4));
+    }
+
     // ===== events, end to end =====
 
     const LOG: usize = 32;
     const FEED_CHANGED: u16 = 201;
     const LEAVING: u16 = 202;
     const SEEK: u16 = 203;
+    const SUSPENDED: u16 = 204;
 
     /// What a sink saw, without allocating on the audio thread.
     struct Log {
@@ -1949,6 +1868,8 @@ mod tests {
             Incoming::Reset(ResetCause::FeedChanged) => FEED_CHANGED,
             Incoming::Reset(ResetCause::Leaving) => LEAVING,
             Incoming::Reset(ResetCause::Seek) => SEEK,
+            Incoming::Reset(ResetCause::Suspended) => SUSPENDED,
+            Incoming::Reset(_) => 0,
         }
     }
 
@@ -2225,5 +2146,122 @@ mod tests {
         blocks(&mut audio, 2);
         assert_eq!(log.take(), vec![on(11, 1), on(12, 2)]);
         assert_eq!(control.status().pushes.delay_full, 1);
+    }
+
+    // ===== groups, end to end =====
+
+    /// What a member saw.
+    #[derive(Default)]
+    struct Seen {
+        processed: StdAtomicUsize,
+        resumes: StdAtomicUsize,
+        resumed_frames: StdAtomicU64,
+        resumed_since: StdAtomicU64,
+        adopted_at: StdAtomicU64,
+    }
+
+    enum Gn {
+        /// Runs its group while parameter 0 is above 0.5.
+        Gate,
+        /// Outputs 1.0, and records what it sees.
+        Member(StdArc<Seen>),
+    }
+
+    impl Node for Gn {
+        type State = ();
+        type Event = ();
+        fn ports(&self) -> Ports<'_> {
+            match self {
+                Gn::Gate => Ports::NONE,
+                Gn::Member(_) => Ports::new(&[], &[1]),
+            }
+        }
+        fn param_count(&self) -> u16 {
+            match self {
+                Gn::Gate => 1,
+                Gn::Member(_) => 0,
+            }
+        }
+        fn param_default(&self, _index: crate::ids::ParamIndex) -> f64 {
+            1.0
+        }
+        fn compatible_with(&self, older: &Self) -> bool {
+            core::mem::discriminant(self) == core::mem::discriminant(older)
+        }
+        fn make_state(&self, _env: &Env) {}
+        fn process(&self, _state: &mut (), cx: &mut Process<'_>) {
+            if let Gn::Member(seen) = self {
+                seen.processed.fetch_add(1, StdOrdering::SeqCst);
+                seen.adopted_at.store(cx.adopted_at(), StdOrdering::SeqCst);
+                cx.outputs().port(0).fill(1.0);
+            }
+        }
+        fn gate(&self, _state: &(), cx: &GateContext<'_>) -> bool {
+            cx.param(0) > 0.5
+        }
+        fn resume(&self, _state: &mut (), resume: Resume) {
+            if let Gn::Member(seen) = self {
+                seen.resumes.fetch_add(1, StdOrdering::SeqCst);
+                seen.resumed_frames
+                    .store(resume.frames, StdOrdering::SeqCst);
+                seen.resumed_since.store(resume.since, StdOrdering::SeqCst);
+            }
+        }
+    }
+
+    const GATE: NodeId = NodeId(10);
+    const MEMBER: NodeId = NodeId(11);
+
+    fn gn_block(audio: &mut Audio<Gn>) -> [f32; 16] {
+        let mut out = [9.0_f32; 16];
+        let inputs: [&[f32]; 0] = [];
+        let mut outs: [&mut [f32]; 1] = [&mut out];
+        let done = audio.process(Io::new(16, &inputs, &mut outs));
+        assert_eq!(done, Processed::Rendered);
+        out
+    }
+
+    #[test]
+    fn a_gate_suspends_and_resumes_its_group() {
+        let mut c = Config::new(48_000, 16);
+        c.fade_frames = 0;
+        c.max_nodes = 4;
+        c.max_connections = 4;
+        c.max_fading_nodes = 4;
+        c.max_fading_connections = 4;
+        c.max_delay_lines = 4;
+        let (mut control, mut audio) = crate::new::<Gn>(c).expect("a valid config");
+        let seen = StdArc::new(Seen::default());
+        let mut d = Description::new();
+        d.add(GATE, Gn::Gate)
+            .add(MEMBER, Gn::Member(seen.clone()))
+            .connect_output(MEMBER.port(0), 0)
+            .group(GroupId(1), GATE, [MEMBER]);
+        control.publish(d, When::Asap).expect("compiles");
+        assert_eq!(gn_block(&mut audio), [1.0; 16]);
+        assert_eq!(seen.adopted_at.load(StdOrdering::SeqCst), 0);
+        MEMBER_VISITS.with(|v| v.set(0));
+
+        let off = Change::Step(0.0);
+        assert_eq!(control.set_param(GATE, 0, off, Time::Now), Ok(()));
+        assert_eq!(
+            gn_block(&mut audio),
+            [1.0; 16],
+            "decided at 16 with the records before the change"
+        );
+        let before = seen.processed.load(StdOrdering::SeqCst);
+        assert_eq!(gn_block(&mut audio), [0.0; 16], "suspended at 32");
+        let on = Change::Step(1.0);
+        assert_eq!(control.set_param(GATE, 0, on, Time::Now), Ok(()));
+        assert_eq!(gn_block(&mut audio), [0.0; 16], "still suspended at 48");
+        assert_eq!(seen.processed.load(StdOrdering::SeqCst), before);
+        assert_eq!(MEMBER_VISITS.with(Cell::get), 0, "no member op was visited");
+        assert_eq!(gn_block(&mut audio), [1.0; 16], "resumed at 64");
+        assert_eq!(seen.resumes.load(StdOrdering::SeqCst), 1);
+        assert_eq!(seen.resumed_frames.load(StdOrdering::SeqCst), 32);
+        assert_eq!(seen.resumed_since.load(StdOrdering::SeqCst), 32);
+        let stats = control.group_stats(GroupId(1)).expect("the group exists");
+        assert_eq!((stats.suspended_runs, stats.frames_skipped), (2, 32));
+        assert_eq!(stats.wakes, 0);
     }
 }

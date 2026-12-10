@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use crate::desc::Description;
+use crate::desc::{Description, GroupId};
 use crate::ids::{Endpoint, NodeId, ParamIndex, PortRef};
 use crate::node::Node;
 
@@ -44,8 +44,8 @@ impl std::error::Error for ConfigError {}
 pub enum CompileError {
     /// Two nodes share an identity.
     DuplicateNode(NodeId),
-    /// A connection, feed or initial parameter names a node that is not in
-    /// the description.
+    /// A connection, feed, initial parameter or group names a node that is
+    /// not in the description.
     UnknownNode(NodeId),
     /// A connection or feed names a port the node does not have. Event ports
     /// are reported as `EventInput`, `EventOutput` or `SendFeed`.
@@ -161,6 +161,81 @@ pub enum CompileError {
         /// The cap.
         max: u64,
     },
+
+    // ----- new in version 0.3 -----
+    /// Two groups share an identity.
+    DuplicateGroup(GroupId),
+    /// A node is a member of two groups, or is listed twice in one, in which
+    /// case `first` and `second` are equal.
+    NodeInTwoGroups {
+        /// The node.
+        node: NodeId,
+        /// The group that lists it first.
+        first: GroupId,
+        /// The group that lists it again.
+        second: GroupId,
+    },
+    /// A gate is a member of a group, its own or another. Groups do not nest.
+    GateInGroup {
+        /// The group the gate decides.
+        group: GroupId,
+        /// The gate.
+        gate: NodeId,
+    },
+    /// A path, audio or event, leaves the group and re-enters it.
+    GroupNotConvex {
+        /// The group.
+        group: GroupId,
+        /// The first node outside the group on such a path.
+        via: NodeId,
+    },
+    /// Under [`RunOrder::Description`](crate::RunOrder::Description), the
+    /// members of a group are not contiguous in description order.
+    GroupNotContiguous(GroupId),
+    /// More groups than `max_groups`.
+    TooManyGroups {
+        /// Groups in the description.
+        count: usize,
+        /// The cap.
+        cap: u32,
+    },
+    /// More group memberships than `max_group_members`.
+    TooManyGroupMembers {
+        /// Memberships in the description.
+        count: usize,
+        /// The cap.
+        cap: u32,
+    },
+    /// No free group slot, because older plans in flight still hold them.
+    /// Publish again after [`collect`](crate::Control::collect).
+    GroupSlotsBusy,
+    /// Under [`RunOrder::Description`](crate::RunOrder::Description), a
+    /// connection runs from a node to an earlier one. The first such
+    /// connection is named: audio connections first, then event connections,
+    /// each in description order.
+    OutOfOrder {
+        /// The connection's source.
+        from: Endpoint,
+        /// The connection's destination.
+        to: Endpoint,
+    },
+    /// Under [`TapCrossing::AtAdoption`](crate::TapCrossing::AtAdoption), a
+    /// plan scheduled with [`When::AtFrame`](crate::When::AtFrame) cannot
+    /// finish growing its delay lines before its frame, even if the audio
+    /// thread takes it at once.
+    GrowthTooSlow {
+        /// The blocks its growth takes.
+        blocks: u32,
+        /// Frames from now to the scheduled frame.
+        frames_left: u64,
+    },
+    /// Under [`BusyRetap::Refuse`](crate::BusyRetap::Refuse), a tap change
+    /// targets a connection that control cannot prove settled at the
+    /// adoption frame.
+    RetapWhileFading {
+        /// The destination of the connection.
+        to: Endpoint,
+    },
 }
 
 impl fmt::Display for CompileError {
@@ -233,6 +308,49 @@ impl fmt::Display for CompileError {
             }
             CompileError::EventDelayMemory { needed, max } => {
                 write!(f, "event rings need {needed} bytes; the cap is {max}")
+            }
+            CompileError::DuplicateGroup(id) => write!(f, "group {id} is declared twice"),
+            CompileError::NodeInTwoGroups {
+                node,
+                first,
+                second,
+            } => {
+                if first == second {
+                    write!(f, "node {node} is listed twice in group {first}")
+                } else {
+                    write!(f, "node {node} is in groups {first} and {second}")
+                }
+            }
+            CompileError::GateInGroup { group, gate } => {
+                write!(f, "the gate {gate} of group {group} is itself a group member")
+            }
+            CompileError::GroupNotConvex { group, via } => {
+                write!(f, "a path leaves group {group} through node {via} and re-enters it")
+            }
+            CompileError::GroupNotContiguous(id) => {
+                write!(f, "the members of group {id} are not contiguous in description order")
+            }
+            CompileError::TooManyGroups { count, cap } => {
+                write!(f, "{count} groups exceed the cap of {cap}")
+            }
+            CompileError::TooManyGroupMembers { count, cap } => {
+                write!(f, "{count} group memberships exceed the cap of {cap}")
+            }
+            CompileError::GroupSlotsBusy => {
+                write!(f, "every group slot is held by a plan in flight")
+            }
+            CompileError::OutOfOrder { from, to } => {
+                write!(f, "the connection from {from} to {to} runs against description order")
+            }
+            CompileError::GrowthTooSlow {
+                blocks,
+                frames_left,
+            } => write!(
+                f,
+                "delay lines need {blocks} blocks to grow, but only {frames_left} frames remain"
+            ),
+            CompileError::RetapWhileFading { to } => {
+                write!(f, "a delay change into {to} would land while it is still fading")
             }
         }
     }
@@ -344,3 +462,34 @@ impl fmt::Display for TakeError {
 }
 
 impl std::error::Error for TakeError {}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_errors_display() {
+        let twice = CompileError::NodeInTwoGroups {
+            node: NodeId(1),
+            first: GroupId(2),
+            second: GroupId(2),
+        };
+        assert!(twice.to_string().contains("listed twice"));
+        let two = CompileError::NodeInTwoGroups {
+            node: NodeId(1),
+            first: GroupId(2),
+            second: GroupId(3),
+        };
+        assert!(two.to_string().contains("in groups"));
+        let slow = CompileError::GrowthTooSlow {
+            blocks: 3,
+            frames_left: 10,
+        };
+        assert!(slow.to_string().contains("3 blocks"));
+        let order = CompileError::OutOfOrder {
+            from: Endpoint::NodeOutput(NodeId(2).port(0)),
+            to: Endpoint::NodeInput(NodeId(1).port(0)),
+        };
+        assert!(order.to_string().contains("description order"));
+    }
+}

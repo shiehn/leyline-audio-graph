@@ -12,8 +12,9 @@
 //! - Audio only reads through the `Arc`. It never clones or drops one.
 //!
 //! **What a plan does not hold.** Node states, edge fade states, event-edge
-//! slots and delay rings live in shared slot tables (`shared.rs`). A plan
-//! holds only their indices, so replacing a plan never moves or drops state.
+//! slots, group slots and delay rings live in shared slot tables
+//! (`shared.rs`). A plan holds only their indices, so replacing a plan never
+//! moves or drops state.
 //!
 //! **Requests.** Changes to slots that older plans also use are carried as
 //! requests with a generation number: `EdgeStart` for edges, `LineGrow` for
@@ -23,7 +24,7 @@
 //! - Control can therefore repeat a request in later plans, until it knows
 //!   the request took effect.
 //! - Fresh slots are not requests: control initialises them before publish,
-//!   because no plan in flight refers to them.
+//!   because no plan in flight refers to them. Their records are in [`Init`].
 //! - A request that brings memory (a grown line, an attached event ring)
 //!   carries it. If it never applies, the memory is freed with the plan.
 //!
@@ -31,12 +32,20 @@
 //! items in the plan's event arena, and each event input a region of its own
 //! (see `EventInPort`). No two regions overlap. Each event input lists its
 //! feeds in merge order: the feed's position is `EventIn::feed`.
+//!
+//! **Groups** (version 0.3). Each group is one contiguous *segment* of ops
+//! that the runner skips in one jump while the group is suspended. The
+//! tables around it (`PlanGroup`, `GroupLists`) list what the runner must
+//! write at the segment's end so that the outside hears silence, and what it
+//! must catch up when the members resume.
 
 use core::mem::MaybeUninit;
 use core::ops::Range;
 use std::sync::Arc;
 
+use crate::desc::GroupId;
 use crate::event::EventIn;
+use crate::fade::Fade;
 use crate::ids::{PlanId, PortRef};
 use crate::node::Node;
 use crate::shared::EventRing;
@@ -56,6 +65,8 @@ pub(crate) const NONE: u32 = u32::MAX;
 /// - If `f` has already passed when the audio thread sees the plan, it takes
 ///   over at the next block start. The lateness is counted in
 ///   [`Status`](crate::Status).
+/// - Under [`TapCrossing::AtAdoption`](crate::TapCrossing::AtAdoption), it
+///   also waits for its delay lines to finish growing (counted late).
 ///
 /// One plan at most waits at a time. Publishing again replaces a plan that
 /// has not taken over yet.
@@ -78,13 +89,14 @@ pub struct PlanInfo {
     /// When it was asked to take over.
     pub when: When,
     /// The graph's total latency in frames, from application input to
-    /// application output.
+    /// application output, over aligned connections.
     ///
     /// It equals [`Config::fixed_latency`](crate::Config::fixed_latency) when
-    /// that is set.
+    /// that is set. Unaligned connections to application outputs are not
+    /// counted.
     pub latency: u32,
-    /// The number of levels. Nodes within one level do not depend on each
-    /// other.
+    /// The number of levels: the longest path, counted in nodes. Nodes within
+    /// one level do not depend on each other.
     pub levels: u32,
     /// Nodes from the description.
     pub nodes: u32,
@@ -104,18 +116,19 @@ pub struct PlanInfo {
     /// Audio connections kept only to fade out.
     pub fading_connections: u32,
     /// Ghost audio connections cut because keeping them would have made a
-    /// cycle.
+    /// cycle, run against the description order, or entered a group from
+    /// outside.
     pub cut_connections: u32,
     /// The ghost connections that were cut, as (output port, input port).
     pub cut_edges: Vec<(PortRef, PortRef)>,
-    /// Audio and event inputs whose delay was clamped under
+    /// Aligned audio and event inputs whose delay was clamped under
     /// [`DelayOverflow::Clamp`](crate::DelayOverflow::Clamp), and so are
     /// misaligned.
     pub clamped_delays: u32,
     /// Audio delay lines that must grow, copying history on the audio thread.
     pub grown_lines: u32,
-    /// The most blocks any of those copies can take, counting the first block
-    /// at or after the adoption point as block 1.
+    /// The most blocks any of those copies can take, counting the first copy
+    /// block as block 1.
     ///
     /// It is never more than
     /// [`Config::worst_case_growth_blocks`](crate::Config::worst_case_growth_blocks),
@@ -130,12 +143,25 @@ pub struct PlanInfo {
     pub send_feeds: u32,
     /// The largest lead of any node. Timeline sends should be at least this
     /// far ahead.
+    ///
+    /// A node that reaches an output only through unaligned connections
+    /// takes the largest lead among its paths. Events and parameters sent
+    /// with [`Time::Heard`](crate::Time::Heard) to it are timed for its
+    /// slowest path.
     pub max_lead: u64,
     /// Bytes of this plan's event buffers.
     pub event_bytes: u64,
     /// Bytes of event delay rings in use when this plan was published,
     /// counting rings still on their way back.
     pub event_delay_bytes: u64,
+    /// Groups in the description.
+    pub groups: u32,
+    /// Audio and event connections that are unaligned, after
+    /// [`Align::Inherit`](crate::Align::Inherit) is resolved.
+    pub unaligned_connections: u32,
+    /// Fresh delay lines this plan writes from the moment the audio thread
+    /// takes it, under [`FreshLine::Prefill`](crate::FreshLine::Prefill).
+    pub prefilled_lines: u32,
 }
 
 /// A range into one of the plan's flat arrays.
@@ -193,8 +219,8 @@ pub(crate) struct InPort {
     /// The start in `Plan::bufs` of `channels` buffer indices the node reads:
     /// the silent buffer, the source's buffers, or the scratch buffers.
     pub(crate) bufs: u32,
-    /// For `Mix`, the connections to sum, in `Plan::edges`, in description
-    /// order.
+    /// For `Mix`, the connections to sum, in `Plan::edges`, in summation
+    /// order: description order, then ghost connections in base order.
     pub(crate) edges: Span,
 }
 
@@ -215,13 +241,15 @@ pub(crate) struct OutPort {
 pub(crate) struct Edge {
     pub(crate) channels: u16,
     /// The start in `Plan::bufs` of the source's buffers in this run, for
-    /// reading at tap 0. `NONE` if the edge reads only from lines.
+    /// reading at tap 0, and for the undelayed section of a fill. `NONE` if
+    /// the edge reads only from lines.
     pub(crate) src_bufs: u32,
     /// The start in `Plan::line_refs` of the source's delay lines. `NONE` if
     /// the source has no line.
     pub(crate) src_lines: u32,
     /// The steady delay this plan wants, in frames. The tap actually read is
-    /// in the edge slot, which may still lag behind while a retap waits.
+    /// in the edge slot, which may still lag behind while a retap waits. An
+    /// unaligned edge wants 0.
     pub(crate) tap: u32,
     /// The edge slot holding the fade state and the taps.
     pub(crate) slot: u32,
@@ -234,7 +262,15 @@ pub(crate) struct Edge {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Watch {
     /// An edge slot that must reach `Gone`.
-    Edge(u32),
+    Edge {
+        /// The edge slot.
+        slot: u32,
+        /// The state slot of the edge's destination node, or `NONE` for an
+        /// application output. If that slot is asleep in a suspended group,
+        /// an edge fading out counts as done, so a frozen fade never pins
+        /// the ghost.
+        dest_slot: u32,
+    },
     /// Another ghost's state slot that must be released first.
     Ghost(u32),
 }
@@ -275,6 +311,10 @@ pub(crate) struct Op {
     pub(crate) event_ins: Span,
     /// Its event outputs, in `Plan::event_outs`.
     pub(crate) event_outs: Span,
+    /// The group whose member it is, as an index into `Plan::groups`, or
+    /// `NONE`. Ghosts absorbed into a segment are not members: they have
+    /// `NONE` and are listed in their group's `absorbed`.
+    pub(crate) group: u32,
 }
 
 /// How an event input gets its items in a run.
@@ -334,6 +374,7 @@ pub(crate) struct EventEdge {
     /// The event-edge slot: tap, last delivery frame and ring.
     pub(crate) slot: u32,
     /// The compensating delay this plan wants, from the adoption frame on.
+    /// An unaligned connection wants 0.
     pub(crate) tap: u32,
     /// It delivers through the slot's ring: delayed, draining or detaching.
     pub(crate) ring: bool,
@@ -343,6 +384,9 @@ pub(crate) struct EventEdge {
     pub(crate) to: u32,
     /// Its position among the destination's feeds.
     pub(crate) feed: u32,
+    /// The group of the destination node, as an index into `Plan::groups`,
+    /// or `NONE`. Events into an asleep member are dropped and counted.
+    pub(crate) dest_group: u32,
 }
 
 /// What an event ring request does.
@@ -403,6 +447,28 @@ pub(crate) enum StartKind {
     Retap,
 }
 
+/// What an edge reads while its tap is `d > 0` and its line holds fewer than
+/// `d` frames of history (§1.8 of the design). Chosen per edge and per plan
+/// by the compiler from `Config::fresh_line`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) enum FreshRead {
+    /// The line's zeroed ring, as in version 0.2. Used under
+    /// `FreshLine::Silence` and `FreshLine::Prefill`, under
+    /// `FreshLine::DirectUnlessFadingIn` for an edge that fades in at this
+    /// plan, and for every edge whose tap is 0.
+    #[default]
+    Silence,
+    /// The fill rule: before the fill frame, read the source's undelayed
+    /// buffers (a fresh edge) or keep the old tap (a retap); from the fill
+    /// frame, crossfade to the new tap over `fade_frames` with the retap
+    /// curve. The fill frame is `F + (d + n).saturating_sub(written)` at a
+    /// run of `n` frames starting at `F`. Used under
+    /// `FreshLine::DirectUntilFilled`, and under
+    /// `FreshLine::DirectUnlessFadingIn` for an edge with no level fade-in at
+    /// this plan.
+    Fill,
+}
+
 /// A request to an edge slot that older plans also use.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EdgeStart {
@@ -414,6 +480,18 @@ pub(crate) struct EdgeStart {
     pub(crate) tap: u32,
     /// For `Retap`, a line slot that must finish growing first, or `NONE`.
     pub(crate) wait_line: u32,
+    /// The state slot of the edge's destination node, or `NONE` for an
+    /// application output. If that slot is asleep at adoption, the edge is
+    /// caught up to the adoption frame before the request applies.
+    pub(crate) dest_slot: u32,
+    /// For `In` and `Out` under `FadePlacement::AtSource`, the edge's steady
+    /// tap: the level ramp reaches the steady read this many frames after
+    /// the request applies. 0 otherwise. Every read at tap `k` sees the
+    /// level ramp `k` frames late under `AtSource`.
+    pub(crate) level_delay: u32,
+    /// For `Retap`, what the edge reads while the line lacks history for the
+    /// new tap. `Silence` for `In` and `Out`.
+    pub(crate) fresh: FreshRead,
 }
 
 /// A request to grow a delay line that older plans also use.
@@ -452,6 +530,8 @@ pub(crate) struct Refs {
     pub(crate) edges: Box<[u32]>,
     /// Delay-line slots.
     pub(crate) lines: Box<[u32]>,
+    /// Group slots, sorted, one per group of the plan.
+    pub(crate) groups: Box<[u32]>,
 }
 
 impl Refs {
@@ -460,6 +540,121 @@ impl Refs {
     pub(crate) fn contains(&self, slot: u32, inc: u32) -> bool {
         self.slots.binary_search(&SlotRef { slot, inc }).is_ok()
     }
+
+    /// Whether this plan contains any instance in state slot `slot`.
+    #[inline]
+    pub(crate) fn has_slot(&self, slot: u32) -> bool {
+        self.slots.binary_search_by(|r| r.slot.cmp(&slot)).is_ok()
+    }
+}
+
+/// One member of a group.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GroupMember {
+    /// Its op, in `Plan::ops`, inside the group's segment.
+    pub(crate) op: u32,
+    /// Its state slot.
+    pub(crate) slot: u32,
+    /// Its incarnation.
+    pub(crate) inc: u32,
+}
+
+/// One group of the plan.
+///
+/// The spans index the lists in `Plan::group_lists`, except `segment`, which
+/// is a range of `Plan::ops`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "read by the runner")]
+pub(crate) struct PlanGroup {
+    /// The group's identity, for `GateContext::group` and the statistics.
+    pub(crate) id: GroupId,
+    /// The group slot, continuing under the identity across plans. Groups
+    /// of one plan are sorted by slot.
+    pub(crate) slot: u32,
+    /// The gate's op. It lies outside every segment and in no group.
+    pub(crate) gate_op: u32,
+    /// The group's ops, contiguous, in run order: its members and the ghosts
+    /// absorbed into it. Empty (at any position) for an empty group.
+    pub(crate) segment: Span,
+    /// Its members, in `GroupLists::members`, sorted by `(slot, inc)`. Two
+    /// plans' member sets are equal exactly when these lists are.
+    pub(crate) members: Span,
+    /// The ghost ops absorbed into the segment, in `GroupLists::ops`. They
+    /// are released at once when the group suspends.
+    pub(crate) absorbed: Span,
+    /// Member output buffers read outside the group (direct inputs, mix
+    /// sources, application edges), in `GroupLists::bufs`. Filled with `0.0`
+    /// at the segment's end while suspended.
+    pub(crate) boundary_bufs: Span,
+    /// Line slots fed by members and read by any non-member, in
+    /// `GroupLists::lines`. Written with silence while suspended.
+    pub(crate) boundary_lines: Span,
+    /// Member application-output edges, as indices into `Plan::edges`, in
+    /// `GroupLists::app`. Their fades advance without mixing while
+    /// suspended.
+    pub(crate) boundary_app: Span,
+    /// Member event outputs read outside the group, as indices into
+    /// `Plan::event_outs`, in `GroupLists::events`. Their `pushed` count is
+    /// set to 0 while suspended.
+    pub(crate) boundary_events: Span,
+    /// Edge slots read by members, in `GroupLists::edges`. Caught up at
+    /// resume, and given `caught_up` at suspension.
+    pub(crate) in_edges: Span,
+    /// Event connections read by members, as indices into
+    /// `Plan::event_edges`, in `GroupLists::event_edges`.
+    pub(crate) in_event_edges: Span,
+}
+
+/// The flat lists the groups of a plan refer to.
+#[derive(Debug, Default)]
+#[allow(dead_code, reason = "read by the runner")]
+pub(crate) struct GroupLists {
+    pub(crate) members: Box<[GroupMember]>,
+    /// Absorbed ghost ops.
+    pub(crate) ops: Box<[u32]>,
+    /// Boundary buffers.
+    pub(crate) bufs: Box<[u32]>,
+    /// Boundary line slots.
+    pub(crate) lines: Box<[u32]>,
+    /// Boundary application edges, into `Plan::edges`.
+    pub(crate) app: Box<[u32]>,
+    /// Boundary event outputs, into `Plan::event_outs`.
+    pub(crate) events: Box<[u32]>,
+    /// Edge slots read by members.
+    pub(crate) edges: Box<[u32]>,
+    /// Event connections read by members, into `Plan::event_edges`.
+    pub(crate) event_edges: Box<[u32]>,
+}
+
+/// Where a prefilled line takes its signal.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "read by the runner")]
+pub(crate) enum PrefillSource {
+    /// Channel `channel` of output port `port` of the instance `(slot, inc)`,
+    /// which also runs in the plan the runner is playing at the take. Found
+    /// through that plan's op index. If it does not run there, or is asleep
+    /// in a suspended segment, the line is written with silence.
+    Node {
+        slot: u32,
+        inc: u32,
+        port: u16,
+        channel: u16,
+    },
+    /// The application input channel, written from the feed.
+    App { channel: u16 },
+}
+
+/// A fresh line this plan writes from the moment the audio thread takes it,
+/// under `FreshLine::Prefill`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code, reason = "read by the runner")]
+pub(crate) struct Prefill {
+    pub(crate) source: PrefillSource,
+    /// The fresh line slot, initialised by control before publish.
+    pub(crate) line: u32,
+    /// The largest tap of any edge of this plan reading the line. If
+    /// `adoption - take` is smaller, `Status::prefill_short` counts 1.
+    pub(crate) max_tap: u32,
 }
 
 /// A compiled plan.
@@ -469,9 +664,13 @@ pub(crate) struct Plan<N: Node> {
     /// Node value tables. Table 0 is this description's nodes. The others are
     /// older tables that ghosts come from.
     pub(crate) tables: Box<[Arc<[N]>]>,
-    /// The ops in run order: by level, then by description order.
+    /// The ops in run order: by level then description order under
+    /// `RunOrder::Levels` without groups; by contracted level order with
+    /// groups; in description order under `RunOrder::Description`.
     pub(crate) ops: Box<[Op]>,
-    /// The first op of each level. They run in order.
+    /// The first op of each level, when the ops run level by level. Empty
+    /// when they do not (groups, or `RunOrder::Description`). The runner must
+    /// not rely on it beyond debug checks.
     pub(crate) levels: Box<[u32]>,
     pub(crate) in_ports: Box<[InPort]>,
     pub(crate) out_ports: Box<[OutPort]>,
@@ -503,6 +702,13 @@ pub(crate) struct Plan<N: Node> {
     pub(crate) event_refs: Box<[u32]>,
     /// The ops by `(slot, incarnation)`.
     pub(crate) op_index: Box<[OpIndex]>,
+    /// The groups, sorted by slot. Empty without groups.
+    pub(crate) groups: Box<[PlanGroup]>,
+    /// The lists the groups refer to.
+    pub(crate) group_lists: GroupLists,
+    /// The fresh lines to write from the take, under `FreshLine::Prefill`.
+    /// Empty otherwise.
+    pub(crate) prefill: Box<[Prefill]>,
     /// The event regions. Only initialised prefixes are ever read.
     pub(crate) event_arena: Box<[MaybeUninit<EventIn<N::Event>>]>,
     /// The buffer that is always zero and never written.
@@ -514,6 +720,90 @@ pub(crate) struct Plan<N: Node> {
     /// owner of the plan touches it.
     pub(crate) arena: Box<[f32]>,
     pub(crate) info: PlanInfo,
+}
+
+// ===== fresh slots, initialised by control before publish =====
+
+/// A fresh state to make with `make_state` and store before publishing.
+#[derive(Clone, Debug)]
+pub(crate) struct FreshState {
+    pub(crate) slot: u32,
+    #[allow(dead_code)] // kept for the record of what was installed
+    pub(crate) inc: u32,
+    /// The node's index in table 0 of the plan.
+    pub(crate) node: u32,
+    /// The initial parameter values, `param_count` long.
+    pub(crate) params: Vec<f64>,
+}
+
+/// A fresh edge slot to initialise before publishing.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct FreshEdge {
+    pub(crate) slot: u32,
+    pub(crate) fade: Fade,
+    pub(crate) tap: u32,
+    /// A line slot whose growth must complete before the edge reads its
+    /// line, or `NONE`. With `fresh == Silence`, the edge is silent and its
+    /// fade does not advance until then (it is *waiting*). With
+    /// `fresh == Fill`, it reads its source undelayed meanwhile, and its fill
+    /// crossfade starts at the later of the fill frame and the first run
+    /// start with the line grown.
+    pub(crate) wait_line: u32,
+    /// Under `FadePlacement::AtSource`, for an edge that fades in, its tap:
+    /// the level ramp reaches the steady read that many frames late. 0
+    /// otherwise.
+    pub(crate) level_delay: u32,
+    /// What the edge reads before its line holds `tap` frames.
+    pub(crate) fresh: FreshRead,
+}
+
+/// A fresh delay line to store before publishing. The ring is zeroed, and its
+/// length is a power of two. Its `written` count starts at 0.
+#[derive(Debug)]
+pub(crate) struct FreshRing {
+    pub(crate) slot: u32,
+    pub(crate) ring: Box<[f32]>,
+}
+
+/// A fresh event-edge slot to initialise before publishing, under R2.
+///
+/// Its request generation starts at 0, and its last delivery frame at 0.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct FreshEventSlot {
+    pub(crate) slot: u32,
+    pub(crate) tap: u32,
+    /// The entries of a fresh ring for a delayed connection, a power of two,
+    /// or 0 for no ring.
+    pub(crate) ring_entries: u32,
+}
+
+/// A fresh group slot to initialise before publishing, under R2: not
+/// suspended, not forced, and its counters zeroed.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct FreshGroup {
+    pub(crate) slot: u32,
+    #[allow(dead_code)] // kept for the record of what was installed
+    pub(crate) id: GroupId,
+}
+
+/// The fresh slots control initialises before it publishes the plan.
+///
+/// No plan in flight refers to any of them, so control may write them
+/// without coordination. The mailbox's Release publishes the writes.
+#[derive(Debug, Default)]
+pub(crate) struct Init {
+    pub(crate) states: Vec<FreshState>,
+    pub(crate) edges: Vec<FreshEdge>,
+    pub(crate) lines: Vec<FreshRing>,
+    pub(crate) event_slots: Vec<FreshEventSlot>,
+    pub(crate) groups: Vec<FreshGroup>,
+}
+
+/// A sorted copy of `items`.
+fn sorted(items: &[u32]) -> Vec<u32> {
+    let mut v = items.to_vec();
+    v.sort_unstable();
+    v
 }
 
 impl<N: Node> Plan<N> {
@@ -529,6 +819,16 @@ impl<N: Node> Plan<N> {
     fn buf_list(&self, start: u32, channels: u16) -> Option<&[u32]> {
         let s = start as usize;
         self.bufs.get(s..s.checked_add(usize::from(channels))?)
+    }
+
+    /// The line list starting at `start`, `channels` long, or `None`.
+    #[inline]
+    fn line_list(&self, start: u32, channels: u16) -> Option<&[u32]> {
+        if start == NONE {
+            return None;
+        }
+        let s = start as usize;
+        self.line_refs.get(s..s.checked_add(usize::from(channels))?)
     }
 
     /// Whether a line list starting at `start` is `NONE` or fits.
@@ -549,6 +849,14 @@ impl<N: Node> Plan<N> {
         Ok(())
     }
 
+    /// Whether some edge of the plan with slot `slot` can read its source
+    /// undelayed.
+    fn edge_has_source_bufs(&self, slot: u32) -> bool {
+        self.edges
+            .iter()
+            .any(|e| e.slot == slot && e.src_bufs != NONE)
+    }
+
     /// Checks every invariant that the `unsafe` buffer views rely on, plus
     /// the index ranges.
     ///
@@ -566,7 +874,9 @@ impl<N: Node> Plan<N> {
     /// Application-output edges read the op's own outputs after the op has
     /// run, so they are excluded from that check.
     ///
-    /// **Events:** see `validate_events`.
+    /// **Events:** see `validate_events`. **Groups:** see
+    /// `validate_groups`. **Requests, watches and prefill:** see
+    /// `validate_requests`.
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         let count = self.buffer_count as usize;
         if self.stride == 0 {
@@ -680,7 +990,9 @@ impl<N: Node> Plan<N> {
         if self.refs.slots.windows(2).any(|w| w[0] >= w[1]) {
             return Err("slot references not sorted");
         }
-        self.validate_events()
+        self.validate_events()?;
+        self.validate_groups()?;
+        self.validate_requests()
     }
 
     /// Checks the event ports, connections and regions:
@@ -839,6 +1151,314 @@ impl<N: Node> Plan<N> {
         }
         Ok(())
     }
+
+    /// Checks the groups:
+    /// - groups are sorted by slot, and each slot is referred to;
+    /// - segments lie in the ops and are pairwise disjoint;
+    /// - each gate is a live op in no group, outside every segment;
+    /// - members are sorted by `(slot, inc)`, lie in their segment, are live,
+    ///   carry their group in `Op::group`, and are referred to; no other op
+    ///   carries the group;
+    /// - absorbed ops lie in their segment, are ghosts and carry no group;
+    /// - every op of a segment is a member or absorbed, once;
+    /// - boundary buffers are output buffers of members, boundary lines are
+    ///   lines fed by members, boundary application edges and event outputs
+    ///   belong to members;
+    /// - in-edges are referred to, and in-event-edges feed members;
+    /// - every event connection's `dest_group` is its destination's group.
+    fn validate_groups(&self) -> Result<(), &'static str> {
+        let n = self.ops.len();
+        let gl = &self.group_lists;
+        if self.groups.windows(2).any(|w| w[0].slot >= w[1].slot) {
+            return Err("groups not sorted by slot");
+        }
+        if self.refs.groups.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("group references not sorted");
+        }
+        if self.refs.groups.len() != self.groups.len() {
+            return Err("group references");
+        }
+        let mut per_group = vec![0_usize; self.groups.len()];
+        for op in self.ops.iter() {
+            if op.group != NONE {
+                *per_group
+                    .get_mut(op.group as usize)
+                    .ok_or("op group out of range")? += 1;
+            }
+        }
+        let edge_refs = sorted(&self.refs.edges);
+        let line_refs = sorted(&self.refs.lines);
+        let mut ein_op = vec![NONE; self.event_ins.len()];
+        for (i, op) in self.ops.iter().enumerate() {
+            for p in op.event_ins.range() {
+                if let Some(x) = ein_op.get_mut(p) {
+                    *x = i as u32;
+                }
+            }
+        }
+        let mut segments: Vec<(usize, usize)> = Vec::with_capacity(self.groups.len());
+        let mut outs: Vec<u32> = Vec::new();
+        let mut lines: Vec<u32> = Vec::new();
+        for (gi, g) in self.groups.iter().enumerate() {
+            let group = gi as u32;
+            if self.refs.groups.binary_search(&g.slot).is_err() {
+                return Err("a group slot is not referred to");
+            }
+            let seg = g.segment.range();
+            if seg.end > n {
+                return Err("group segment out of range");
+            }
+            let gate = self
+                .ops
+                .get(g.gate_op as usize)
+                .ok_or("gate op out of range")?;
+            if seg.contains(&(g.gate_op as usize)) {
+                return Err("a gate inside its own segment");
+            }
+            if gate.ghost || gate.group != NONE {
+                return Err("a gate that is a ghost or a member");
+            }
+            let members = gl.members.get(g.members.range()).ok_or("group members")?;
+            if members
+                .windows(2)
+                .any(|w| (w[0].slot, w[0].inc) >= (w[1].slot, w[1].inc))
+            {
+                return Err("group members not sorted");
+            }
+            if per_group[gi] != members.len() {
+                return Err("an op carries a group it is not a member of");
+            }
+            let absorbed = gl.ops.get(g.absorbed.range()).ok_or("absorbed ghosts")?;
+            let mut covered = vec![false; seg.len()];
+            outs.clear();
+            lines.clear();
+            for m in members {
+                let i = m.op as usize;
+                if !seg.contains(&i) {
+                    return Err("a member outside its segment");
+                }
+                let op = &self.ops[i];
+                if op.ghost || op.group != group {
+                    return Err("a member op of another group");
+                }
+                if op.slot != m.slot || !self.refs.contains(m.slot, m.inc) {
+                    return Err("a member's slot");
+                }
+                if core::mem::replace(&mut covered[i - seg.start], true) {
+                    return Err("an op listed twice in a group");
+                }
+                let ports = self
+                    .out_ports
+                    .get(op.outputs.range())
+                    .ok_or("output ports")?;
+                for p in ports {
+                    outs.extend_from_slice(
+                        self.buf_list(p.bufs, p.channels).ok_or("output buffers")?,
+                    );
+                    if let Some(l) = self.line_list(p.lines, p.channels) {
+                        lines.extend_from_slice(l);
+                    }
+                }
+            }
+            for &a in absorbed {
+                let i = a as usize;
+                if !seg.contains(&i) {
+                    return Err("an absorbed op outside its segment");
+                }
+                let op = &self.ops[i];
+                if !op.ghost {
+                    return Err("an absorbed op is not a ghost");
+                }
+                if op.group != NONE {
+                    return Err("an absorbed op carries a group");
+                }
+                if core::mem::replace(&mut covered[i - seg.start], true) {
+                    return Err("an op listed twice in a group");
+                }
+            }
+            if covered.iter().any(|&c| !c) {
+                return Err("a segment op is neither member nor absorbed");
+            }
+            outs.sort_unstable();
+            lines.sort_unstable();
+            for &b in gl.bufs.get(g.boundary_bufs.range()).ok_or("boundary buffers")? {
+                if outs.binary_search(&b).is_err() {
+                    return Err("a boundary buffer is not a member output");
+                }
+            }
+            for &l in gl.lines.get(g.boundary_lines.range()).ok_or("boundary lines")? {
+                if lines.binary_search(&l).is_err() || line_refs.binary_search(&l).is_err() {
+                    return Err("a boundary line is not fed by a member");
+                }
+            }
+            let member_ops = || members.iter().map(|m| &self.ops[m.op as usize]);
+            for &e in gl.app.get(g.boundary_app.range()).ok_or("boundary edges")? {
+                if !member_ops().any(|op| op.app_out.range().contains(&(e as usize))) {
+                    return Err("a boundary edge is not a member's output edge");
+                }
+            }
+            for &e in gl.events.get(g.boundary_events.range()).ok_or("boundary events")? {
+                if !member_ops().any(|op| op.event_outs.range().contains(&(e as usize))) {
+                    return Err("a boundary event output is not a member's");
+                }
+            }
+            for &s in gl.edges.get(g.in_edges.range()).ok_or("in-edges")? {
+                if edge_refs.binary_search(&s).is_err() {
+                    return Err("an in-edge slot is not referred to");
+                }
+            }
+            for &j in gl
+                .event_edges
+                .get(g.in_event_edges.range())
+                .ok_or("in-event-edges")?
+            {
+                let e = self
+                    .event_edges
+                    .get(j as usize)
+                    .ok_or("in-event-edge out of range")?;
+                let op = ein_op.get(e.to as usize).copied().unwrap_or(NONE);
+                if op == NONE || self.ops[op as usize].group != group {
+                    return Err("an in-event-edge does not feed a member");
+                }
+            }
+            if !seg.is_empty() {
+                segments.push((seg.start, seg.end));
+            }
+        }
+        segments.sort_unstable();
+        if segments.windows(2).any(|w| w[0].1 > w[1].0) {
+            return Err("group segments overlap");
+        }
+        for g in self.groups.iter() {
+            let gate = g.gate_op as usize;
+            let k = segments.partition_point(|s| s.0 <= gate);
+            if k > 0 && segments[k - 1].1 > gate {
+                return Err("a gate inside a segment");
+            }
+        }
+        for e in self.event_edges.iter() {
+            let op = ein_op.get(e.to as usize).copied().unwrap_or(NONE);
+            let expected = if op == NONE {
+                NONE
+            } else {
+                self.ops[op as usize].group
+            };
+            if e.dest_group != expected {
+                return Err("an event edge's destination group");
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the edge requests, the watches and the prefill table:
+    /// - every request names an edge slot of the plan, a destination slot of
+    ///   the plan or `NONE`, and a wait line of the plan or `NONE`;
+    /// - a fill request is a retap to a tap above 0 on an edge that can read
+    ///   its source undelayed; a level delay never exceeds its tap;
+    /// - every watch names an edge slot, a destination slot or a ghost slot
+    ///   of the plan;
+    /// - every prefill names a distinct line slot the plan refers to.
+    fn validate_requests(&self) -> Result<(), &'static str> {
+        let edge_refs = sorted(&self.refs.edges);
+        let line_refs = sorted(&self.refs.lines);
+        let has_edge = |s: u32| edge_refs.binary_search(&s).is_ok();
+        let has_line = |s: u32| line_refs.binary_search(&s).is_ok();
+        for s in self.starts.iter() {
+            if !has_edge(s.slot) {
+                return Err("a request to an edge not referred to");
+            }
+            if s.dest_slot != NONE && !self.refs.has_slot(s.dest_slot) {
+                return Err("a request names a destination not in the plan");
+            }
+            if s.wait_line != NONE && !has_line(s.wait_line) {
+                return Err("a request waits for a line not referred to");
+            }
+            if s.fresh == FreshRead::Fill
+                && (s.kind != StartKind::Retap || s.tap == 0 || !self.edge_has_source_bufs(s.slot))
+            {
+                return Err("a fill request that cannot fill");
+            }
+            if s.kind == StartKind::Retap && s.level_delay != 0 {
+                return Err("a retap with a level delay");
+            }
+        }
+        for w in self.watches.iter() {
+            match *w {
+                Watch::Edge { slot, dest_slot } => {
+                    if !has_edge(slot) {
+                        return Err("a watched edge is not referred to");
+                    }
+                    if dest_slot != NONE && !self.refs.has_slot(dest_slot) {
+                        return Err("a watch names a slot not in the plan");
+                    }
+                }
+                Watch::Ghost(slot) => {
+                    if !self.refs.has_slot(slot) {
+                        return Err("a watch names a slot not in the plan");
+                    }
+                }
+            }
+        }
+        let mut prefilled: Vec<u32> = self.prefill.iter().map(|p| p.line).collect();
+        prefilled.sort_unstable();
+        if prefilled.windows(2).any(|w| w[0] == w[1]) {
+            return Err("a line is prefilled twice");
+        }
+        if prefilled.iter().any(|&l| !has_line(l)) {
+            return Err("a prefilled line is not referred to");
+        }
+        Ok(())
+    }
+
+    /// Checks the fresh slots against the plan: each names a slot the plan
+    /// refers to; each fresh edge's wait line is a line of the plan; a fill
+    /// edge has a tap above 0 and can read its source undelayed; a level
+    /// delay never exceeds its tap; fresh rings have power-of-two lengths.
+    ///
+    /// Compile runs it with `validate` before publishing.
+    pub(crate) fn validate_init(&self, init: &Init) -> Result<(), &'static str> {
+        let edge_refs = sorted(&self.refs.edges);
+        let line_refs = sorted(&self.refs.lines);
+        let event_refs = sorted(&self.event_refs);
+        for s in &init.states {
+            if !self.refs.has_slot(s.slot) {
+                return Err("a fresh state not in the plan");
+            }
+        }
+        for e in &init.edges {
+            if edge_refs.binary_search(&e.slot).is_err() {
+                return Err("a fresh edge not referred to");
+            }
+            if e.wait_line != NONE && line_refs.binary_search(&e.wait_line).is_err() {
+                return Err("a fresh edge waits for a line not referred to");
+            }
+            if e.fresh == FreshRead::Fill && (e.tap == 0 || !self.edge_has_source_bufs(e.slot)) {
+                return Err("a fresh fill edge that cannot fill");
+            }
+            if e.level_delay > e.tap {
+                return Err("a level delay above the tap");
+            }
+        }
+        for l in &init.lines {
+            if line_refs.binary_search(&l.slot).is_err() {
+                return Err("a fresh line not referred to");
+            }
+            if !l.ring.len().is_power_of_two() {
+                return Err("a fresh ring is not a power of two");
+            }
+        }
+        for e in &init.event_slots {
+            if event_refs.binary_search(&e.slot).is_err() {
+                return Err("a fresh event slot not referred to");
+            }
+        }
+        for g in &init.groups {
+            if self.refs.groups.binary_search(&g.slot).is_err() {
+                return Err("a fresh group not referred to");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(all(test, not(loom)))]
@@ -890,6 +1510,30 @@ mod tests {
             max_lead: 0,
             event_bytes: 0,
             event_delay_bytes: 0,
+            groups: 0,
+            unaligned_connections: 0,
+            prefilled_lines: 0,
+        }
+    }
+
+    fn op(slot: u32, inputs: Span, outputs: Span, group: u32) -> Op {
+        Op {
+            table: 0,
+            node: 0,
+            slot,
+            level: slot,
+            inputs,
+            outputs,
+            app_out: Span::EMPTY,
+            watch: Span::EMPTY,
+            ghost: false,
+            event_inputs: 0,
+            event_outputs: 0,
+            params: 0,
+            lead: 0,
+            event_ins: Span::EMPTY,
+            event_outs: Span::EMPTY,
+            group,
         }
     }
 
@@ -897,28 +1541,13 @@ mod tests {
     /// silent.
     fn plan(input: u32, output: u32) -> Plan<Pass> {
         let tables: Box<[Arc<[Pass]>]> = vec![Arc::from(vec![Pass])].into_boxed_slice();
+        let mut first = op(0, Span::new(0, 1), Span::new(0, 1), NONE);
+        first.level = 0;
         Plan {
             id: PlanId::new(1),
             when: When::Asap,
             tables,
-            ops: vec![Op {
-                table: 0,
-                node: 0,
-                slot: 0,
-                level: 0,
-                inputs: Span::new(0, 1),
-                outputs: Span::new(0, 1),
-                app_out: Span::EMPTY,
-                watch: Span::EMPTY,
-                ghost: false,
-                event_inputs: 0,
-                event_outputs: 0,
-                params: 0,
-                lead: 0,
-                event_ins: Span::EMPTY,
-                event_outs: Span::EMPTY,
-            }]
-            .into(),
+            ops: vec![first].into(),
             levels: vec![0].into(),
             in_ports: vec![InPort {
                 channels: 1,
@@ -949,6 +1578,7 @@ mod tests {
                 slots: vec![SlotRef { slot: 0, inc: 1 }].into(),
                 edges: Box::new([]),
                 lines: Box::new([]),
+                groups: Box::new([]),
             },
             event_ins: Box::new([]),
             event_outs: Box::new([]),
@@ -963,6 +1593,9 @@ mod tests {
                 op: 0,
             }]
             .into(),
+            groups: Box::new([]),
+            group_lists: GroupLists::default(),
+            prefill: Box::new([]),
             event_arena: Box::new([]),
             silent_buf: 0,
             buffer_count: 3,
@@ -972,14 +1605,80 @@ mod tests {
         }
     }
 
+    /// Three ops: a gate (op 0) writing buffer 1; a member (op 1) of group
+    /// slot 4 writing buffer 2; and an outside reader (op 2) of buffer 2
+    /// writing buffer 3.
+    fn grouped() -> Plan<Pass> {
+        let mut p = plan(1, 2);
+        p.ops = vec![
+            op(0, Span::EMPTY, Span::new(0, 1), NONE),
+            op(1, Span::EMPTY, Span::new(1, 1), 0),
+            op(2, Span::new(0, 1), Span::new(2, 1), NONE),
+        ]
+        .into();
+        p.levels = vec![0, 1, 2].into();
+        p.in_ports = vec![InPort {
+            channels: 1,
+            kind: InKind::Direct,
+            bufs: 2,
+            edges: Span::EMPTY,
+        }]
+        .into();
+        let out = |bufs| OutPort {
+            channels: 1,
+            bufs,
+            lines: NONE,
+        };
+        p.out_ports = vec![out(0), out(1), out(3)].into();
+        p.bufs = vec![1, 2, 2, 3].into();
+        p.feeds = Box::new([]);
+        p.buffer_count = 4;
+        p.arena = vec![0.0; 16].into();
+        p.refs.slots = (0..3).map(|slot| SlotRef { slot, inc: 1 }).collect();
+        p.refs.groups = vec![4].into();
+        p.op_index = (0..3)
+            .map(|slot| OpIndex {
+                slot,
+                inc: 1,
+                op: slot,
+            })
+            .collect();
+        p.groups = vec![PlanGroup {
+            id: GroupId(9),
+            slot: 4,
+            gate_op: 0,
+            segment: Span::new(1, 1),
+            members: Span::new(0, 1),
+            absorbed: Span::EMPTY,
+            boundary_bufs: Span::new(0, 1),
+            boundary_lines: Span::EMPTY,
+            boundary_app: Span::EMPTY,
+            boundary_events: Span::EMPTY,
+            in_edges: Span::EMPTY,
+            in_event_edges: Span::EMPTY,
+        }]
+        .into();
+        p.group_lists.members = vec![GroupMember {
+            op: 1,
+            slot: 1,
+            inc: 1,
+        }]
+        .into();
+        p.group_lists.bufs = vec![2].into();
+        p
+    }
+
     #[test]
     fn a_good_plan_validates() {
         let p = plan(1, 2);
         assert_eq!(p.validate(), Ok(()));
         assert!(p.refs.contains(0, 1));
         assert!(!p.refs.contains(0, 2));
+        assert!(p.refs.has_slot(0));
+        assert!(!p.refs.has_slot(1));
         let op = p.ops[0];
         let _node: &Pass = p.node(&op);
+        assert_eq!(p.validate_init(&Init::default()), Ok(()));
     }
 
     #[test]
@@ -1041,5 +1740,176 @@ mod tests {
         assert_eq!(s.range(), 3..5);
         assert!(!s.is_empty());
         assert!(Span::EMPTY.is_empty());
+    }
+
+    #[test]
+    fn a_good_group_validates() {
+        assert_eq!(grouped().validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_gate_must_stay_outside_its_segment() {
+        let mut p = grouped();
+        p.groups[0].segment = Span::new(0, 2);
+        assert_eq!(p.validate(), Err("a gate inside its own segment"));
+    }
+
+    #[test]
+    fn members_must_carry_their_group() {
+        let mut p = grouped();
+        p.ops[1].group = NONE;
+        assert_eq!(
+            p.validate(),
+            Err("an op carries a group it is not a member of")
+        );
+        let mut p = grouped();
+        p.ops[2].group = 0;
+        assert_eq!(
+            p.validate(),
+            Err("an op carries a group it is not a member of")
+        );
+        let mut p = grouped();
+        p.ops[1].group = 3;
+        assert_eq!(p.validate(), Err("op group out of range"));
+    }
+
+    #[test]
+    fn every_segment_op_is_a_member_or_absorbed() {
+        let mut p = grouped();
+        p.groups[0].segment = Span::new(1, 2);
+        assert_eq!(
+            p.validate(),
+            Err("a segment op is neither member nor absorbed")
+        );
+        p.group_lists.ops = vec![2].into();
+        p.groups[0].absorbed = Span::new(0, 1);
+        assert_eq!(p.validate(), Err("an absorbed op is not a ghost"));
+        p.ops[2].ghost = true;
+        assert_eq!(p.validate(), Ok(()), "an absorbed ghost");
+    }
+
+    #[test]
+    fn boundaries_belong_to_members() {
+        let mut p = grouped();
+        p.group_lists.bufs = vec![3].into();
+        assert_eq!(
+            p.validate(),
+            Err("a boundary buffer is not a member output")
+        );
+        let mut p = grouped();
+        p.group_lists.edges = vec![7].into();
+        p.groups[0].in_edges = Span::new(0, 1);
+        assert_eq!(p.validate(), Err("an in-edge slot is not referred to"));
+        p.refs.edges = vec![7].into();
+        assert_eq!(p.validate(), Ok(()));
+    }
+
+    #[test]
+    fn segments_must_not_overlap_and_refs_must_match() {
+        let mut p = grouped();
+        p.refs.groups = Box::new([]);
+        assert_eq!(p.validate(), Err("group references"));
+        let mut p = grouped();
+        let mut second = p.groups[0];
+        second.slot = 5;
+        second.members = Span::EMPTY;
+        second.boundary_bufs = Span::EMPTY;
+        p.groups = vec![p.groups[0], second].into();
+        p.refs.groups = vec![4, 5].into();
+        assert_eq!(p.validate(), Err("an op carries a group it is not a member of"));
+        p.groups[1].segment = Span::new(3, 0);
+        assert_eq!(p.validate(), Ok(()), "an empty group");
+        p.groups[1].gate_op = 1;
+        assert_eq!(p.validate(), Err("a gate that is a ghost or a member"));
+    }
+
+    #[test]
+    fn watches_and_requests_name_slots_of_the_plan() {
+        let mut p = plan(1, 2);
+        p.watches = vec![Watch::Edge {
+            slot: 5,
+            dest_slot: NONE,
+        }]
+        .into();
+        assert_eq!(p.validate(), Err("a watched edge is not referred to"));
+        p.refs.edges = vec![5].into();
+        assert_eq!(p.validate(), Ok(()));
+        p.watches = vec![Watch::Edge {
+            slot: 5,
+            dest_slot: 9,
+        }]
+        .into();
+        assert_eq!(p.validate(), Err("a watch names a slot not in the plan"));
+        p.watches = Box::new([]);
+        let start = EdgeStart {
+            slot: 5,
+            generation: 1,
+            kind: StartKind::Retap,
+            tap: 8,
+            wait_line: NONE,
+            dest_slot: 0,
+            level_delay: 0,
+            fresh: FreshRead::Fill,
+        };
+        p.starts = vec![start].into();
+        assert_eq!(p.validate(), Err("a fill request that cannot fill"));
+        p.starts = vec![EdgeStart {
+            fresh: FreshRead::Silence,
+            ..start
+        }]
+        .into();
+        assert_eq!(p.validate(), Ok(()));
+    }
+
+    #[test]
+    fn prefilled_lines_are_referred_to_once() {
+        let mut p = plan(1, 2);
+        let entry = Prefill {
+            source: PrefillSource::App { channel: 0 },
+            line: 3,
+            max_tap: 10,
+        };
+        p.prefill = vec![entry].into();
+        assert_eq!(p.validate(), Err("a prefilled line is not referred to"));
+        p.refs.lines = vec![3].into();
+        assert_eq!(p.validate(), Ok(()));
+        p.prefill = vec![entry, entry].into();
+        assert_eq!(p.validate(), Err("a line is prefilled twice"));
+    }
+
+    #[test]
+    fn fresh_slots_are_checked_against_the_plan() {
+        let mut p = plan(1, 2);
+        p.refs.edges = vec![5].into();
+        let edge = FreshEdge {
+            slot: 5,
+            fade: Fade::STEADY,
+            tap: 0,
+            wait_line: NONE,
+            level_delay: 0,
+            fresh: FreshRead::Fill,
+        };
+        let init = Init {
+            edges: vec![edge],
+            ..Init::default()
+        };
+        assert_eq!(p.validate_init(&init), Err("a fresh fill edge that cannot fill"));
+        let init = Init {
+            edges: vec![FreshEdge {
+                fresh: FreshRead::Silence,
+                level_delay: 1,
+                ..edge
+            }],
+            ..Init::default()
+        };
+        assert_eq!(p.validate_init(&init), Err("a level delay above the tap"));
+        let init = Init {
+            groups: vec![FreshGroup {
+                slot: 2,
+                id: GroupId(1),
+            }],
+            ..Init::default()
+        };
+        assert_eq!(p.validate_init(&init), Err("a fresh group not referred to"));
     }
 }

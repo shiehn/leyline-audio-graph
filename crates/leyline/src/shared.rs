@@ -8,19 +8,24 @@
 //! - the configuration, the fade table, the ownership word and the mailbox;
 //! - the statistics, the send credits and the seek credits;
 //! - the [`Tables`] of state, edge and delay-line slots;
-//! - the [`EventSlots`] of event connections, with their delay rings.
+//! - the [`EventSlots`] of event connections, with their delay rings;
+//! - the [`GroupSlots`] of groups (version 0.3).
 //!
 //! Each state slot has two cells: the state with its parameter records, and
-//! a small audio record holding the *released* flag. They are separate cells
+//! a small audio record holding the *released* flag and, since version 0.3,
+//! the *asleep* flag with the frame it fell asleep. They are separate cells
 //! because control may drop a released ghost's state while audio still owns
 //! the record.
+//!
+//! The edge slot, with its read model and segment planner, lives in the
+//! child module `edge`.
 //!
 //! # The access protocol
 //!
 //! The *runner role* is held by the callback that entered through the
 //! ownership word, or by control while it holds `Stopped`. Every access to a
 //! cell is justified by one of these rules. They apply to event-edge slots
-//! exactly as to edge slots.
+//! and group slots exactly as to edge slots.
 //!
 //! - **R1. The runner, by plan.** The runner may access a slot's cells while
 //!   a plan it holds (running or scheduled) refers to the slot. It may access
@@ -44,6 +49,15 @@
 //!   runner through the mailbox: control publishes with Release and the runner
 //!   takes with Acquire. A slot is only ever given to the runner inside a plan.
 //!
+//! **New uses in version 0.3**, all within the rules above:
+//! - the runner touches the lines of a plan it has taken but not adopted
+//!   (growth under `TapCrossing::AtAdoption`, prefill), under R1 because it
+//!   holds that plan;
+//! - an asleep ghost, or a ghost absorbed into a group that suspends, is
+//!   released under R1 → R3 exactly like a ghost whose fade ended;
+//! - control zeroes a group slot's counters when it initialises the slot
+//!   under R2. The counters are Relaxed atomics; R4 publishes the zeroing.
+//!
 //! **Event rings** move only by ownership: into a fresh slot under R2, into a
 //! continuing slot inside an attach request of a plan, and back to control
 //! through the return ring. The audio thread never allocates or frees one.
@@ -51,20 +65,28 @@
 //! No `&mut` produced by an access outlives the closure it was produced in.
 //! The closures never re-enter the same cell.
 
-use crate::compile::FreshEdge;
+mod edge;
+
+pub(crate) use self::edge::{
+    Applied, Cross, EdgeSlot, FillArm, Queued, Read, RunCtx, Segment, Segments, Turn, UNSET,
+};
+
 use crate::config::{Config, Env};
 use crate::control::DeliveryStats;
-use crate::delay::{Gain, Line};
+use crate::delay::Line;
 use crate::event::PushTally;
-use crate::fade::{Dir, Fade, FadeKind, FadeTable};
+use crate::fade::FadeTable;
 use crate::ids::PlanId;
 use crate::mailbox::Mailbox;
 use crate::node::Node;
 use crate::owner::Owner;
 use crate::params::Credits;
-use crate::plan::{EdgeStart, EventRingReq, NONE, Plan, RingKind, StartKind};
+use crate::plan::{EventRingReq, FreshEdge, Plan, RingKind};
 use crate::ring::{self, Consumer, Producer};
 use crate::sync::{AtomicU64, Ordering, UnsafeCell};
+
+/// Mutant: a reused group slot keeps the counters of its previous group.
+const MUTANT_GROUP_COUNTERS_NOT_ZEROED: bool = cfg!(leyline_mutant = "group_counters_not_zeroed");
 
 /// Whether request generation `generation` is newer than `applied`.
 ///
@@ -74,11 +96,6 @@ use crate::sync::{AtomicU64, Ordering, UnsafeCell};
 pub(crate) fn newer(generation: u32, applied: u32) -> bool {
     (generation.wrapping_sub(applied) as i32) > 0
 }
-
-const GONE: Fade = Fade {
-    kind: FadeKind::Gone,
-    pos: 0,
-};
 
 // ===== state slots =====
 
@@ -134,215 +151,88 @@ struct SlotAudio {
     /// The ghost in this slot is finished. The runner will not touch the state
     /// cell again.
     released: bool,
+    /// The instance in this slot is a member of a suspended group and has not
+    /// resumed yet.
+    asleep: bool,
+    /// The engine frame at which it fell asleep, while `asleep` is set.
+    asleep_since: u64,
 }
 
-// ===== edge slots =====
+// ===== group slots =====
 
-/// A tap change that waits: for the edge to be steady, for a line to grow,
-/// or for the edge to fall silent.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Queued {
-    pub(crate) tap: u32,
-    /// A line slot whose ring must hold `tap + max_block` frames first, or
-    /// `NONE`.
-    pub(crate) wait_line: u32,
+/// The runtime state of one group, which survives plan changes while the
+/// group keeps its identity.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GroupSlot {
+    /// The gate's last decision was to suspend the group, and no plan has
+    /// woken it since.
+    pub(crate) suspended: bool,
+    /// The decision frame at which the group was suspended, while
+    /// `suspended` is set.
+    pub(crate) since: u64,
+    /// The next decision is skipped: a plan changed the member set, so the
+    /// group runs from that plan's adoption frame until the decision point
+    /// after it.
+    pub(crate) forced: bool,
 }
 
-/// The fade and tap state of one connection.
-///
-/// It lives in the edge table, so it survives plan changes. Only the runner
-/// changes it, except when control initialises a fresh slot (R2).
-///
-/// **How a tap change is carried out**
-/// - A tap is never changed while the edge sounds, except through a retap
-///   crossfade.
-/// - A retap starts only when the edge is steady and its line is long
-///   enough.
-/// - A retap that arrives while the edge is fading out waits in `next`, and
-///   is taken as a jump once the edge is silent.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct EdgeSlot {
-    pub(crate) fade: Fade,
-    /// The tap read at full gain, or the incoming tap of a retap.
-    pub(crate) tap: u32,
-    /// The outgoing tap of a retap.
-    pub(crate) old_tap: u32,
-    /// The last request generation applied.
-    pub(crate) generation: u32,
-    /// A retap waiting for the edge to be steady and its line ready.
-    pub(crate) queued: Option<Queued>,
-    /// A tap to jump to once the edge is silent.
-    pub(crate) next: Option<Queued>,
-    /// A fresh edge, or one that jumped, that stays silent until `wait_line`
-    /// is long enough. Its fade does not advance meanwhile.
-    pub(crate) waiting: bool,
-    pub(crate) wait_line: u32,
+/// The group slots, sized at creation.
+pub(crate) struct GroupSlots {
+    slots: Box<[UnsafeCell<GroupSlot>]>,
 }
 
-impl EdgeSlot {
-    /// An unused slot: silent.
-    pub(crate) const EMPTY: EdgeSlot = EdgeSlot {
-        fade: GONE,
-        tap: 0,
-        old_tap: 0,
-        generation: 0,
-        queued: None,
-        next: None,
-        waiting: false,
-        wait_line: NONE,
-    };
+// SAFETY: the cells hold plain data and are accessed only under rules R1 and
+// R2 of the module documentation, which make every access exclusive and every
+// hand-over between threads a release/acquire edge.
+unsafe impl Sync for GroupSlots {}
 
-    /// The start state of a fresh edge.
-    pub(crate) fn fresh(fe: &FreshEdge) -> EdgeSlot {
-        EdgeSlot {
-            fade: fe.fade,
-            tap: fe.tap,
-            old_tap: fe.tap,
-            generation: 0,
-            queued: None,
-            next: None,
-            waiting: fe.wait_line != NONE,
-            wait_line: fe.wait_line,
+impl GroupSlots {
+    /// `count` unused slots. This runs on the control thread, at creation.
+    pub(crate) fn new(count: usize) -> Self {
+        GroupSlots {
+            slots: (0..count)
+                .map(|_| UnsafeCell::new(GroupSlot::default()))
+                .collect(),
         }
     }
 
-    /// Moves to `q.tap` at once. Call this only while the edge is silent.
-    fn jump(&mut self, q: Queued) {
-        self.tap = q.tap;
-        self.old_tap = q.tap;
-        self.waiting = q.wait_line != NONE;
-        self.wait_line = q.wait_line;
+    /// The number of slots.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
     }
 
-    /// Applies request `s`, if it is newer than the last one applied.
+    /// Calls `f` with group slot `slot`.
     ///
-    /// `frames` is the fade length. Returns whether the request applied.
-    pub(crate) fn apply(&mut self, s: &EdgeStart, frames: u32) -> bool {
-        if !newer(s.generation, self.generation) {
-            return false;
-        }
-        self.generation = s.generation;
-        match s.kind {
-            StartKind::In => {
-                if self.fade.kind == FadeKind::Gone {
-                    if let Some(q) = self.next.take() {
-                        self.jump(q);
-                    }
-                } else if let Some(q) = self.next.take() {
-                    // Turning round in a fade-out: the old tap is still
-                    // audible, so the move becomes a retap.
-                    self.queued = Some(q);
-                }
-                self.fade = self.fade.fade_in(frames);
-            }
-            StartKind::Out => {
-                if let Some(q) = self.queued.take() {
-                    self.next = Some(q);
-                }
-                if self.waiting {
-                    // The edge never sounded. It is gone at once.
-                    self.waiting = false;
-                    self.wait_line = NONE;
-                    self.fade = GONE;
-                } else {
-                    self.fade = self.fade.fade_out(frames);
-                }
-                if self.fade.kind == FadeKind::Gone
-                    && let Some(q) = self.next.take()
-                {
-                    self.jump(q);
-                }
-            }
-            StartKind::Retap => {
-                let q = Queued {
-                    tap: s.tap,
-                    wait_line: s.wait_line,
-                };
-                if self.waiting || self.fade.kind == FadeKind::Gone {
-                    self.queued = None;
-                    self.next = None;
-                    self.jump(q);
-                } else if self.fade.kind == FadeKind::Out {
-                    self.queued = None;
-                    self.next = Some(q);
-                } else {
-                    self.next = None;
-                    self.queued = Some(q);
-                }
-            }
-        }
-        true
-    }
-
-    /// Prepares one run. Call it once per run, before mixing.
+    /// # Safety
     ///
-    /// It ends a wait whose line is now long enough, and starts a queued retap
-    /// if the edge is steady and the line is ready. `line_len` returns a line
-    /// slot's ring length. `block` is `max_block`, and `frames` is the fade
-    /// length.
+    /// R1 or R2. `f` must not access the same slot.
+    #[inline]
+    pub(crate) unsafe fn with_group<R>(
+        &self,
+        slot: u32,
+        f: impl FnOnce(&mut GroupSlot) -> R,
+    ) -> R {
+        self.slots[slot as usize].with_mut(|p| {
+            // UnsafeCell access: exclusive by the caller's rule. The runner
+            // touches a group slot only while a plan it holds refers to it
+            // (R1); control only while no plan in flight does (R2).
+            // SAFETY: `p` is valid, and the access is exclusive for the
+            // closure's duration.
+            let g = unsafe { &mut *p };
+            f(g)
+        })
+    }
+
+    /// Initialises a fresh group slot: running, not forced.
     ///
-    /// Returns whether the edge sounds in this run. If it does not, the caller
-    /// treats it as silence and does not advance it.
-    pub(crate) fn prepare(
-        &mut self,
-        line_len: impl Fn(u32) -> usize,
-        block: usize,
-        frames: u32,
-    ) -> bool {
-        let ready = |tap: u32, line: u32| line == NONE || line_len(line) >= tap as usize + block;
-        if self.waiting {
-            if !ready(self.tap, self.wait_line) {
-                return false;
-            }
-            self.waiting = false;
-            self.wait_line = NONE;
-        }
-        if let Some(q) = self.queued
-            && self.fade.kind == FadeKind::Steady
-            && ready(q.tap, q.wait_line)
-            && let Some(f) = self.fade.retap(frames)
-        {
-            self.old_tap = self.tap;
-            self.tap = q.tap;
-            self.fade = f;
-            self.queued = None;
-        }
-        self.fade.kind != FadeKind::Gone
-    }
-
-    /// What to read in this run: up to two taps with their gains, in
-    /// summation order.
-    #[inline]
-    pub(crate) fn reads(&self) -> [Option<(u32, Gain)>; 2] {
-        let pos = self.fade.pos;
-        match self.fade.kind {
-            FadeKind::Steady => [Some((self.tap, Gain::Unity)), None],
-            FadeKind::In => [Some((self.tap, Gain::Ramp(Dir::In, pos))), None],
-            FadeKind::Out => [Some((self.tap, Gain::Ramp(Dir::Out, pos))), None],
-            FadeKind::Gone => [None, None],
-            FadeKind::Retap => [
-                Some((self.old_tap, Gain::Ramp(Dir::Out, pos))),
-                Some((self.tap, Gain::Ramp(Dir::In, pos))),
-            ],
-        }
-    }
-
-    /// Advances by `n` rendered frames of a fade `frames` long. If the edge
-    /// falls silent, a waiting tap move is taken.
-    #[inline]
-    pub(crate) fn advance(&mut self, n: u32, frames: u32) {
-        self.fade.advance(n, frames);
-        if self.fade.kind == FadeKind::Gone
-            && let Some(q) = self.next.take()
-        {
-            self.jump(q);
-        }
-    }
-
-    /// Whether the edge has finished fading out.
-    #[inline]
-    pub(crate) fn is_gone(&self) -> bool {
-        self.fade.kind == FadeKind::Gone
+    /// # Safety
+    ///
+    /// R2.
+    pub(crate) unsafe fn init(&self, slot: u32) {
+        // SAFETY: R2, forwarded from the caller. The closure touches only
+        // this slot.
+        unsafe { self.with_group(slot, |g| *g = GroupSlot::default()) };
     }
 }
 
@@ -359,7 +249,8 @@ pub(crate) struct RingEntry<E> {
 /// control only.
 ///
 /// Its room is counted in events, not frames, so it never resizes when its
-/// connection's delay changes.
+/// connection's delay changes. Delivery frames never decrease from front to
+/// back, because pushes are clamped to the last delivery frame.
 #[derive(Debug)]
 pub(crate) struct EventRing<E> {
     items: Box<[Option<RingEntry<E>>]>,
@@ -429,6 +320,20 @@ impl<E: Copy> EventRing<E> {
         self.head = (self.head + 1) % self.items.len();
         self.len -= 1;
         e
+    }
+
+    /// Removes every event due before `frame`, from the front. Returns how
+    /// many it removed. Events due at or after `frame` stay.
+    pub(crate) fn drop_before(&mut self, frame: u64) -> usize {
+        let mut n = 0;
+        while let Some(front) = self.front() {
+            if front.frame >= frame {
+                break;
+            }
+            let _ = self.pop();
+            n += 1;
+        }
+        n
     }
 
     /// Discards every event. Returns how many there were.
@@ -682,6 +587,71 @@ impl<S> Tables<S> {
         });
     }
 
+    /// Whether the instance in `slot` is asleep in a suspended group.
+    ///
+    /// # Safety
+    ///
+    /// R1 or R2.
+    #[inline]
+    pub(crate) unsafe fn asleep(&self, slot: u32) -> bool {
+        self.audio[slot as usize].with(|p| {
+            // UnsafeCell access: as for `released`, a read by the runner
+            // under R1 or control under R2, with no writer in progress.
+            // SAFETY: `p` is valid, and nobody writes during the read.
+            unsafe { (*p).asleep }
+        })
+    }
+
+    /// The frame at which the instance in `slot` fell asleep. Meaningful
+    /// only while it is asleep.
+    ///
+    /// # Safety
+    ///
+    /// R1 or R2.
+    #[inline]
+    pub(crate) unsafe fn asleep_since(&self, slot: u32) -> u64 {
+        self.audio[slot as usize].with(|p| {
+            // UnsafeCell access: as for `asleep`.
+            // SAFETY: `p` is valid, and nobody writes during the read.
+            unsafe { (*p).asleep_since }
+        })
+    }
+
+    /// Marks the instance in `slot` asleep from frame `since`.
+    ///
+    /// # Safety
+    ///
+    /// R1.
+    #[inline]
+    pub(crate) unsafe fn set_asleep(&self, slot: u32, since: u64) {
+        self.audio[slot as usize].with_mut(|p| {
+            // UnsafeCell access: exclusive under R1, as for `set_released`.
+            // SAFETY: `p` is valid, and the access is exclusive.
+            unsafe {
+                (*p).asleep = true;
+                (*p).asleep_since = since;
+            }
+        });
+    }
+
+    /// Clears the asleep flag of `slot`, and returns the frame it fell
+    /// asleep.
+    ///
+    /// # Safety
+    ///
+    /// R1.
+    #[inline]
+    pub(crate) unsafe fn clear_asleep(&self, slot: u32) -> u64 {
+        self.audio[slot as usize].with_mut(|p| {
+            // UnsafeCell access: exclusive under R1, as for `set_released`.
+            // SAFETY: `p` is valid, and the access is exclusive.
+            unsafe {
+                (*p).asleep = false;
+                (*p).asleep_since
+            }
+        })
+    }
+
     /// Calls `f` with edge slot `slot`.
     ///
     /// # Safety
@@ -711,6 +681,22 @@ impl<S> Tables<S> {
             // progress.
             // SAFETY: `p` is valid, and nobody writes during the read.
             unsafe { (*p).is_gone() }
+        })
+    }
+
+    /// Whether edge `slot` is fading out (or waits to, under
+    /// `FadePlacement::AtSource`), without having finished.
+    ///
+    /// # Safety
+    ///
+    /// R1 or R2.
+    #[inline]
+    pub(crate) unsafe fn edge_fading_out(&self, slot: u32) -> bool {
+        self.edges[slot as usize].with(|p| {
+            // UnsafeCell access: a read under R1 or R2, with no writer in
+            // progress.
+            // SAFETY: `p` is valid, and nobody writes during the read.
+            unsafe { (*p).is_fading_out() }
         })
     }
 
@@ -757,11 +743,22 @@ impl<S> Tables<S> {
         unsafe { self.with_line_ref(slot, Line::len) }
     }
 
+    /// The frames written to line slot `slot` since it started.
+    ///
+    /// # Safety
+    ///
+    /// As [`with_line_ref`](Self::with_line_ref).
+    #[inline]
+    pub(crate) unsafe fn line_written(&self, slot: u32) -> u64 {
+        // SAFETY: forwarded from the caller.
+        unsafe { self.with_line_ref(slot, Line::written) }
+    }
+
     // ----- control's accessors -----
 
     /// Stores a fresh state with its parameter values, clears the other
-    /// parameter records and the released flag. Returns the previous state,
-    /// if one was left, for the caller to drop.
+    /// parameter records, the released flag and the asleep flag. Returns the
+    /// previous state, if one was left, for the caller to drop.
     ///
     /// # Safety
     ///
@@ -805,7 +802,7 @@ impl<S> Tables<S> {
         })
     }
 
-    /// Initialises a fresh edge slot.
+    /// Initialises a fresh edge slot. Its catch-up frame is unset.
     ///
     /// # Safety
     ///
@@ -818,8 +815,9 @@ impl<S> Tables<S> {
         });
     }
 
-    /// Stores a fresh, zeroed ring in line slot `slot`. Returns the rings that
-    /// were left there, for the caller to free and account.
+    /// Stores a fresh, zeroed ring in line slot `slot`, with nothing written.
+    /// Returns the rings that were left there, for the caller to free and
+    /// account.
     ///
     /// # Safety
     ///
@@ -856,7 +854,8 @@ impl<S> Tables<S> {
 /// A message from the audio thread to control, through the return ring.
 ///
 /// Every message that carries memory hands it to control, which frees it.
-/// Audio never frees anything.
+/// Audio never frees anything. Version 0.3 adds no kind: groups use
+/// `GhostDone` for their early releases.
 pub(crate) enum Report<N: Node> {
     /// Plan `id` took over at engine frame `frame`, `late` frames after its
     /// requested frame.
@@ -916,10 +915,12 @@ impl<N: Node> Reporter<N> {
 /// - [`Config::return_capacity`] covers adoptions, retirements, delay-line
 ///   ring hand-backs and event rings.
 /// - One more entry per state slot covers ghost reports. A slot reports
-///   `GhostDone` at most once per incarnation. It is reused only after
-///   control has processed the retirement of every plan that referred to it,
-///   and that retirement comes after the report in the ring. So each slot has
-///   at most one unread `GhostDone` at a time.
+///   `GhostDone` at most once per incarnation, whether its fade ended, it
+///   fell silent, it was asleep or it was absorbed into a group that
+///   suspended. It is reused only after control has processed the retirement
+///   of every plan that referred to it, and that retirement comes after the
+///   report in the ring. So each slot has at most one unread `GhostDone` at a
+///   time.
 pub(crate) fn return_channel<N: Node>(cfg: &Config) -> (Reporter<N>, Consumer<Report<N>>) {
     let (tx, rx) = ring::channel(cfg.return_capacity() + cfg.slot_capacity());
     (Reporter { tx }, rx)
@@ -948,6 +949,8 @@ struct DeliveryCounters {
     events_cut_by_edit: AtomicU64,
     events_held_for_order: AtomicU64,
     resets: AtomicU64,
+    events_dropped_suspended: AtomicU64,
+    params_applied_suspended: AtomicU64,
 }
 
 impl DeliveryCounters {
@@ -964,6 +967,8 @@ impl DeliveryCounters {
             events_cut_by_edit: AtomicU64::new(0),
             events_held_for_order: AtomicU64::new(0),
             resets: AtomicU64::new(0),
+            events_dropped_suspended: AtomicU64::new(0),
+            params_applied_suspended: AtomicU64::new(0),
         }
     }
 
@@ -979,6 +984,8 @@ impl DeliveryCounters {
         bump(&self.events_cut_by_edit, d.events_cut_by_edit);
         bump(&self.events_held_for_order, d.events_held_for_order);
         bump(&self.resets, d.resets);
+        bump(&self.events_dropped_suspended, d.events_dropped_suspended);
+        bump(&self.params_applied_suspended, d.params_applied_suspended);
     }
 
     fn load(&self) -> DeliveryStats {
@@ -995,8 +1002,18 @@ impl DeliveryCounters {
             events_cut_by_edit: get(&self.events_cut_by_edit),
             events_held_for_order: get(&self.events_held_for_order),
             resets: get(&self.resets),
+            events_dropped_suspended: get(&self.events_dropped_suspended),
+            params_applied_suspended: get(&self.params_applied_suspended),
         }
     }
+}
+
+/// The counters of one group slot.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GroupCounts {
+    pub(crate) suspended_runs: u64,
+    pub(crate) frames_skipped: u64,
+    pub(crate) wakes: u64,
 }
 
 /// Counters that both halves update and control reads.
@@ -1005,6 +1022,10 @@ impl DeliveryCounters {
 /// - the frame counter, written with Release after each block and read with
 ///   Acquire;
 /// - the current plan, likewise.
+///
+/// The per-group counters are indexed by group slot. Control zeroes a slot's
+/// counters when it initialises the slot under R2; no plan in flight then
+/// refers to the slot, so the runner cannot be adding to them.
 pub(crate) struct Stats {
     frame: AtomicU64,
     current: AtomicU64,
@@ -1018,6 +1039,16 @@ pub(crate) struct Stats {
     push_out_of_order: AtomicU64,
     push_out_of_run: AtomicU64,
     return_overflow: AtomicU64,
+    suspended_runs: AtomicU64,
+    frames_skipped: AtomicU64,
+    group_wakes: AtomicU64,
+    adoptions_waited_for_growth: AtomicU64,
+    retaps_deferred: AtomicU64,
+    fill_crossfades: AtomicU64,
+    prefill_short: AtomicU64,
+    group_runs: Box<[AtomicU64]>,
+    group_frames: Box<[AtomicU64]>,
+    group_wake_counts: Box<[AtomicU64]>,
     delivery: DeliveryCounters,
 }
 
@@ -1036,12 +1067,29 @@ pub(crate) struct Counters {
     pub(crate) push_out_of_order: u64,
     pub(crate) push_out_of_run: u64,
     pub(crate) return_overflow: u64,
+    pub(crate) suspended_runs: u64,
+    pub(crate) frames_skipped: u64,
+    pub(crate) group_wakes: u64,
+    pub(crate) adoptions_waited_for_growth: u64,
+    pub(crate) retaps_deferred: u64,
+    pub(crate) fill_crossfades: u64,
+    pub(crate) prefill_short: u64,
     pub(crate) delivery: DeliveryStats,
 }
 
+fn zeros(n: usize) -> Box<[AtomicU64]> {
+    (0..n).map(|_| AtomicU64::new(0)).collect()
+}
+
 impl Stats {
-    /// All zero, with no plan current.
+    /// All zero, with no plan current and no group counters.
     pub(crate) fn new() -> Self {
+        Self::with_groups(0)
+    }
+
+    /// All zero, with no plan current, and counters for `groups` group
+    /// slots.
+    pub(crate) fn with_groups(groups: usize) -> Self {
         Stats {
             frame: AtomicU64::new(0),
             current: AtomicU64::new(0),
@@ -1055,6 +1103,16 @@ impl Stats {
             push_out_of_order: AtomicU64::new(0),
             push_out_of_run: AtomicU64::new(0),
             return_overflow: AtomicU64::new(0),
+            suspended_runs: AtomicU64::new(0),
+            frames_skipped: AtomicU64::new(0),
+            group_wakes: AtomicU64::new(0),
+            adoptions_waited_for_growth: AtomicU64::new(0),
+            retaps_deferred: AtomicU64::new(0),
+            fill_crossfades: AtomicU64::new(0),
+            prefill_short: AtomicU64::new(0),
+            group_runs: zeros(groups),
+            group_frames: zeros(groups),
+            group_wake_counts: zeros(groups),
             delivery: DeliveryCounters::new(),
         }
     }
@@ -1147,21 +1205,102 @@ impl Stats {
         self.return_overflow.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Adds `runs` suspended runs and `frames` skipped frames to group slot
+    /// `group`, and to the totals.
+    #[inline]
+    pub(crate) fn add_suspended(&self, group: u32, runs: u64, frames: u64) {
+        bump(&self.suspended_runs, runs);
+        bump(&self.frames_skipped, frames);
+        if let Some(c) = self.group_runs.get(group as usize) {
+            bump(c, runs);
+        }
+        if let Some(c) = self.group_frames.get(group as usize) {
+            bump(c, frames);
+        }
+    }
+
+    /// Counts a wake of a suspended group by a plan: in group slot `group`,
+    /// if it continues, and in the total.
+    #[inline]
+    pub(crate) fn add_group_wake(&self, group: Option<u32>) {
+        bump(&self.group_wakes, 1);
+        if let Some(c) = group.and_then(|g| self.group_wake_counts.get(g as usize)) {
+            bump(c, 1);
+        }
+    }
+
+    /// Counts an adoption that waited for its growth.
+    #[inline]
+    pub(crate) fn add_waited_for_growth(&self) {
+        bump(&self.adoptions_waited_for_growth, 1);
+    }
+
+    /// Counts `n` deferred retaps.
+    #[inline]
+    pub(crate) fn add_retaps_deferred(&self, n: u64) {
+        bump(&self.retaps_deferred, n);
+    }
+
+    /// Counts `n` fill crossfades that started after their plan's adoption.
+    #[inline]
+    pub(crate) fn add_fill_crossfades(&self, n: u64) {
+        bump(&self.fill_crossfades, n);
+    }
+
+    /// Counts `n` prefilled lines that were short at adoption.
+    #[inline]
+    pub(crate) fn add_prefill_short(&self, n: u64) {
+        bump(&self.prefill_short, n);
+    }
+
+    /// Zeroes the counters of group slot `group`. Control calls it when it
+    /// initialises the slot under R2.
+    pub(crate) fn zero_group(&self, group: u32) {
+        if MUTANT_GROUP_COUNTERS_NOT_ZEROED {
+            return;
+        }
+        let g = group as usize;
+        for table in [&self.group_runs, &self.group_frames, &self.group_wake_counts] {
+            if let Some(c) = table.get(g) {
+                c.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The counters of group slot `group`.
+    pub(crate) fn group(&self, group: u32) -> GroupCounts {
+        let g = group as usize;
+        let get = |t: &[AtomicU64]| t.get(g).map_or(0, |c| c.load(Ordering::Relaxed));
+        GroupCounts {
+            suspended_runs: get(&self.group_runs),
+            frames_skipped: get(&self.group_frames),
+            wakes: get(&self.group_wake_counts),
+        }
+    }
+
     /// Reads every counter.
     pub(crate) fn snapshot(&self) -> Counters {
+        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
         Counters {
             frame: self.frame(),
             current: self.current(),
-            late_adoptions: self.late_adoptions.load(Ordering::Relaxed),
-            late_frames: self.late_frames.load(Ordering::Relaxed),
-            silent_callbacks: self.silent_callbacks.load(Ordering::Relaxed),
-            queue_full: self.queue_full.load(Ordering::Relaxed),
-            room_full: self.room_full.load(Ordering::Relaxed),
-            push_full: self.push_full.load(Ordering::Relaxed),
-            push_delay_full: self.push_delay_full.load(Ordering::Relaxed),
-            push_out_of_order: self.push_out_of_order.load(Ordering::Relaxed),
-            push_out_of_run: self.push_out_of_run.load(Ordering::Relaxed),
-            return_overflow: self.return_overflow.load(Ordering::Relaxed),
+            late_adoptions: get(&self.late_adoptions),
+            late_frames: get(&self.late_frames),
+            silent_callbacks: get(&self.silent_callbacks),
+            queue_full: get(&self.queue_full),
+            room_full: get(&self.room_full),
+            push_full: get(&self.push_full),
+            push_delay_full: get(&self.push_delay_full),
+            push_out_of_order: get(&self.push_out_of_order),
+            push_out_of_run: get(&self.push_out_of_run),
+            return_overflow: get(&self.return_overflow),
+            suspended_runs: get(&self.suspended_runs),
+            frames_skipped: get(&self.frames_skipped),
+            group_wakes: get(&self.group_wakes),
+            adoptions_waited_for_growth: get(&self.adoptions_waited_for_growth),
+            retaps_deferred: get(&self.retaps_deferred),
+            fill_crossfades: get(&self.fill_crossfades),
+            prefill_short: get(&self.prefill_short),
             delivery: self.delivery.load(),
         }
     }
@@ -1183,6 +1322,7 @@ pub(crate) struct Core<N: Node> {
     pub(crate) seek_credits: Credits,
     pub(crate) tables: Tables<N::State>,
     pub(crate) event_slots: EventSlots<N::Event>,
+    pub(crate) groups: GroupSlots,
 }
 
 impl<N: Node> Core<N> {
@@ -1194,11 +1334,12 @@ impl<N: Node> Core<N> {
             fades: FadeTable::new(config.fade_frames),
             owner: Owner::new(),
             mailbox: Mailbox::new(),
-            stats: Stats::new(),
+            stats: Stats::with_groups(config.group_capacity()),
             credits: Credits::new(config.timed_send_capacity),
             seek_credits: Credits::new(u32::from(config.seek_queue_len)),
             tables: Tables::new(config),
             event_slots: EventSlots::new(config.event_slot_capacity()),
+            groups: GroupSlots::new(config.group_capacity()),
         }
     }
 }
@@ -1206,30 +1347,10 @@ impl<N: Node> Core<N> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+    use crate::fade::Fade;
+    use crate::plan::{FreshRead, NONE};
     use std::sync::Arc as StdArc;
     use std::sync::atomic::{AtomicUsize as StdAtomicUsize, Ordering as StdOrdering};
-
-    const F: u32 = 4;
-    const BLOCK: usize = 2;
-
-    fn start(generation: u32, kind: StartKind, tap: u32, wait_line: u32) -> EdgeStart {
-        EdgeStart {
-            slot: 0,
-            generation,
-            kind,
-            tap,
-            wait_line,
-        }
-    }
-
-    fn fresh(fade: bool, tap: u32, wait_line: u32) -> EdgeSlot {
-        EdgeSlot::fresh(&FreshEdge {
-            slot: 0,
-            fade: Fade::fresh(fade, F),
-            tap,
-            wait_line,
-        })
-    }
 
     #[test]
     fn generations_wrap() {
@@ -1237,77 +1358,6 @@ mod tests {
         assert!(!newer(0, 0));
         assert!(!newer(0, 1));
         assert!(newer(0, u32::MAX));
-    }
-
-    #[test]
-    fn a_fresh_edge_fades_in_then_is_steady() {
-        let mut e = fresh(true, 0, NONE);
-        assert!(e.prepare(|_| 0, BLOCK, F));
-        assert_eq!(e.reads(), [Some((0, Gain::Ramp(Dir::In, 0))), None]);
-        e.advance(F, F);
-        assert_eq!(e.reads(), [Some((0, Gain::Unity)), None]);
-    }
-
-    #[test]
-    fn a_fresh_edge_waits_for_its_line() {
-        let mut e = fresh(true, 10, 3);
-        assert!(!e.prepare(|_| 8, BLOCK, F), "ring too short for tap 10");
-        assert!(!e.prepare(|_| 11, BLOCK, F), "needs tap + block");
-        assert!(e.prepare(|_| 16, BLOCK, F));
-        assert_eq!(e.reads(), [Some((10, Gain::Ramp(Dir::In, 0))), None]);
-    }
-
-    #[test]
-    fn a_retap_waits_for_steadiness_and_growth() {
-        let mut e = fresh(true, 0, NONE);
-        assert!(e.apply(&start(1, StartKind::Retap, 20, 5), F));
-        assert!(e.prepare(|_| 64, BLOCK, F));
-        assert_eq!(e.fade.kind, FadeKind::In, "never cut into a running fade");
-        e.advance(F, F);
-        assert!(e.prepare(|_| 16, BLOCK, F));
-        assert_eq!(e.fade.kind, FadeKind::Steady, "line not grown yet");
-        assert!(e.prepare(|_| 32, BLOCK, F));
-        assert_eq!(
-            e.reads(),
-            [
-                Some((0, Gain::Ramp(Dir::Out, 0))),
-                Some((20, Gain::Ramp(Dir::In, 0)))
-            ]
-        );
-        e.advance(F, F);
-        assert_eq!(e.reads(), [Some((20, Gain::Unity)), None]);
-    }
-
-    #[test]
-    fn a_request_applies_once() {
-        let mut e = fresh(false, 0, NONE);
-        let out = start(1, StartKind::Out, 0, NONE);
-        assert!(e.apply(&out, F));
-        e.advance(1, F);
-        assert!(!e.apply(&out, F), "a repeated request is ignored");
-        assert_eq!(e.fade.pos, 1);
-    }
-
-    #[test]
-    fn a_retap_during_a_fade_out_jumps_when_silent() {
-        let mut e = fresh(false, 0, NONE);
-        assert!(e.apply(&start(1, StartKind::Retap, 7, NONE), F));
-        assert!(e.apply(&start(2, StartKind::Out, 0, NONE), F));
-        assert_eq!(e.tap, 0, "still fading out at the old tap");
-        assert!(e.prepare(|_| 64, BLOCK, F));
-        e.advance(F, F);
-        assert!(e.is_gone());
-        assert_eq!(e.tap, 7);
-        assert!(e.apply(&start(3, StartKind::In, 0, NONE), F));
-        assert_eq!(e.reads(), [Some((7, Gain::Ramp(Dir::In, 0))), None]);
-    }
-
-    #[test]
-    fn an_out_while_waiting_is_gone_at_once() {
-        let mut e = fresh(true, 10, 2);
-        assert!(e.apply(&start(1, StartKind::Out, 10, NONE), F));
-        assert!(e.is_gone());
-        assert!(!e.prepare(|_| 0, BLOCK, F));
     }
 
     fn pair(e: Option<RingEntry<u8>>) -> Option<(u64, u8)> {
@@ -1330,6 +1380,20 @@ mod tests {
         assert!(r.is_empty());
         assert_eq!(pair(r.pop()), None);
         assert_eq!(EventRing::<u8>::new(0).capacity(), 1);
+    }
+
+    #[test]
+    fn an_event_ring_drops_what_is_due_before_a_frame() {
+        let mut r: EventRing<u8> = EventRing::new(4);
+        assert!(r.push(5, 1));
+        assert!(r.push(9, 2));
+        assert!(r.push(9, 3));
+        assert!(r.push(12, 4));
+        assert_eq!(r.drop_before(9), 1);
+        assert_eq!(pair(r.front()), Some((9, 2)), "due at the frame survives");
+        assert_eq!(r.drop_before(13), 3);
+        assert!(r.is_empty());
+        assert_eq!(r.drop_before(100), 0);
     }
 
     fn req(generation: u32, kind: RingKind, ring: Option<usize>) -> EventRingReq<u8> {
@@ -1410,6 +1474,7 @@ mod tests {
         c.max_fading_connections = 1;
         c.max_delay_lines = 2;
         c.max_params_per_node = 4;
+        c.max_groups = 2;
         c
     }
 
@@ -1450,6 +1515,24 @@ mod tests {
     }
 
     #[test]
+    fn asleep_flags_are_set_cleared_and_reset_by_a_fresh_state() {
+        let t: Tables<()> = Tables::new(&small());
+        // SAFETY: a single thread, and no plan refers to any slot (R2, which
+        // also covers the runner's accessors here).
+        unsafe {
+            assert!(!t.asleep(0));
+            t.set_asleep(0, 128);
+            assert!(t.asleep(0));
+            assert_eq!(t.asleep_since(0), 128);
+            assert_eq!(t.clear_asleep(0), 128);
+            assert!(!t.asleep(0));
+            t.set_asleep(0, 7);
+            assert!(t.init_state(0, (), &[]).is_none());
+            assert!(!t.asleep(0), "a fresh state is awake");
+        }
+    }
+
+    #[test]
     fn tables_hold_edges_and_lines() {
         let t: Tables<()> = Tables::new(&small());
         let fe = FreshEdge {
@@ -1457,20 +1540,43 @@ mod tests {
             fade: Fade::STEADY,
             tap: 3,
             wait_line: NONE,
+            level_delay: 0,
+            fresh: FreshRead::Silence,
         };
         // SAFETY: a single thread, and no plan refers to any slot (R2).
         unsafe {
             assert!(t.edge_gone(2));
             t.init_edge(&fe);
             assert!(!t.edge_gone(2));
-            assert_eq!(t.with_edge(2, |e| e.tap), 3);
+            assert!(!t.edge_fading_out(2));
+            assert_eq!(t.with_edge(2, |e| (e.tap, e.caught_up)), (3, UNSET));
             let (old, grow) = t.init_line(1, vec![0.0; 8].into_boxed_slice());
             assert!(old.is_empty() && grow.is_none());
             assert_eq!(t.line_len(1), 8);
+            t.with_line(1, |l| l.write(&[1.0; 3]));
+            assert_eq!(t.line_written(1), 3);
             let (ring, grow) = t.take_line(1);
             assert_eq!(ring.len(), 8);
             assert!(grow.is_none());
             assert_eq!(t.line_len(1), 0);
+            assert_eq!(t.line_written(1), 0);
+        }
+    }
+
+    #[test]
+    fn group_slots_start_running() {
+        let g = GroupSlots::new(4);
+        assert_eq!(g.len(), 4);
+        // SAFETY: a single thread, and no plan refers to any slot (R2).
+        unsafe {
+            g.with_group(2, |s| {
+                s.suspended = true;
+                s.since = 40;
+                s.forced = true;
+            });
+            assert!(g.with_group(2, |s| s.suspended));
+            g.init(2);
+            assert_eq!(g.with_group(2, |s| *s), GroupSlot::default());
         }
     }
 
@@ -1520,17 +1626,60 @@ mod tests {
         let d = DeliveryStats {
             events_late: 2,
             resets: 3,
+            events_dropped_suspended: 4,
+            params_applied_suspended: 5,
             ..DeliveryStats::default()
         };
         s.add_delivery(&d);
+        s.add_waited_for_growth();
+        s.add_retaps_deferred(2);
+        s.add_fill_crossfades(3);
+        s.add_prefill_short(4);
         let c = s.snapshot();
         assert_eq!(c.frame, 256);
         assert_eq!(c.current, Some(PlanId::new(3)));
         assert_eq!((c.late_adoptions, c.late_frames), (1, 10));
         assert_eq!(c.delivery.params_dropped_gone, 2);
         assert_eq!((c.delivery.events_late, c.delivery.resets), (2, 3));
+        assert_eq!(
+            (
+                c.delivery.events_dropped_suspended,
+                c.delivery.params_applied_suspended
+            ),
+            (4, 5)
+        );
         assert_eq!((c.silent_callbacks, c.queue_full, c.room_full), (1, 1, 1));
         assert_eq!((c.push_full, c.push_delay_full), (1, 2));
         assert_eq!((c.push_out_of_order, c.push_out_of_run), (3, 4));
+        assert_eq!(c.adoptions_waited_for_growth, 1);
+        assert_eq!(
+            (c.retaps_deferred, c.fill_crossfades, c.prefill_short),
+            (2, 3, 4)
+        );
+    }
+
+    #[test]
+    fn group_counters_add_up_and_are_zeroed_per_slot() {
+        let s = Stats::with_groups(2);
+        s.add_suspended(1, 1, 64);
+        s.add_suspended(1, 1, 32);
+        s.add_suspended(0, 1, 8);
+        s.add_group_wake(Some(1));
+        s.add_group_wake(None);
+        s.add_suspended(9, 1, 1);
+        assert_eq!(
+            s.group(1),
+            GroupCounts {
+                suspended_runs: 2,
+                frames_skipped: 96,
+                wakes: 1
+            }
+        );
+        let c = s.snapshot();
+        assert_eq!((c.suspended_runs, c.frames_skipped, c.group_wakes), (4, 105, 2));
+        s.zero_group(1);
+        assert_eq!(s.group(1), GroupCounts::default());
+        assert_eq!(s.group(0).frames_skipped, 8, "other slots keep theirs");
+        assert_eq!(s.group(9), GroupCounts::default(), "out of range reads 0");
     }
 }

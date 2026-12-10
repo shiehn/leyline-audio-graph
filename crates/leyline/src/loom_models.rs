@@ -10,7 +10,7 @@
 //! loom's, so the models drive the real code. That covers:
 //! - the real mailbox, ring, ownership word, credits and message pipeline;
 //! - for the engine models, the real `Control` and `Audio`, on a tiny graph,
-//!   with or without event connections.
+//!   with or without event connections, groups or delay lines.
 //!
 //! **Two rules apply to every model**
 //! - It runs twice, without and with `loom::thread::yield_now()` right after
@@ -40,14 +40,14 @@ use loom::model::Builder;
 use loom::thread;
 
 use crate::audio::{Audio, Io, Processed};
-use crate::config::{Config, Env};
-use crate::control::{DeliveryStats, Stopped};
-use crate::desc::Description;
+use crate::config::{Config, Env, FreshLine, TapCrossing};
+use crate::control::{DeliveryStats, GroupStats, Stopped};
+use crate::desc::{Description, GroupId};
 use crate::error::TakeError;
 use crate::event::Incoming;
 use crate::ids::{NodeId, ParamIndex};
 use crate::mailbox::Mailbox;
-use crate::node::{EventPorts, Node, Ports};
+use crate::node::{EventPorts, GateContext, Node, Ports};
 use crate::owner::Owner;
 use crate::params::{Body, Chunk, Credits, Lookup, Msg, Pipeline, Timed, Window, message_channel};
 use crate::plan::When;
@@ -1378,6 +1378,404 @@ fn ring_attach_and_detach() {
         let info = control.publish(drain(), When::Asap).expect("compiles");
         assert_eq!(info.ring_event_connections, 0);
         assert_eq!(heard.events(), 0, "nothing was sent");
+        drop(control);
+        drop(audio);
+    });
+}
+
+// ===== groups, growth and prefill (version 0.3) =====
+
+/// The nodes of the version 0.3 models.
+enum Gx {
+    /// A gate without ports that runs its group while the decision frame is
+    /// below this one.
+    Gate(u64),
+    /// A mono source of this latency that outputs 1.0.
+    Src(u32, Option<StdArc<Probe>>),
+    /// A mono pass-through.
+    Pass(Option<StdArc<Probe>>),
+}
+
+struct GxState {
+    probe: Option<StdArc<Probe>>,
+}
+
+impl Drop for GxState {
+    fn drop(&mut self) {
+        if let Some(p) = &self.probe {
+            p.dropped.fetch_add(1, StdOrdering::SeqCst);
+        }
+    }
+}
+
+impl Node for Gx {
+    type State = GxState;
+    type Event = ();
+
+    fn ports(&self) -> Ports<'_> {
+        match self {
+            Gx::Gate(_) => Ports::NONE,
+            Gx::Src(..) => Ports::new(&[], &[1]),
+            Gx::Pass(_) => Ports::new(&[1], &[1]),
+        }
+    }
+
+    fn latency(&self) -> u32 {
+        match self {
+            Gx::Src(latency, _) => *latency,
+            _ => 0,
+        }
+    }
+
+    fn compatible_with(&self, older: &Self) -> bool {
+        core::mem::discriminant(self) == core::mem::discriminant(older)
+    }
+
+    fn make_state(&self, _env: &Env) -> GxState {
+        let probe = match self {
+            Gx::Src(_, p) | Gx::Pass(p) => p.clone(),
+            Gx::Gate(_) => None,
+        };
+        if let Some(p) = &probe {
+            p.made.fetch_add(1, StdOrdering::SeqCst);
+        }
+        GxState { probe }
+    }
+
+    fn process(&self, _state: &mut GxState, cx: &mut Process<'_>) {
+        match self {
+            Gx::Gate(_) => {}
+            Gx::Src(..) => cx.outputs().port(0).fill(1.0),
+            Gx::Pass(_) => {
+                let (inputs, mut outputs) = cx.split();
+                let src = inputs.port(0).channel(0);
+                outputs.port(0).channel(0).copy_from_slice(src);
+            }
+        }
+    }
+
+    fn gate(&self, _state: &GxState, cx: &GateContext<'_>) -> bool {
+        match self {
+            Gx::Gate(until) => cx.frame() < *until,
+            _ => true,
+        }
+    }
+}
+
+/// [`tiny`] with room for four nodes and one group.
+fn tiny_gx(fade: u32) -> Config {
+    let mut c = tiny(fade);
+    c.max_nodes = 4;
+    c.max_connections = 4;
+    c.max_fading_nodes = 4;
+    c.max_fading_connections = 4;
+    c.max_groups = 1;
+    c.max_group_members = 4;
+    c
+}
+
+/// [`tiny_gx`] with delay lines and no groups.
+fn tiny_lines() -> Config {
+    let mut c = tiny_gx(0);
+    c.max_delay_lines = 4;
+    c.max_groups = 0;
+    c.max_group_members = 0;
+    c
+}
+
+/// Source 1 (latency 0) and source 2 (latency `lat`) into pass 3. Nothing
+/// reaches an application output, so removed nodes leave no ghosts. With
+/// `lat > 0`, the edge from source 1 is delayed by `lat` on a line.
+fn chain(lat: u32) -> Description<Gx> {
+    let (s0, s1, m) = (NodeId(1), NodeId(2), NodeId(3));
+    let mut d = Description::new();
+    d.add(s0, Gx::Src(0, None))
+        .add(s1, Gx::Src(lat, None))
+        .add(m, Gx::Pass(None))
+        .connect(s0.port(0), m.port(0))
+        .connect(s1.port(0), m.port(0));
+    d
+}
+
+/// Renders one 4-frame call of a version 0.3 engine.
+fn gx_block(audio: &mut Audio<Gx>) -> Processed {
+    let mut out = [9.0_f32; 4];
+    let inputs: [&[f32]; 0] = [];
+    let mut outputs: [&mut [f32]; 1] = [&mut out];
+    audio.process(Io::new(4, &inputs, &mut outputs))
+}
+
+/// A group slot is initialised under R2, published, adopted, retired and
+/// released, then initialised again for another group, with its counters
+/// zeroed.
+///
+/// Single-threaded first: plan 1 suspends group 1 on slot A, and plan 2
+/// suspends group 2 on slot B (plan 1 still holds A). Both slots count
+/// suspended runs. Plan 3 has no group, and both slots come back. Then,
+/// while the audio thread runs plan 3, control publishes plan 4 with a
+/// group 3 that never suspends: it reuses slot A or B.
+///
+/// **Against the mutants**
+/// - `group_counters_not_zeroed`: group 3 reports the suspended runs of
+///   the group that used its slot before.
+#[test]
+fn group_slot_reuse() {
+    explore("group slot reuse", 5, Some(2), |yield_after| {
+        let (gate, member) = (NodeId(1), NodeId(2));
+        let (mut control, mut audio) = crate::new::<Gx>(tiny_gx(0)).expect("valid config");
+        let grouped = |until: u64, id: u128| {
+            let mut d = Description::new();
+            d.add(gate, Gx::Gate(until))
+                .add(member, Gx::Src(0, None))
+                .connect_output(member.port(0), 0)
+                .group(GroupId(id), gate, [member]);
+            d
+        };
+        control
+            .publish(grouped(0, 1), When::Asap)
+            .expect("plan 1 compiles");
+        for _ in 0..3 {
+            gx_block(&mut audio);
+        }
+        control
+            .publish(grouped(0, 2), When::Asap)
+            .expect("plan 2 compiles");
+        for _ in 0..3 {
+            gx_block(&mut audio);
+        }
+        control.collect();
+        let mut d3 = Description::new();
+        d3.add(gate, Gx::Gate(0))
+            .add(member, Gx::Src(0, None))
+            .connect_output(member.port(0), 0);
+        control.publish(d3, When::Asap).expect("plan 3 compiles");
+        for _ in 0..2 {
+            gx_block(&mut audio);
+        }
+        control.collect();
+        let dirty = control.status().suspended_runs;
+        assert!(dirty >= 2, "both slots counted suspended runs: {dirty}");
+
+        let player = thread::spawn(move || {
+            for i in 0..2 {
+                if i > 0 {
+                    // The time between two callbacks.
+                    thread::yield_now();
+                }
+                gx_block(&mut audio);
+            }
+            audio
+        });
+        if yield_after {
+            thread::yield_now();
+        }
+        control
+            .publish(grouped(u64::MAX, 3), When::Asap)
+            .expect("plan 4 compiles");
+        thread::yield_now();
+        control.collect();
+        let audio = player.join().expect("the audio thread panicked");
+        control.collect();
+        assert_eq!(
+            control.group_stats(GroupId(3)),
+            Some(GroupStats::default()),
+            "a reused slot starts at zero"
+        );
+        assert_eq!(
+            control.status().suspended_runs,
+            dirty,
+            "the new group never suspends"
+        );
+        drop(control);
+        drop(audio);
+    });
+}
+
+/// R1 → R3 for ghosts released at once by a group: an asleep ghost, and a
+/// ghost absorbed into a segment that suspends.
+///
+/// Plan 1 has group 1 = {A, B, C} with A -> B -> C -> output, gated to run
+/// before frame 16 and suspend from it. While the audio thread renders
+/// frames 4 to 24, control publishes plan 2, which removes B (A -> C
+/// directly), and collects. B becomes a ghost:
+/// - adopted before the suspension, it is absorbed into the group's
+///   segment and released when the group suspends (fade 16 frames, so it is
+///   still fading then);
+/// - adopted after it, it was asleep, and is released when the woken group
+///   first runs it.
+///
+/// Either way control drops B's state on `GhostDone`, concurrently with the
+/// next blocks.
+///
+/// **Against the mutants**
+/// - `asleep_ghost_done_early`: the runner touches B's state after the
+///   report that hands it to control.
+#[test]
+fn asleep_ghost_release() {
+    explore("asleep ghost release", 5, Some(2), |yield_after| {
+        let b = Probe::new();
+        let (gate, a, bn, c) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+        let (mut control, mut audio) = crate::new::<Gx>(tiny_gx(16)).expect("valid config");
+        let mut d1 = Description::new();
+        d1.add(gate, Gx::Gate(16))
+            .add(a, Gx::Src(0, None))
+            .add(bn, Gx::Pass(Some(b.clone())))
+            .add(c, Gx::Pass(None))
+            .connect(a.port(0), bn.port(0))
+            .connect(bn.port(0), c.port(0))
+            .connect_output(c.port(0), 0)
+            .group(GroupId(1), gate, [a, bn, c]);
+        control.publish(d1, When::Asap).expect("plan 1 compiles");
+        gx_block(&mut audio);
+        control.collect();
+
+        let player = thread::spawn(move || {
+            for i in 0..5 {
+                if i > 0 {
+                    // The time between two callbacks.
+                    thread::yield_now();
+                }
+                gx_block(&mut audio);
+            }
+            audio
+        });
+        if yield_after {
+            thread::yield_now();
+        }
+        let mut d2 = Description::new();
+        d2.add(gate, Gx::Gate(16))
+            .add(a, Gx::Src(0, None))
+            .add(c, Gx::Pass(None))
+            .connect(a.port(0), c.port(0))
+            .connect_output(c.port(0), 0)
+            .group(GroupId(1), gate, [a, c]);
+        control.publish(d2, When::Asap).expect("plan 2 compiles");
+        thread::yield_now();
+        control.collect();
+        thread::yield_now();
+        control.collect();
+        let mut audio = player.join().expect("the audio thread panicked");
+        for _ in 0..8 {
+            gx_block(&mut audio);
+            control.collect();
+        }
+        assert!(b.dropped() <= 1, "never dropped twice");
+        drop(control);
+        assert_eq!((b.made(), b.dropped()), (1, 1), "made once, dropped once");
+        drop(audio);
+    });
+}
+
+/// §6.2: growth started from a scheduled plan that is then displaced.
+///
+/// Under `TapCrossing::AtAdoption`, plan 1 delays source 1 by 2 on line L.
+/// Plan 2, scheduled far ahead, grows L to delay by 8; the runner starts
+/// the growth when it takes plan 2. Plan 3 (empty, `Asap`) displaces plan 2
+/// and is adopted at once, so plans 1 and 2 both come back, and no held
+/// plan refers to L. While the audio thread renders, control collects them
+/// and frees L under R2.
+///
+/// **Against the mutants**
+/// - `growth_steps_retired_plan`: the runner keeps stepping L after plan 2
+///   went back, unordered with control's free.
+#[test]
+fn growth_from_scheduled_retired() {
+    explore("growth from scheduled retired", 5, Some(2), |yield_after| {
+        let mut cfg = tiny_lines();
+        cfg.tap_crossing = TapCrossing::AtAdoption;
+        let (mut control, mut audio) = crate::new::<Gx>(cfg).expect("valid config");
+        control.publish(chain(2), When::Asap).expect("plan 1 compiles");
+        gx_block(&mut audio);
+        control.collect();
+        assert!(control.status().delay_bytes > 0, "plan 1 has its line");
+        control
+            .publish(chain(8), When::AtFrame(1 << 40))
+            .expect("plan 2 compiles");
+        // Takes plan 2 and starts its growth.
+        gx_block(&mut audio);
+        gx_block(&mut audio);
+        control.collect();
+        let p3 = control
+            .publish(Description::new(), When::Asap)
+            .expect("plan 3 compiles");
+        // Retires plan 2, adopts plan 3 and retires plan 1.
+        gx_block(&mut audio);
+        assert_eq!(control.status().current, Some(p3.id));
+
+        let player = thread::spawn(move || {
+            for i in 0..2 {
+                if i > 0 {
+                    // The time between two callbacks.
+                    thread::yield_now();
+                }
+                gx_block(&mut audio);
+            }
+            audio
+        });
+        if yield_after {
+            thread::yield_now();
+        }
+        control.collect();
+        let audio = player.join().expect("the audio thread panicked");
+        control.collect();
+        assert_eq!(control.status().delay_bytes, 0, "every line was freed");
+        drop(control);
+        drop(audio);
+    });
+}
+
+/// Prefill writes to a scheduled plan's fresh line, the plan is displaced,
+/// and control frees the line under R2.
+///
+/// Under `FreshLine::Prefill`, plan 2, scheduled far ahead, delays source 1
+/// by 8 on a fresh line L, prefilled from source 1 in the running plan 1.
+/// Plan 3 (empty, also far ahead) displaces it when the runner takes it.
+/// L is referred to by plan 2 alone. While the audio thread renders,
+/// control collects plan 2 and frees L.
+///
+/// **Against the mutants**
+/// - `prefill_writes_retired_plan`: the runner keeps writing L after plan 2
+///   went back, unordered with control's free.
+#[test]
+fn prefill_scheduled_retired() {
+    explore("prefill scheduled retired", 5, Some(2), |yield_after| {
+        let mut cfg = tiny_lines();
+        cfg.fresh_line = FreshLine::Prefill;
+        let (mut control, mut audio) = crate::new::<Gx>(cfg).expect("valid config");
+        control.publish(chain(0), When::Asap).expect("plan 1 compiles");
+        gx_block(&mut audio);
+        control.collect();
+        let p2 = control
+            .publish(chain(8), When::AtFrame(1 << 40))
+            .expect("plan 2 compiles");
+        assert_eq!(p2.prefilled_lines, 1, "the fresh line is prefilled");
+        // Takes plan 2 and writes its line from source 1.
+        gx_block(&mut audio);
+        gx_block(&mut audio);
+        control.collect();
+        control
+            .publish(Description::new(), When::AtFrame(1 << 40))
+            .expect("plan 3 compiles");
+        // Takes plan 3, which retires plan 2.
+        gx_block(&mut audio);
+
+        let player = thread::spawn(move || {
+            for i in 0..2 {
+                if i > 0 {
+                    // The time between two callbacks.
+                    thread::yield_now();
+                }
+                gx_block(&mut audio);
+            }
+            audio
+        });
+        if yield_after {
+            thread::yield_now();
+        }
+        control.collect();
+        let audio = player.join().expect("the audio thread panicked");
+        control.collect();
+        assert_eq!(control.status().delay_bytes, 0, "the fresh line was freed");
         drop(control);
         drop(audio);
     });

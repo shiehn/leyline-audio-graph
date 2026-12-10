@@ -6,11 +6,14 @@
 #    with --cfg loom --cfg leyline_mutant="NAME". At least one of the models
 #    listed beside it must then fail. A loom report, a failed assertion and a
 #    crash all count.
-# 2. BEHAVIOUR. Every listed integration test must pass unmutated. Each
-#    mutant is compiled in with --cfg leyline_mutant="NAME" into its own
-#    target directory, then each listed test runs with
-#    `cargo test --release --test FILE -- --exact TEST`. At least one of
-#    them must fail.
+# 2. BEHAVIOUR. Every listed test must pass unmutated. Each mutant is
+#    compiled in with --cfg leyline_mutant="NAME" into its own target
+#    directory, then each listed test runs on its own:
+#    - FILE::TEST is an integration test, run with
+#      `cargo test --release --test FILE -- --exact TEST`;
+#    - lib::PATH is a unit test of the library, run with
+#      `cargo test --release --lib -- --exact PATH`.
+#    At least one of them must fail.
 #
 # A mutant that fails none of its listed models or tests "survives", and the
 # script fails. So does a mutant that does not compile.
@@ -52,11 +55,16 @@ MUTANTS=(
   "retire_push_early:$M::freeing_returned_plans"
   "free_before_pop:$M::freeing_returned_plans"
   "drop_state_on_retire:$M::freeing_returned_plans,$M::ghost_outlives_its_plan"
-  "ghost_done_early:$M::ghost_outlives_its_plan"
+  "ghost_done_early:$M::ghost_outlives_its_plan,$M::asleep_ghost_release"
   "hold_skip_incarnation:$M::parameter_queue_and_hold_list"
   "send_credit_early:$M::message_ring_with_credits"
   "event_slot_init_while_referenced:$M::event_slot_reuse"
   "event_ring_attach_relaxed:$M::ring_attach_and_detach"
+  # ----- new in 0.3 -----
+  "group_counters_not_zeroed:$M::group_slot_reuse"
+  "asleep_ghost_done_early:$M::asleep_ghost_release"
+  "growth_steps_retired_plan:$M::growth_from_scheduled_retired"
+  "prefill_writes_retired_plan:$M::prefill_scheduled_retired"
 )
 
 LOOM_MODELS=(
@@ -65,14 +73,25 @@ LOOM_MODELS=(
   "$M::parameter_queue_and_hold_list" "$M::parameter_changes_follow_their_plan"
   "$M::message_ring_with_credits" "$M::sends_follow_their_plan"
   "$M::event_slot_reuse" "$M::ring_attach_and_detach"
+  "$M::group_slot_reuse" "$M::asleep_ghost_release"
+  "$M::growth_from_scheduled_retired" "$M::prefill_scheduled_retired"
 )
 
 # ===== behaviour =====
 
 R="reference::delivery_matches_the_reference_model_whatever_the_block_cuts"
+RA="reference::delivery_with_alignment_matches_the_reference_model"
+RG="reference::groups_match_the_reference_model_whatever_the_cuts"
+RE="reference::group_events_match_the_reference_model_whatever_the_cuts"
 LATE="events::late_and_deferred_items_are_flagged_and_counted_apart,params::a_late_change_is_delivered_flagged_and_counted,params::changes_beyond_the_room_are_deferred_not_late"
 
-# NAME:test_file::test_name,...
+# Unit tests of the library, as lib::PATH.
+LAT="lib::compile::latency::tests"
+GRP="lib::compile::groups::tests"
+CMP="lib::compile::tests"
+PRM="lib::params::tests"
+
+# NAME:test,test,...   (FILE::TEST or lib::PATH)
 BEHAVIOUR=(
   "heard_uses_running_lead_at_send:sends::heard_sends_convert_with_the_lead_of_the_plan_running_at_delivery"
   "heard_ignores_lead:sends::heard_sends_reach_a_node_at_the_heard_frame_minus_its_lead"
@@ -108,6 +127,79 @@ BEHAVIOUR=(
   "event_ring_cap_unchecked:caps::event_delays_over_their_caps_are_refused"
   "event_ring_detach_nonempty:events::a_ring_is_detached_only_once_empty"
   "event_ring_dropped_on_audio:alloc::event_delivery_never_allocates_or_frees_on_the_audio_thread"
+
+  # ----- 0.3, compile side (stage 1) -----
+  "connect_default_unaligned:lib::desc::tests::options_default_to_aligned_and_fading,$CMP::delays_align_paths,align::default_connections_are_aligned"
+  "unaligned_input_delayed:$LAT::an_unaligned_connection_is_not_delayed,align::an_unaligned_input_is_not_delayed"
+  "unaligned_raises_arrival:$LAT::an_inherited_unaligned_input_does_not_raise_arrival,$LAT::all_unaligned_inputs_arrive_at_zero,align::all_unaligned_inputs_arrive_at_zero"
+  "unaligned_conn_raises_arrival:$LAT::an_unaligned_connection_is_not_delayed,$RA"
+  "unaligned_event_input_delayed:$LAT::an_unaligned_event_connection_is_not_delayed,groups::events_dropped_and_counted,$RA"
+  "unaligned_output_counts_total:$LAT::an_unaligned_output_is_outside_the_total,align::an_unaligned_output_is_outside_the_total"
+  "unaligned_lead_from_arrival:$LAT::all_unaligned_inputs_arrive_at_zero,$LAT::an_ambiguous_lead_takes_the_largest_path,align::an_ambiguous_lead_takes_the_largest_path,$RA"
+  "ambiguous_lead_min:$LAT::an_ambiguous_lead_takes_the_largest_path,align::an_ambiguous_lead_takes_the_largest_path,$RA"
+  "align_switch_keeps_tap:$CMP::an_alignment_switch_retaps,align::switching_back_to_unaligned_crossfades"
+  "group_gate_member_allowed:$GRP::a_gate_in_any_group_is_refused,$CMP::group_descriptions_are_checked,groups::group_refusals"
+  "group_member_twice_allowed:$GRP::a_node_in_two_groups_is_refused,groups::group_refusals"
+  "group_convexity_unchecked:$GRP::a_path_that_leaves_and_reenters_is_refused,$GRP::a_path_through_the_gate_is_not_convex,groups::group_refusals"
+  "description_order_unchecked:$CMP::description_order_is_checked,$GRP::description_order_and_contiguity,order::out_of_order_is_refused"
+  "description_order_ignored:$CMP::description_order_runs_in_description_order,order::runs_follow_description_order"
+  "description_ghost_cut_unreported:$CMP::a_ghost_edge_against_description_order_is_cut_and_reported,order::a_ghost_edge_against_description_order_is_cut_and_reported"
+  "first_plan_fades:$CMP::the_first_plan_may_start_at_full_level,fades::the_first_plan_may_start_at_full_level"
+  "replace_uses_insert_fade:$CMP::a_replacement_fades_by_fade_on_replace,fades::a_replacement_fades_by_fade_on_replace"
+  "source_fade_bound_short:$CMP::source_fades_carry_the_tap_and_live_longer,fades::source_fade_lengthens_ghost_life"
+  "fresh_line_ignored:$CMP::fresh_reads_are_chosen_per_edge,$CMP::fresh_lines_of_kept_sources_are_prefilled,fresh_line::direct_until_filled_sample_by_sample"
+  "fresh_fading_in_direct:$CMP::fresh_reads_are_chosen_per_edge,fresh_line::direct_unless_fading_in_per_edge"
+  "fresh_unfaded_silent:$CMP::fresh_reads_are_chosen_per_edge,fresh_line::direct_unless_fading_in_per_edge"
+  "growth_shortfall_not_refused:$CMP::a_certain_growth_shortfall_is_refused_under_at_adoption,tap_crossing::growth_too_slow_is_refused"
+  "busy_refuse_unchecked:$CMP::a_busy_retap_is_refused_only_when_asked,tap_crossing::busy_refuse_refuses"
+
+  # ----- 0.3, runtime (stage 2) -----
+  "gate_decides_per_block:groups::decisions_at_every_run_start,groups::decisions_on_the_grid"
+  "gate_reads_param_early:groups::wake_param_after_run_resumes_one_run_later,params::from_run_start_wakes_in_the_same_block"
+  "gate_grid_unsplit:groups::decisions_on_the_grid,$RG"
+  "split_run_not_redecided:groups::plan_adopted_inside_a_block"
+  "groupless_suspendable:groups::groupless_default_is_unchanged"
+  "suspended_member_processed:groups::zero_member_visits_when_suspended,groups::boundary_silence_and_frozen_line"
+  "suspended_walks_members:groups::zero_member_visits_when_suspended"
+  "suspended_boundary_stale:groups::boundary_silence_and_frozen_line"
+  "suspended_boundary_line_unwritten:groups::silence_into_a_shared_line"
+  "suspended_state_reset:groups::state_frozen_across_suspension"
+  "resume_not_told:groups::resume_frames_and_since"
+  "resume_frames_from_adoption:groups::resume_frames_and_since"
+  "asleep_edge_not_caught_up:groups::catch_up_of_a_fading_in_edge"
+  "suspended_param_dropped:groups::param_collapse_resumes_ramp,$PRM::resume_applies_changes_in_order_and_drops_earlier_events,$RG"
+  "suspended_events_delivered:groups::events_dropped_and_counted,$PRM::resume_applies_changes_in_order_and_drops_earlier_events,$PRM::a_past_due_event_for_an_asleep_instance_is_dropped_at_route_time,$RE"
+  "suspended_reset_missing:groups::suspended_reset_on_fed_inputs,groups::param_collapse_resumes_ramp,$RE"
+  "suspended_drop_uncounted:groups::events_dropped_and_counted,$PRM::resume_applies_changes_in_order_and_drops_earlier_events,$RE"
+  "suspended_wake_event_dropped:groups::waking_event_survives,$PRM::resume_applies_changes_in_order_and_drops_earlier_events"
+  "suspended_runs_uncounted:groups::counters,groups::zero_member_visits_when_suspended"
+  "skipped_frames_uncounted:groups::counters,groups::zero_member_visits_when_suspended"
+  "asleep_ghost_fades:groups::replaced_while_asleep_released_at_once"
+  "left_member_stays_asleep:groups::member_leaves_while_suspended"
+  "membership_change_keeps_suspended:groups::joining_node_plays_on_without_gap"
+  "edit_wake_skips_resume:groups::joining_node_plays_on_without_gap,groups::resume_frames_and_since"
+  "edit_wake_uncounted:groups::joining_node_plays_on_without_gap"
+  "growth_starts_at_adoption:tap_crossing::growth_runs_ahead_of_adoption"
+  "adopt_before_growth:tap_crossing::growth_runs_ahead_of_adoption,tap_crossing::late_adoption_counted,adoption::adopted_at_after_a_growth_wait"
+  "growth_wait_uncounted:tap_crossing::late_adoption_counted,adoption::adopted_at_after_a_growth_wait"
+  "busy_retap_cuts_fade:tap_crossing::deferred_retap_at_exact_frame"
+  "deferred_retap_at_run_start:tap_crossing::deferred_retap_at_exact_frame"
+  "retap_deferral_uncounted:tap_crossing::deferred_retap_at_exact_frame"
+  "adopted_at_scheduled_frame:adoption::adopted_at_is_the_first_run_frame"
+  "param_visibility_ignored:params::from_run_start_wakes_in_the_same_block,params::param_lag_after_run,$PRM::run_start_application_takes_frame_zero_changes_that_are_on_time"
+  "param_applied_after_gate:params::from_run_start_wakes_in_the_same_block"
+  "param_start_not_delivered:params::param_events_identical_in_both_modes"
+  "fill_crossfade_off_by_one:fresh_line::direct_until_filled_sample_by_sample"
+  "fill_direct_reads_line:fresh_line::direct_until_filled_sample_by_sample"
+  "prefill_unwritten:fresh_line::prefill_adequate_take,fresh_line::retap_from_zero_under_each_fresh_line"
+  "prefill_short_uncounted:fresh_line::prefill_short_take_counted"
+  "source_fade_at_read:fades::source_fade_arrives_tap_later"
+  "mix_first_adds:summation::lone_negative_zero_kept"
+  "param_event_splits_run:summation::events_and_params_do_not_split_runs"
+  "param_visible_same_run:params::param_lag_after_run"
+  "silent_turn_ignored:silent_turn::waiting_edge_takes_a_zero_turn"
+  "silent_turn_negative_zero:silent_turn::waiting_edge_takes_a_zero_turn"
+  "silent_turn_gone_takes_turn:silent_turn::gone_edge_takes_no_turn"
 )
 
 selected=("$@")
@@ -184,20 +276,31 @@ fi
 
 # ----- behaviour -----
 
-# bbuild FLAGS DIR FILE...: builds the named integration tests.
+# bbuild FLAGS DIR FILE...: builds the named integration tests, and the
+# library's unit tests when FILE is "lib".
 bbuild() {
   local flags="$1" dir="$2"
   shift 2
-  local args=() f
-  for f in "$@"; do args+=(--test "$f"); done
+  local args=() f lib=""
+  for f in "$@"; do
+    if [[ "$f" == lib ]]; then
+      lib=1
+    else
+      args+=(--test "$f")
+    fi
+  done
+  if [[ -n "$lib" ]]; then args+=(--lib); fi
   env RUSTFLAGS="$flags" CARGO_TARGET_DIR="target/mutant-$dir" \
     cargo test --release --no-run --quiet "${args[@]}"
 }
 
-# brun FLAGS DIR FILE TEST: runs one integration test exactly.
+# brun FLAGS DIR FILE TEST: runs one test exactly: an integration test of
+# FILE, or a unit test of the library when FILE is "lib".
 brun() {
+  local target=(--test "$3")
+  if [[ "$3" == lib ]]; then target=(--lib); fi
   limit env RUSTFLAGS="$1" CARGO_TARGET_DIR="target/mutant-$2" \
-    cargo test --release --quiet --test "$3" -- --exact "$4"
+    cargo test --release --quiet "${target[@]}" -- --exact "$4"
 }
 
 # files_of TEST...: prints the distinct test files, one per line.

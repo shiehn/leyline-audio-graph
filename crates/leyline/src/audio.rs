@@ -11,6 +11,10 @@ use crate::sync::Arc;
 ///
 /// **Outputs**
 /// - Every output channel's first `frames` samples are overwritten.
+/// - Outputs are zeroed at the start of the call, then every contribution is
+///   added. So a lone `-0.0` reaching an application output becomes `+0.0`,
+///   unlike a node input, where the first contribution is copied (see
+///   [`ConnectOptions`](crate::ConnectOptions)).
 /// - Channels the graph does not feed are zeroed.
 /// - A channel shorter than `frames` is written over its own length, and the
 ///   graph's timing is kept.
@@ -95,13 +99,18 @@ impl<N: Node> Audio<N> {
     ///
     /// **Realtime-safe.** It never allocates, frees, locks, waits or makes a
     /// system call. The only code it runs that it does not own is your
-    /// nodes' [`process`](crate::Node::process) and
-    /// [`is_silent`](crate::Node::is_silent).
+    /// nodes' [`process`](crate::Node::process),
+    /// [`is_silent`](crate::Node::is_silent), [`gate`](crate::Node::gate) and
+    /// [`resume`](crate::Node::resume).
     ///
     /// **What it does**
     /// - It adopts a newly published plan at the next block start, or exactly
     ///   at its [`When::AtFrame`](crate::When::AtFrame) frame, splitting the
-    ///   call there.
+    ///   call there. Under
+    ///   [`TapCrossing::AtAdoption`](crate::TapCrossing::AtAdoption) it first
+    ///   lets the plan's delay lines finish growing.
+    /// - It asks gates whether their groups run, at each decision point (see
+    ///   [`Config::gate_period`]), and skips suspended groups.
     /// - It applies parameter changes and returns finished resources to
     ///   control.
     /// - If control has taken ownership, it writes silence and returns

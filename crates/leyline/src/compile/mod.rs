@@ -4,7 +4,7 @@
 //!
 //! [`Book`] is the control thread's record of everything the audio thread
 //! shares with it. It never touches audio-private state. It holds:
-//! - which state, edge, line and event-edge slots are free;
+//! - which state, edge, line, event-edge and group slots are free;
 //! - how many plans in flight refer to each slot;
 //! - each slot's incarnation;
 //! - which fade, growth and ring requests may still be running;
@@ -17,70 +17,88 @@
 //!
 //! 1. **Caps, identities, ports, channels and parameters**, in description
 //!    order. Event connections and control feeds are checked after the audio
-//!    connections.
+//!    connections. Each connection's alignment is resolved: `Align::Inherit`
+//!    follows the destination's `NodeOptions::align_inputs`, and is aligned
+//!    for application outputs. Then the **groups** (`groups.rs`).
 //! 2. **Topological order** of the description (Kahn), over audio and event
-//!    connections. A cycle is reported with its nodes.
-//! 3. **Delay compensation** of the description alone (`latency.rs`). Event
-//!    connections are timing edges like audio ones. Each node's **lead** is
-//!    then `L - t(v)` if it reaches an application output through audio or
-//!    event connections, and 0 otherwise.
+//!    connections. A cycle is reported with its nodes. Then **convexity** of
+//!    every group, and under `RunOrder::Description` the order of every
+//!    connection and the contiguity of every group.
+//! 3. **Delay compensation** of the description alone (`latency.rs`), over
+//!    aligned connections. Each node's **lead** follows the three-case rule
+//!    of `latency::leads`.
 //! 4. **Matching against the base.**
 //!    - A node whose identity stays and whose new value is compatible keeps
 //!      its slot, and with it its state.
+//!    - A fresh node whose identity is live in the base *replaces* it, and
+//!      its connections fade by `Node::fade_on_replace`; any other fresh
+//!      node by `Node::fade_on_insert`.
 //!    - Every other node of the base, unless its fade-out is known to be
 //!      complete, is a *ghost candidate*. A ghost keeps its last live lead.
 //! 5. **Connections.**
 //!    - A connection whose ends both survive is looked up by its key:
 //!      `(source slot, port, destination slot, port, channels, n-th
-//!      duplicate)`.
+//!      duplicate)`. Alignment is not part of the key.
 //!    - If the key is found, the edge slot continues. It gets a fade-in if it
 //!      was fading out, or a retap if its delay changed.
-//!    - Otherwise, the edge is fresh.
+//!    - Otherwise, the edge is fresh. With `Config::fade_first_plan` false, a
+//!      plan compiled against no base, or a base with no audio edges, fades
+//!      no fresh edge in.
 //!    - A delay change on an edge that is still fading gets a fresh slot,
 //!      and the old slot fades out beside it.
 //! 6. **Ghost edges.** Base edges that do not continue are kept when both of
 //!    their ends are still in the combined graph, and they are not known to
 //!    be finished.
-//!    - Edges into ghosts are kept as they are.
-//!    - Other edges fade out, unless the connection opted out of fades, in
-//!      which case they stop at once.
 //! 7. **Audibility.** A ghost is kept only if it reaches a surviving node or
 //!    an application output through a fading edge, directly or through other
 //!    ghosts.
 //! 8. **Cuts.** Tarjan's components of the combined graph, event connections
-//!    included. Ghost edges inside a component are cut, and reported in
+//!    included: ghost edges inside a component are cut. Then, with groups or
+//!    under `RunOrder::Description`, a loop: the group cuts of
+//!    `groups::Combined::group_cuts`; then ghost edges from an absorbed
+//!    ghost to a node outside its group; then, under
+//!    `RunOrder::Description`, ghost edges against the description order.
+//!    After each round, audibility is recomputed, until nothing is cut.
+//!    Every cut is reported in
 //!    [`PlanInfo::cut_edges`](crate::PlanInfo::cut_edges).
-//!    - **Why this suffices.** The description alone is acyclic, so every
-//!      cycle contains at least one ghost edge.
-//!    - Audibility is then recomputed.
-//! 9. **Fading capacity and free slots.** If either is short, the result is
-//!    [`CompileError::FadeCapacity`].
-//! 10. **Levels.** Longest path over the combined graph, event connections
-//!     included. Ops run by level, then by description order. Ghosts come
-//!     after the description's nodes, in base order.
+//! 9. **Fading capacity and free slots** ([`CompileError::FadeCapacity`]),
+//!    then group slots ([`CompileError::GroupSlotsBusy`]).
+//! 10. **Levels and run order.** Longest path over the combined graph, event
+//!     connections included.
+//!     - Without groups, under `RunOrder::Levels`: by level, then index, as
+//!       in version 0.2.
+//!     - With groups, under `RunOrder::Levels`: the contracted level order of
+//!       `groups.rs`, each group one contiguous segment.
+//!     - Under `RunOrder::Description`: the description order of
+//!       `groups.rs`.
 //! 11. **Delay lines.**
 //!     - **Which sources get lines:** every source port, and the application
 //!       inputs, that is read with a tap above 0, that already has lines, or
 //!       that feeds anything while history is on.
-//!     - **Ring length:** one per group, and growth only by a request that
-//!       audio completes in bounded steps.
+//!     - **Ring length:** one per group of lines, and growth only by a
+//!       request that audio completes in bounded steps.
 //!     - **Caps:** lines and bytes are checked here.
-//! 12. **Event-edge slots and rings.** Each node-to-node event connection has
-//!     a slot that continues under `(source slot, port, destination slot,
-//!     port, n-th duplicate)`. Only a delayed or draining connection has a
-//!     ring. Fresh slots and new rings are checked here
-//!     ([`CompileError::EventSlotsBusy`], [`CompileError::EventDelayMemory`]).
-//! 13. **Input ports.**
-//!     - **Silent:** nothing is connected.
-//!     - **Direct:** exactly one settled connection with tap 0, read without
-//!       copying.
-//!     - **Mix:** everything else.
-//! 14. **Buffers.** Liveness over levels (`buffers.rs`). The application
-//!     input feeds count as level −1.
+//!     - **Prefill:** under `FreshLine::Prefill`, every fresh line of a
+//!       source that is not fresh is listed in `Plan::prefill`.
+//! 12. **Event-edge slots and rings.**
+//! 13. **Edge requests, bounds and fresh reads.** Each fresh or retapped edge
+//!     with a tap above 0 gets its `FreshRead` from `Config::fresh_line`
+//!     (`DirectUnlessFadingIn` per edge: `Silence` if it fades in at this
+//!     plan, `Fill` otherwise). Under `FadePlacement::AtSource`, level fades
+//!     carry the edge's tap as their level delay.
+//! 14. **Input ports:** silent, direct or mixed.
+//! 15. **Buffers.** Liveness (`buffers.rs`): over levels without groups under
+//!     `RunOrder::Levels`, over run positions otherwise. The application
+//!     input feeds are tick 0.
+//!
+//! [`Book::check_when`] then checks what depends on the adoption time:
+//! `GrowthTooSlow` and `RetapWhileFading`, both only under
+//! `TapCrossing::AtAdoption`.
 //!
 //! [`Book::build`] then allocates:
 //! - the plan, its arena, its event arena, grown rings and the rings that
 //!   attach requests carry;
+//! - the group tables;
 //! - the lists of fresh slots control must initialise.
 //!
 //! [`Build::make_states`] then runs the app's `make_state` for the fresh
@@ -91,9 +109,12 @@
 //!
 //! Control cannot read an edge's fade position. Instead, every request
 //! carries a *bound*: the most frames after adoption it can take.
-//! - In or out: one fade.
+//! - In or out: one fade, plus the tap under `FadePlacement::AtSource`.
 //! - Retap: three fades, plus the growth it waits for, at `max_block` frames
-//!   per growth step.
+//!   per growth step; plus the old tap under `AtSource`; plus the new tap
+//!   for a fill.
+//! - A fresh edge: its fade-in (plus the tap under `AtSource`) plus its
+//!   wait; for a fill, at least the wait plus the tap plus one fade.
 //!
 //! When control learns that the plan carrying the request was adopted at
 //! frame `a`, the request is certainly finished at `a + bound`. This is
@@ -110,39 +131,44 @@
 //!   control before publishing (R2).
 //! - A continuing slot whose delay goes from 0 to above 0 gets an *attach*
 //!   request, repeated with a ring of its own until an adoption confirms it.
-//!   The ring travels inside the request. If the request never applies, the
-//!   ring is freed with its plan.
-//! - A slot whose delay goes to 0 keeps its ring while it *drains*. Once the
-//!   plan that set the delay to 0 is adopted at `a`, every item in it is
-//!   delivered by `a + d + max_block`, where `d` is the longest delay the
-//!   ring served. After that, the next plan carries a *detach* request,
-//!   repeated until the ring comes back.
+//! - A slot whose delay goes to 0 keeps its ring while it *drains*, then gets
+//!   a *detach* request, repeated until the ring comes back.
 //! - Every ring counts against `max_event_delay_bytes` from the commit of the
 //!   plan that brings it until control reports it freed.
+//!
+//! # Group slots
+//!
+//! A group slot continues while its `GroupId` stays in the latest plan, and
+//! carries the group's suspension and counters. A fresh slot is initialised
+//! by control under R2, with its counters zeroed. Slots are released like
+//! edge slots, when no plan in flight refers to them.
 
 mod buffers;
+mod groups;
 mod latency;
 mod topo;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::config::{Config, Env};
-use crate::desc::{Description, EventSource, Sink, Source};
+use crate::config::{BusyRetap, Config, Env, FadePlacement, FreshLine, RunOrder, TapCrossing};
+use crate::desc::{Align, Description, EventSource, GroupId, Sink, Source};
 use crate::error::CompileError;
 use crate::event::EventIn;
 use crate::fade::Fade;
 use crate::ids::{Endpoint, NodeId, PlanId, PortRef};
 use crate::node::Node;
+pub(crate) use crate::plan::{FreshEdge, FreshEventSlot, FreshGroup, FreshRing, FreshState, Init};
 use crate::plan::{
     AppFeed, Edge, EdgeStart, EventEdge, EventFeed, EventInKind, EventInPort, EventOutPort,
-    EventRingReq, InKind, InPort, LineGrow, NONE, Op, OpIndex, OutPort, Plan, PlanInfo, Refs,
-    RingKind, SlotRef, Span, StartKind, Watch, When,
+    EventRingReq, FreshRead, GroupLists, GroupMember, InKind, InPort, LineGrow, NONE, Op, OpIndex,
+    OutPort, Plan, PlanGroup, PlanInfo, Prefill, PrefillSource, Refs, RingKind, SlotRef, Span,
+    StartKind, Watch, When,
 };
 use crate::shared::EventRing;
-use crate::time;
 
 use self::buffers::{EventArena, Interval};
+use self::groups::{Combined, GEdge, Groups, Units};
 use self::latency::{LatEdge, LatError, Limits};
 use self::topo::Csr;
 
@@ -157,9 +183,33 @@ const MUTANT_EVENT_CAP_UNCHECKED: bool = cfg!(leyline_mutant = "event_cap_unchec
 /// Mutant: the cap on event delay ring memory is not checked.
 const MUTANT_EVENT_RING_CAP_UNCHECKED: bool = cfg!(leyline_mutant = "event_ring_cap_unchecked");
 /// Mutant: an event-edge slot is freed when any plan referring to it is
-/// released, even while others still do, so control may initialise it while
-/// a plan in flight refers to it.
+/// released, even while others still do.
 const MUTANT_EVENT_SLOT_EARLY: bool = cfg!(leyline_mutant = "event_slot_init_while_referenced");
+/// Mutant: an edge whose alignment changed keeps its old tap.
+const MUTANT_ALIGN_SWITCH_KEEPS_TAP: bool = cfg!(leyline_mutant = "align_switch_keeps_tap");
+/// Mutant: under `RunOrder::Description`, ops still run in level order.
+const MUTANT_DESCRIPTION_ORDER_IGNORED: bool = cfg!(leyline_mutant = "description_order_ignored");
+/// Mutant: ghost edges cut for the description order are not reported.
+const MUTANT_DESCRIPTION_CUT_UNREPORTED: bool =
+    cfg!(leyline_mutant = "description_ghost_cut_unreported");
+/// Mutant: `fade_first_plan: false` is ignored.
+const MUTANT_FIRST_PLAN_FADES: bool = cfg!(leyline_mutant = "first_plan_fades");
+/// Mutant: a replacement fades by `fade_on_insert`.
+const MUTANT_REPLACE_USES_INSERT: bool = cfg!(leyline_mutant = "replace_uses_insert_fade");
+/// Mutant: under `AtSource`, level-fade bounds do not grow by the tap.
+const MUTANT_SOURCE_BOUND_SHORT: bool = cfg!(leyline_mutant = "source_fade_bound_short");
+/// Mutant: `Config::fresh_line` is ignored: every read is `Silence`, and
+/// nothing is prefilled.
+const MUTANT_FRESH_LINE_IGNORED: bool = cfg!(leyline_mutant = "fresh_line_ignored");
+/// Mutant: under `DirectUnlessFadingIn`, an edge that fades in still fills.
+const MUTANT_FRESH_FADING_IN_DIRECT: bool = cfg!(leyline_mutant = "fresh_fading_in_direct");
+/// Mutant: under `DirectUnlessFadingIn`, an edge without a fade-in reads
+/// silence.
+const MUTANT_FRESH_UNFADED_SILENT: bool = cfg!(leyline_mutant = "fresh_unfaded_silent");
+/// Mutant: a certain growth shortfall is not refused.
+const MUTANT_GROWTH_SHORTFALL: bool = cfg!(leyline_mutant = "growth_shortfall_not_refused");
+/// Mutant: `BusyRetap::Refuse` refuses nothing.
+const MUTANT_BUSY_REFUSE_UNCHECKED: bool = cfg!(leyline_mutant = "busy_refuse_unchecked");
 
 // ===== keys =====
 
@@ -188,8 +238,7 @@ struct EdgeKey {
     dup: u32,
 }
 
-/// The key under which an event-edge slot continues across plans, by state
-/// slot, so that a replaced source or destination is a different connection.
+/// The key under which an event-edge slot continues across plans.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 struct EventKey {
     from_slot: u32,
@@ -224,8 +273,7 @@ struct SlotBook {
     inc: u32,
     refs: u32,
     live: bool,
-    /// Audio reported the ghost finished. Its state has been, or is being,
-    /// dropped by control.
+    /// Audio reported the ghost finished.
     done: bool,
 }
 
@@ -248,6 +296,10 @@ struct Pending {
     wait_line: u32,
     /// The most frames after adoption until it is finished.
     bound: u64,
+    /// The level delay the request carries (`AtSource` level fades).
+    level_delay: u32,
+    /// What a retap reads while the line lacks history.
+    fresh: FreshRead,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -258,6 +310,8 @@ struct EdgeBook {
     tap: u32,
     /// The connection's fade option.
     fade: bool,
+    /// The connection's resolved alignment in the latest plan.
+    aligned: bool,
     generation: u32,
     last: Last,
     pending: Option<Pending>,
@@ -271,6 +325,7 @@ impl EdgeBook {
         refs: 0,
         tap: 0,
         fade: true,
+        aligned: true,
         generation: 0,
         last: Last::Steady,
         pending: None,
@@ -295,12 +350,9 @@ enum RingPending {
 /// Whether an event-edge slot's ring is draining after its delay went to 0.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 enum DrainState {
-    /// Not draining.
     #[default]
     Idle,
-    /// Draining, from an adoption not yet confirmed.
     Waiting,
-    /// Every item in the ring is delivered by this engine frame.
     Until(u64),
 }
 
@@ -308,16 +360,18 @@ enum DrainState {
 #[derive(Copy, Clone, Debug, Default)]
 struct EventBook {
     refs: u32,
-    /// The tap last requested.
     tap: u32,
-    /// The slot holds a ring, or will once a pending attach applies.
     ring: bool,
-    /// The longest tap requested since the ring was attached.
     max_tap: u32,
-    /// The last ring request's generation.
     generation: u32,
     pending: Option<RingPending>,
     drain: DrainState,
+}
+
+/// The control thread's record of one group slot.
+#[derive(Copy, Clone, Debug, Default)]
+struct GroupBook {
+    refs: u32,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -331,9 +385,7 @@ struct PendingGrow {
 struct LineBook {
     live: bool,
     refs: u32,
-    /// The ring length known to be in the slot.
     len: u32,
-    /// The longest tap ever requested of an edge reading this line.
     max_tap: u32,
     generation: u32,
     pending: Option<PendingGrow>,
@@ -366,9 +418,7 @@ struct BaseNode {
     node: u32,
     ghost: bool,
     params: u16,
-    /// Event inputs.
     events_in: u16,
-    /// The lead: for a ghost, its last live lead.
     lead: u64,
 }
 
@@ -379,8 +429,6 @@ struct BaseEdge {
     from: SrcKey,
     to: SinkKey,
     channels: u16,
-    /// `None` for an edge split off by a retap while fading. It can only
-    /// fade out.
     key: Option<EdgeKey>,
 }
 
@@ -393,10 +441,10 @@ struct Base<N: Node> {
     edges: Vec<BaseEdge>,
     edge_by_key: HashMap<EdgeKey, u32>,
     line_by_key: HashMap<LineKey, u32>,
-    /// The slot of each event connection.
     event_by_key: HashMap<EventKey, u32>,
-    /// The event inputs control feeds.
     fed: HashSet<(NodeId, u16)>,
+    /// The slot of each group.
+    group_by_id: HashMap<GroupId, u32>,
 }
 
 // ===== what compiling hands to control =====
@@ -413,61 +461,6 @@ pub(crate) struct Target {
     pub(crate) lead: u64,
 }
 
-/// A fresh state to make with `make_state` and store before publishing.
-#[derive(Clone, Debug)]
-pub(crate) struct FreshState {
-    pub(crate) slot: u32,
-    #[allow(dead_code)] // kept for the record of what was installed
-    pub(crate) inc: u32,
-    /// The node's index in table 0 of the plan.
-    pub(crate) node: u32,
-    /// The initial parameter values, `param_count` long.
-    pub(crate) params: Vec<f64>,
-}
-
-/// A fresh edge slot to initialise before publishing.
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct FreshEdge {
-    pub(crate) slot: u32,
-    pub(crate) fade: Fade,
-    pub(crate) tap: u32,
-    /// A line slot whose growth must complete before the edge sounds, or
-    /// `NONE`. Until then the edge is silent and its fade does not advance.
-    pub(crate) wait_line: u32,
-}
-
-/// A fresh delay line to store before publishing. The ring is zeroed, and its
-/// length is a power of two.
-#[derive(Debug)]
-pub(crate) struct FreshLine {
-    pub(crate) slot: u32,
-    pub(crate) ring: Box<[f32]>,
-}
-
-/// A fresh event-edge slot to initialise before publishing, under R2.
-///
-/// Its request generation starts at 0, and its last delivery frame at 0.
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct FreshEventSlot {
-    pub(crate) slot: u32,
-    pub(crate) tap: u32,
-    /// The entries of a fresh ring for a delayed connection, a power of two,
-    /// or 0 for no ring.
-    pub(crate) ring_entries: u32,
-}
-
-/// The fresh slots control initialises before it publishes the plan.
-///
-/// No plan in flight refers to any of them, so control may write them
-/// without coordination. The mailbox's Release publishes the writes.
-#[derive(Debug, Default)]
-pub(crate) struct Init {
-    pub(crate) states: Vec<FreshState>,
-    pub(crate) edges: Vec<FreshEdge>,
-    pub(crate) lines: Vec<FreshLine>,
-    pub(crate) event_slots: Vec<FreshEventSlot>,
-}
-
 /// A request a plan carries that is not yet confirmed.
 #[derive(Copy, Clone, Debug)]
 struct PendingRef {
@@ -480,9 +473,7 @@ struct PendingRef {
 #[derive(Copy, Clone, Debug)]
 struct EventRef {
     slot: u32,
-    /// An attach request of this generation.
     attach: Option<u32>,
-    /// The slot drains from this plan on.
     drain: bool,
 }
 
@@ -518,6 +509,7 @@ struct Commit<N: Node> {
     events: Vec<(u32, EventBook)>,
     fresh_events: usize,
     event_bytes: u64,
+    fresh_groups: usize,
 }
 
 /// A compiled plan with everything needed to publish it. Hand it to
@@ -537,10 +529,6 @@ impl<N: Node> Build<N> {
 
     /// Makes the fresh states with [`Node::make_state`], in the order of the
     /// fresh-state list that [`Book::commit`] hands back in [`Init`].
-    ///
-    /// It reads only this build, so it changes nothing in the book or the
-    /// engine. If `make_state` panics, the states made so far and the build
-    /// are dropped while unwinding, on the calling (control) thread.
     pub(crate) fn make_states(&self, env: &Env) -> Vec<N::State> {
         let table = &self.plan.tables[0];
         self.init
@@ -568,14 +556,19 @@ struct CNode {
     slot: u32,
     inc: u32,
     fresh: bool,
+    /// Fresh, and its identity is live in the base: an incompatible
+    /// replacement.
+    replacing: bool,
     fade_on_insert: bool,
+    fade_on_replace: bool,
+    /// `NodeOptions::align_inputs`. Unused for ghosts.
+    align_inputs: bool,
     ins: Vec<u16>,
     outs: Vec<u16>,
     latency: u32,
     params: u16,
     event_inputs: u16,
     event_outputs: u16,
-    /// The lead: computed for the description's nodes, carried for ghosts.
     lead: u64,
     level: u32,
     alive: bool,
@@ -591,7 +584,10 @@ impl CNode {
             slot: NONE,
             inc: 0,
             fresh: true,
+            replacing: false,
             fade_on_insert: node.fade_on_insert(),
+            fade_on_replace: node.fade_on_replace(),
+            align_inputs: true,
             ins: ports.inputs.to_vec(),
             outs: ports.outputs.to_vec(),
             latency: node.latency(),
@@ -606,6 +602,15 @@ impl CNode {
 
     fn is_ghost(&self) -> bool {
         matches!(self.kind, CKind::Ghost(_))
+    }
+
+    /// Whether this node wants its new connections faded in.
+    fn wants_fade_in(&self) -> bool {
+        if self.replacing && !MUTANT_REPLACE_USES_INSERT {
+            self.fade_on_replace
+        } else {
+            self.fade_on_insert
+        }
     }
 
     /// Checks the caps on ports, channels, parameters and event ports.
@@ -678,13 +683,19 @@ struct CEdge {
     act: Act,
     /// Not from the description: fading out, or feeding a ghost.
     ghostish: bool,
-    /// Summation order: the connection's index, or the number of connections
-    /// plus the base edge's index.
+    /// Summation order.
     order: u32,
     alive: bool,
     fade_opt: bool,
+    /// Resolved alignment.
+    aligned: bool,
     direct_ok: bool,
     wait_line: u32,
+    /// What it reads while its line lacks history, for a fresh edge or a
+    /// retap.
+    fresh: FreshRead,
+    /// The level delay of a fresh fade-in or a level request.
+    level_delay: u32,
     /// The book entry after this plan.
     book: EdgeBook,
 }
@@ -712,8 +723,11 @@ impl CEdge {
             order,
             alive: true,
             fade_opt,
+            aligned: true,
             direct_ok: false,
             wait_line: NONE,
+            fresh: FreshRead::Silence,
+            level_delay: 0,
             book: EdgeBook::EMPTY,
         }
     }
@@ -737,13 +751,9 @@ struct PEvent {
     slot: u32,
     tap: u32,
     fresh: bool,
-    /// It delivers through a ring: delayed, draining, or detaching.
     through_ring: bool,
-    /// The ring request this plan carries.
     req: Option<(u32, RingKind)>,
-    /// The slot drains from this plan on, from an adoption not yet confirmed.
     drain: bool,
-    /// The book entry after this plan.
     book: EventBook,
 }
 
@@ -752,12 +762,21 @@ struct PEvent {
 struct PlanLine {
     key: LineKey,
     slot: u32,
-    /// The ring length of a fresh line.
     len: u32,
     fresh: bool,
-    /// A growth to carry: new, or repeated until confirmed.
     grow: Option<PendingGrow>,
     book: LineBook,
+}
+
+/// A retap this plan requests, for `BusyRetap::Refuse`.
+#[derive(Copy, Clone, Debug)]
+struct RetapCheck {
+    /// The edge's destination.
+    to: Endpoint,
+    /// The slot had an unconfirmed request.
+    pending: bool,
+    /// Its confirmed requests end by this frame.
+    busy_until: u64,
 }
 
 /// The result of [`Book::prepare`]: every check passed, and every decision
@@ -797,14 +816,25 @@ pub(crate) struct Prepared {
     ghosts: u32,
     ghost_edges: u32,
     events: Vec<PEvent>,
-    /// Every feed of every event input, in description order: the
-    /// destination node, its port, and the event connection or `NONE` for a
-    /// control feed.
     ev_feeds: Vec<(u32, u16, u32)>,
     fresh_events: usize,
     event_ring_bytes: u64,
     ring_entries: u32,
     max_lead: u64,
+    groups: Groups,
+    units: Option<Units>,
+    /// Each group's segment in `order`, by description group index.
+    segments: Vec<(u32, u32)>,
+    /// Liveness over run positions, and no level boundaries in the plan.
+    use_positions: bool,
+    /// Each description group's slot.
+    group_slots: Vec<u32>,
+    /// Fresh group slots, with their identities.
+    fresh_groups: Vec<(u32, GroupId)>,
+    /// Prefill entries: plan line index, source, largest reader tap.
+    prefill: Vec<(usize, PrefillSource, u32)>,
+    retaps: Vec<RetapCheck>,
+    unaligned: u32,
 }
 
 // ===== small helpers =====
@@ -860,12 +890,74 @@ fn touches_fresh(nodes: &[CNode], from: CFrom, to: CTo) -> bool {
     ends(from, to).iter().flatten().any(|&n| nodes[n].fresh)
 }
 
-/// Whether every fresh end of the edge wants its new connections faded in.
+/// Whether every fresh end of the edge wants its new connections faded in:
+/// by `fade_on_replace` for a replacement, by `fade_on_insert` otherwise.
 fn insert_fade(nodes: &[CNode], from: CFrom, to: CTo) -> bool {
     ends(from, to)
         .iter()
         .flatten()
-        .all(|&n| !nodes[n].fresh || nodes[n].fade_on_insert)
+        .all(|&n| !nodes[n].fresh || nodes[n].wants_fade_in())
+}
+
+/// The state slot of an edge's destination node, or `NONE`.
+fn dest_slot(nodes: &[CNode], to: CTo) -> u32 {
+    match to {
+        CTo::Node { n, .. } => nodes[n as usize].slot,
+        CTo::App { .. } => NONE,
+    }
+}
+
+/// The destination of an edge, for error reports.
+fn sink_endpoint(nodes: &[CNode], to: CTo) -> Endpoint {
+    match to {
+        CTo::Node { n, port } => Endpoint::NodeInput(PortRef::new(nodes[n as usize].id, port)),
+        CTo::App { channel } => Endpoint::GraphOutput { channel },
+    }
+}
+
+/// The ports of a node-to-node edge, for `cut_edges`.
+fn port_pair(nodes: &[CNode], from: CFrom, to: CTo) -> Option<(PortRef, PortRef)> {
+    match (from, to) {
+        (CFrom::Node { n: u, port: pu }, CTo::Node { n: v, port: pv }) => Some((
+            PortRef::new(nodes[u as usize].id, pu),
+            PortRef::new(nodes[v as usize].id, pv),
+        )),
+        _ => None,
+    }
+}
+
+/// `(aligned, by_node)` for a connection with option `align` into a node
+/// whose `align_inputs` is `dest`, or into an application output (`None`).
+fn resolve_align(align: Align, dest: Option<bool>) -> (bool, bool) {
+    match align {
+        Align::Aligned => (true, false),
+        Align::Unaligned => (false, false),
+        Align::Inherit => match dest {
+            Some(false) => (false, true),
+            _ => (true, false),
+        },
+    }
+}
+
+/// What an edge with a tap above 0 reads before its line holds the tap, per
+/// edge and per plan. `fades_in`: it has a level fade-in at this plan.
+fn fresh_read(mode: FreshLine, fades_in: bool) -> FreshRead {
+    if MUTANT_FRESH_LINE_IGNORED {
+        return FreshRead::Silence;
+    }
+    match mode {
+        FreshLine::Silence | FreshLine::Prefill => FreshRead::Silence,
+        FreshLine::DirectUntilFilled => FreshRead::Fill,
+        FreshLine::DirectUnlessFadingIn => {
+            if fades_in && !MUTANT_FRESH_FADING_IN_DIRECT {
+                FreshRead::Silence
+            } else if !fades_in && MUTANT_FRESH_UNFADED_SILENT {
+                FreshRead::Silence
+            } else {
+                FreshRead::Fill
+            }
+        }
+    }
 }
 
 fn resolve_src(key: SrcKey, slot_cn: &HashMap<u32, u32>) -> Option<CFrom> {
@@ -896,8 +988,7 @@ fn ports_match(nodes: &[CNode], from: CFrom, to: CTo, channels: u16) -> bool {
     from_ok && to_ok
 }
 
-/// The ring length for `hist` frames of history: a power of two that holds
-/// the history plus one block.
+/// The ring length for `hist` frames of history.
 fn ring_len(hist: u32, max_block: u32) -> u32 {
     let len = (u64::from(hist) + u64::from(max_block)).next_power_of_two();
     u32::try_from(len).unwrap_or(u32::MAX)
@@ -912,17 +1003,7 @@ fn zeros(len: u32) -> Box<[f32]> {
     vec![0.0_f32; len as usize].into_boxed_slice()
 }
 
-/// What a plan does with a continuing event connection whose slot's book
-/// entry is `old`, at tap `tap` and engine frame `now`.
-///
-/// Returns the slot's book entry after this plan, and the ring request the
-/// plan carries, if any:
-/// - an attach not yet confirmed is repeated;
-/// - a delay above 0 without a ring gets an attach under the next
-///   generation;
-/// - a delay of 0 with a ring drains, and gets a detach under the next
-///   generation once the drain is known to be finished;
-/// - a detach not yet confirmed is repeated.
+/// What a plan does with a continuing event connection. See version 0.2.
 fn step_event(old: EventBook, tap: u32, now: u64) -> (EventBook, Option<(u32, RingKind)>) {
     let mut b = old;
     b.tap = tap;
@@ -967,9 +1048,6 @@ fn step_event(old: EventBook, tap: u32, now: u64) -> (EventBook, Option<(u32, Ri
 
 /// Kills every ghost that cannot be heard, and every edge that touches a dead
 /// ghost.
-///
-/// A ghost is heard if it has a live edge to a node of the description or to
-/// an application output, or a live edge to a ghost that is heard.
 fn prune(nodes: &mut [CNode], edges: &mut [CEdge], n_new: usize) {
     let total = nodes.len();
     if total == n_new {
@@ -1026,9 +1104,8 @@ fn prune(nodes: &mut [CNode], edges: &mut [CEdge], n_new: usize) {
     }
 }
 
-/// Cuts every ghost edge that lies inside a strongly connected component of
-/// the combined graph, whose edges are the live audio edges plus `extra`
-/// (the event connections). Returns the cuts as (output port, input port).
+/// Cuts every ghost edge inside a strongly connected component of the
+/// combined graph.
 fn cut_cycles(
     nodes: &[CNode],
     edges: &mut [CEdge],
@@ -1057,6 +1134,49 @@ fn cut_cycles(
     cut
 }
 
+/// The live node-to-node edges of the combined graph for `groups.rs`: the
+/// audio edges, each mapped back to its index in `edges`, then the event
+/// connections.
+fn combined_edges(edges: &[CEdge], ev_pairs: &[(u32, u32)]) -> (Vec<GEdge>, Vec<usize>) {
+    let mut g = Vec::with_capacity(edges.len() + ev_pairs.len());
+    let mut map = Vec::with_capacity(edges.len());
+    for (i, e) in edges.iter().enumerate() {
+        if !e.alive {
+            continue;
+        }
+        if let Some((from, to)) = e.node_pair() {
+            g.push(GEdge {
+                from,
+                to,
+                ghostish: e.ghostish,
+            });
+            map.push(i);
+        }
+    }
+    g.extend(ev_pairs.iter().map(|&(from, to)| GEdge {
+        from,
+        to,
+        ghostish: false,
+    }));
+    (g, map)
+}
+
+/// Ghost edges from a ghost absorbed into a group to a node outside that
+/// group. While the group is suspended the ghost is released, so nothing
+/// would write what such an edge reads.
+fn absorbed_out_cuts(units: &Units, edges: &[GEdge], n_new: usize) -> Vec<usize> {
+    edges
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            let f = e.from as usize;
+            let g = units.group_of(f);
+            e.ghostish && f >= n_new && g != NONE && units.group_of(e.to as usize) != g
+        })
+        .map(|(k, _)| k)
+        .collect()
+}
+
 /// The tables `build` reads while wiring edges.
 struct Wiring<'a> {
     port_base: &'a [u32],
@@ -1068,10 +1188,6 @@ struct Wiring<'a> {
 }
 
 impl Wiring<'_> {
-    /// The start in `bufs` of the source's buffers.
-    ///
-    /// For a node, these are its output port's list, already pushed. For the
-    /// application inputs, a fresh list of feed buffers is pushed.
     fn src_bufs(&self, e: &CEdge, out_start: &[u32], bufs: &mut Vec<u32>) -> u32 {
         match e.from {
             CFrom::Node { n, port } => {
@@ -1087,7 +1203,6 @@ impl Wiring<'_> {
         }
     }
 
-    /// The start in `line_refs` of the source's lines, or `NONE`.
     fn src_lines(&self, e: &CEdge) -> u32 {
         match e.from {
             CFrom::Node { n, port } => {
@@ -1137,6 +1252,8 @@ pub(crate) struct Book<N: Node> {
     events: Vec<EventBook>,
     free_events: Vec<u32>,
     event_delay_bytes: u64,
+    groups: Vec<GroupBook>,
+    free_groups: Vec<u32>,
     base: Option<Base<N>>,
     next_id: u64,
 }
@@ -1149,12 +1266,14 @@ impl<N: Node> Book<N> {
             .as_ref()
             .map_or_else(Vec::new, |b| b.nodes.iter().map(|n| n.slot).collect())
     }
+
     /// An empty book, with every slot free, sized from `config`.
     pub(crate) fn new(config: &Config) -> Self {
         let slots = config.slot_capacity();
         let edges = config.edge_capacity();
         let lines = config.line_capacity();
         let events = config.event_slot_capacity();
+        let groups = config.group_capacity();
         Book {
             cfg: config.clone(),
             slots: vec![SlotBook::default(); slots],
@@ -1167,6 +1286,8 @@ impl<N: Node> Book<N> {
             events: vec![EventBook::default(); events],
             free_events: (0..events as u32).rev().collect(),
             event_delay_bytes: 0,
+            groups: vec![GroupBook::default(); groups],
+            free_groups: (0..groups as u32).rev().collect(),
             base: None,
             next_id: 1,
         }
@@ -1186,6 +1307,12 @@ impl<N: Node> Book<N> {
         })
     }
 
+    /// The slot of group `id` in the latest published plan, for
+    /// `Control::group_stats`.
+    pub(crate) fn group_slot(&self, id: GroupId) -> Option<u32> {
+        self.base.as_ref()?.group_by_id.get(&id).copied()
+    }
+
     /// Whether control feeds event input `port` of node `id` in the latest
     /// published plan.
     pub(crate) fn fed_by_sends(&self, id: NodeId, port: u16) -> bool {
@@ -1199,14 +1326,12 @@ impl<N: Node> Book<N> {
         self.base.as_ref().map(|b| b.id)
     }
 
-    /// Bytes of delay ring that exist anywhere: in slots, in plans in flight
-    /// and in the return ring.
+    /// Bytes of delay ring that exist anywhere.
     pub(crate) fn delay_bytes(&self) -> u64 {
         self.delay_bytes
     }
 
-    /// Bytes of event delay rings that exist anywhere: in slots, in plans in
-    /// flight and in the return ring.
+    /// Bytes of event delay rings that exist anywhere.
     pub(crate) fn event_delay_bytes(&self) -> u64 {
         self.event_delay_bytes
     }
@@ -1242,6 +1367,7 @@ impl<N: Node> Book<N> {
                 cap: cfg.max_event_connections,
             });
         }
+        let desc_order = cfg.run_order == RunOrder::Description;
 
         // 1. Nodes.
         let mut index: HashMap<NodeId, u32> = HashMap::with_capacity(n);
@@ -1250,15 +1376,18 @@ impl<N: Node> Book<N> {
             if index.insert(entry.id, i as u32).is_some() {
                 return Err(CompileError::DuplicateNode(entry.id));
             }
-            let x = CNode::describe(&entry.node, entry.id, CKind::New(i as u32));
+            let mut x = CNode::describe(&entry.node, entry.id, CKind::New(i as u32));
+            x.align_inputs = entry.options.align_inputs;
             x.check(cfg)?;
             nodes.push(x);
         }
 
-        // 2. Connections.
+        // 2. Connections, with their alignment resolved.
         let mut conn_ch: Vec<u16> = Vec::with_capacity(m);
+        let mut conn_aligned: Vec<bool> = Vec::with_capacity(m);
         let mut lat_edges: Vec<LatEdge> = Vec::with_capacity(m + ne);
         let mut node_pairs: Vec<(u32, u32)> = Vec::with_capacity(m + ne);
+        let mut order_checks: Vec<(u32, u32, Endpoint, Endpoint)> = Vec::new();
         for c in &desc.conns {
             let from = match c.from {
                 Source::Node(p) => {
@@ -1320,16 +1449,22 @@ impl<N: Node> Book<N> {
             };
             if let (Some((u, _)), Some((v, _))) = (from, to) {
                 node_pairs.push((u, v));
+                order_checks.push((u, v, c.from.endpoint(), c.to.endpoint()));
             }
+            let dest = to.map(|t| nodes[t.0 as usize].align_inputs);
+            let (aligned, by_node) = resolve_align(c.opts.align, dest);
             conn_ch.push(channels);
+            conn_aligned.push(aligned);
             lat_edges.push(LatEdge {
                 from: from.map(|f| f.0),
                 to: to.map(|t| t.0),
+                aligned,
+                by_node,
+                event: false,
             });
         }
 
         // 2b. Event connections and control feeds, in description order.
-        // Each event connection is a timing edge after the audio ones.
         let mut ev_conns: Vec<(u32, u16, u32, u16)> = Vec::new();
         let mut ev_feeds: Vec<(u32, u16, u32)> = Vec::with_capacity(ne);
         let mut fed: HashSet<(u32, u16)> = HashSet::new();
@@ -1354,9 +1489,14 @@ impl<N: Node> Book<N> {
                     if !MUTANT_EVENT_CYCLE_UNCHECKED {
                         node_pairs.push((u, v));
                     }
+                    let (aligned, by_node) =
+                        resolve_align(c.align, Some(nodes[v as usize].align_inputs));
                     lat_edges.push(LatEdge {
                         from: Some(u),
                         to: Some(v),
+                        aligned,
+                        by_node,
+                        event: true,
                     });
                 }
                 EventSource::Sends => {
@@ -1374,6 +1514,15 @@ impl<N: Node> Book<N> {
             }
         }
         let ev_pairs: Vec<(u32, u32)> = ev_conns.iter().map(|&(u, _, v, _)| (u, v)).collect();
+        for &(u, p, v, q) in &ev_conns {
+            order_checks.push((
+                u,
+                v,
+                Endpoint::EventOutput(PortRef::new(nodes[u as usize].id, p)),
+                Endpoint::EventInput(PortRef::new(nodes[v as usize].id, q)),
+            ));
+        }
+        let unaligned = lat_edges.iter().filter(|e| !e.aligned).count() as u32;
 
         // 3. Initial parameters.
         for p in &desc.params {
@@ -1386,7 +1535,17 @@ impl<N: Node> Book<N> {
             }
         }
 
-        // 4. Order and cycles, over audio and event connections.
+        // 3b. Groups.
+        let grp = groups::check_groups(
+            &desc.groups,
+            &index,
+            n,
+            cfg.max_groups,
+            cfg.max_group_members,
+        )?;
+
+        // 4. Order and cycles, over audio and event connections; convexity;
+        // description order.
         let graph = Csr::from_edges(n, &node_pairs);
         let new_order = match topo::kahn(&graph) {
             Ok(o) => o,
@@ -1397,8 +1556,14 @@ impl<N: Node> Book<N> {
                 ));
             }
         };
+        let ids: Vec<NodeId> = nodes.iter().map(|x| x.id).collect();
+        groups::check_convex(&graph, &grp, &ids)?;
+        if desc_order {
+            groups::check_order(&order_checks)?;
+            groups::check_contiguous(&grp)?;
+        }
 
-        // 5. Delay compensation.
+        // 5. Delay compensation and leads.
         let lat: Vec<u32> = nodes.iter().map(|x| x.latency).collect();
         let limits = Limits {
             max_delay: cfg.max_delay_frames,
@@ -1425,20 +1590,11 @@ impl<N: Node> Book<N> {
                     fixed: cfg.fixed_latency.unwrap_or(0),
                 },
             })?;
-
-        // 5b. Leads: `L - t(v)` for a node that reaches an application output
-        // through audio or event connections, and 0 for any other.
-        let mut seeds = vec![false; n];
-        for e in &lat_edges[..m] {
-            if let (Some(u), None) = (e.from, e.to) {
-                seeds[u as usize] = true;
-            }
-        }
-        let reach = topo::reaching(&graph, &seeds);
+        let leads = latency::leads(&lat, &new_order, &lat_edges, &timing);
         let mut max_lead = 0_u64;
-        for (i, x) in nodes.iter_mut().enumerate() {
-            x.lead = time::lead(timing.total, timing.arrival[i], reach[i]);
-            max_lead = max_lead.max(x.lead);
+        for (x, &l) in nodes.iter_mut().zip(&leads) {
+            x.lead = l;
+            max_lead = max_lead.max(l);
         }
 
         // 6. Matching against the base.
@@ -1454,13 +1610,15 @@ impl<N: Node> Book<N> {
                 };
                 let bn = &b.nodes[bi as usize];
                 let old = &b.tables[bn.table as usize][bn.node as usize];
+                let x = &mut nodes[i];
                 if entry.node.compatible_with(old) {
-                    let x = &mut nodes[i];
                     x.slot = bn.slot;
                     x.inc = bn.inc;
                     x.fresh = false;
                     kept_base[bi as usize] = true;
                     kept += 1;
+                } else {
+                    x.replacing = true;
                 }
             }
         }
@@ -1487,7 +1645,9 @@ impl<N: Node> Book<N> {
         }
 
         // 7. The description's connections.
-        let fade_on = cfg.fade_frames > 0;
+        let first_plan = base.is_none_or(|b| b.edges.is_empty());
+        let fade_on =
+            cfg.fade_frames > 0 && (cfg.fade_first_plan || MUTANT_FIRST_PLAN_FADES || !first_plan);
         let mut edges: Vec<CEdge> = Vec::with_capacity(m + base_edges);
         let mut continued = vec![false; base_edges];
         let mut dups: DupMap = HashMap::with_capacity(m);
@@ -1507,7 +1667,8 @@ impl<N: Node> Book<N> {
                 Sink::App(channel) => CTo::App { channel },
             };
             let channels = conn_ch[i];
-            let tap = timing.taps[i];
+            let mut tap = timing.taps[i];
+            let aligned = conn_aligned[i];
             let wants_fade = fade_on && c.opts.fade && insert_fade(&nodes, from, to);
             let mut edge = CEdge::new(
                 from,
@@ -1518,9 +1679,9 @@ impl<N: Node> Book<N> {
                 c.opts.fade,
                 Act::Fresh { fade: wants_fade },
             );
+            edge.aligned = aligned;
             edge.direct_ok = !wants_fade && tap == 0;
             if touches_fresh(&nodes, from, to) {
-                // Keyed after slots are allocated.
                 edges.push(edge);
                 continue;
             }
@@ -1537,6 +1698,11 @@ impl<N: Node> Book<N> {
             };
             continued[bei as usize] = true;
             let e = self.edges[slot as usize];
+            if MUTANT_ALIGN_SWITCH_KEEPS_TAP && e.aligned != aligned {
+                tap = e.tap;
+                edge.tap = tap;
+                edge.old_tap = tap;
+            }
             let settled = e.settled(now);
             let split = if e.last == Last::Out {
                 tap != e.tap
@@ -1554,6 +1720,7 @@ impl<N: Node> Book<N> {
                         CEdge::new(from, to, channels, e.tap, m as u32 + bei, e.fade, act);
                     old.slot = slot;
                     old.ghostish = true;
+                    old.aligned = e.aligned;
                     edges.push(old);
                 }
                 edges.push(edge);
@@ -1603,15 +1770,60 @@ impl<N: Node> Book<N> {
                 g.slot = be.slot;
                 g.key = be.key;
                 g.ghostish = true;
+                g.aligned = e.aligned;
                 edges.push(g);
             }
         }
 
         // 9. Audibility, cuts, audibility again.
         prune(&mut nodes, &mut edges, n);
-        let cut = cut_cycles(&nodes, &mut edges, &ev_pairs);
+        let mut cut = cut_cycles(&nodes, &mut edges, &ev_pairs);
         if !cut.is_empty() {
             prune(&mut nodes, &mut edges, n);
+        }
+
+        // 9b. Group and description-order cuts, until nothing is cut.
+        let mut units: Option<Units> = None;
+        let mut desc_ord: Option<Vec<u32>> = None;
+        if !grp.is_empty() || desc_order {
+            loop {
+                let alive: Vec<bool> = nodes.iter().map(|x| x.alive).collect();
+                let (gedges, map) = combined_edges(&edges, &ev_pairs);
+                let comb = Combined {
+                    n_new: n,
+                    alive: &alive,
+                    groups: &grp,
+                    edges: &gedges,
+                };
+                let mut cuts = comb.group_cuts();
+                let mut report = true;
+                if cuts.is_empty() {
+                    let u = comb.units();
+                    cuts = absorbed_out_cuts(&u, &gedges, n);
+                    if cuts.is_empty() && desc_order {
+                        let (order, dcuts) = comb.description_order(&u);
+                        if dcuts.is_empty() {
+                            desc_ord = Some(order);
+                        } else {
+                            cuts = dcuts;
+                            report = !MUTANT_DESCRIPTION_CUT_UNREPORTED;
+                        }
+                    }
+                    if cuts.is_empty() {
+                        units = Some(u);
+                        break;
+                    }
+                }
+                for k in cuts {
+                    let e = &mut edges[map[k]];
+                    debug_assert!(e.ghostish, "only ghost edges are cut");
+                    e.alive = false;
+                    if report && let Some(pair) = port_pair(&nodes, e.from, e.to) {
+                        cut.push(pair);
+                    }
+                }
+                prune(&mut nodes, &mut edges, n);
+            }
         }
 
         // 10. Fading capacity and free slots.
@@ -1631,6 +1843,23 @@ impl<N: Node> Book<N> {
             });
         }
 
+        // 10b. Group slots, continuing under their identity.
+        let mut group_slots: Vec<u32> = Vec::with_capacity(grp.list.len());
+        let mut fresh_groups: Vec<(u32, GroupId)> = Vec::new();
+        for g in &grp.list {
+            match base.and_then(|b| b.group_by_id.get(&g.id)) {
+                Some(&s) => group_slots.push(s),
+                None => {
+                    if fresh_groups.len() >= self.free_groups.len() {
+                        return Err(CompileError::GroupSlotsBusy);
+                    }
+                    let s = self.free_groups[self.free_groups.len() - 1 - fresh_groups.len()];
+                    fresh_groups.push((s, g.id));
+                    group_slots.push(s);
+                }
+            }
+        }
+
         // 11. Slots for fresh nodes and edges, then the remaining keys.
         let mut fresh_slots: Vec<(u32, u32)> = Vec::with_capacity(fresh_nodes);
         for x in nodes[..n].iter_mut().filter(|x| x.fresh) {
@@ -1647,7 +1876,7 @@ impl<N: Node> Book<N> {
             e.key = Some(edge_key(&nodes, e.from, e.to, e.channels, &mut dups));
         }
 
-        // 12. Levels of the combined graph, event connections included.
+        // 12. Levels of the combined graph, then the run order.
         let total = nodes.len();
         let mut pairs: Vec<(u32, u32)> = edges
             .iter()
@@ -1666,7 +1895,33 @@ impl<N: Node> Book<N> {
             .filter(|&i| nodes[i as usize].alive)
             .collect();
         order.sort_by_key(|&i| (nodes[i as usize].level, i));
-        let levels = order.last().map_or(0, |&i| nodes[i as usize].level + 1);
+        let use_positions = !grp.is_empty() || desc_order;
+        let mut segments: Vec<(u32, u32)> = Vec::new();
+        if let Some(u) = units.as_ref() {
+            let alive: Vec<bool> = nodes.iter().map(|x| x.alive).collect();
+            let (gedges, _) = combined_edges(&edges, &ev_pairs);
+            let comb = Combined {
+                n_new: n,
+                alive: &alive,
+                groups: &grp,
+                edges: &gedges,
+            };
+            if desc_order && !MUTANT_DESCRIPTION_ORDER_IGNORED {
+                order = desc_ord
+                    .take()
+                    .expect("leyline: internal error: no description order");
+            } else if !grp.is_empty() {
+                order = comb.level_order(&lv, u);
+            }
+            if !grp.is_empty() {
+                segments = comb.segments(&order, u);
+            }
+        }
+        let levels = order
+            .iter()
+            .map(|&i| nodes[i as usize].level + 1)
+            .max()
+            .unwrap_or(0);
 
         // Ports, numbered globally, and edges grouped by port in summation
         // order.
@@ -1707,7 +1962,9 @@ impl<N: Node> Book<N> {
         let by_out = Csr::from_edges(out_ports, &out_pairs);
         let by_in = Csr::from_edges(in_ports, &in_pairs);
 
-        // 13. Delay lines.
+        // 13. Delay lines, and the prefill candidates.
+        let prefill_on = cfg.fresh_line == FreshLine::Prefill && !MUTANT_FRESH_LINE_IGNORED;
+        let mut prefill: Vec<(usize, PrefillSource, u32)> = Vec::new();
         let empty: HashMap<LineKey, u32> = HashMap::new();
         let line_by_key = base.map_or(&empty, |b| &b.line_by_key);
         let mut plan_lines: Vec<PlanLine> = Vec::new();
@@ -1747,12 +2004,32 @@ impl<N: Node> Book<N> {
                 {
                     continue;
                 }
-                port_group[gp] = Some((plan_lines.len() as u32, u32::from(channels)));
+                let reader_tap = readers
+                    .iter()
+                    .map(|&ei| edges[ei as usize].tap)
+                    .max()
+                    .unwrap_or(0);
+                let first = plan_lines.len();
+                port_group[gp] = Some((first as u32, u32::from(channels)));
                 port_wait[gp] = self.size_group(&keys, &existing, reader_hist, &mut plan_lines);
+                if prefill_on && !x.fresh {
+                    for (k, l) in plan_lines[first..].iter().enumerate() {
+                        if l.fresh {
+                            let source = PrefillSource::Node {
+                                slot: x.slot,
+                                inc: x.inc,
+                                port,
+                                channel: l.key.channel,
+                            };
+                            prefill.push((first + k, source, reader_tap));
+                        }
+                    }
+                }
             }
         }
         let ic = usize::from(cfg.input_channels);
         let mut app_lined = vec![false; ic];
+        let mut app_tap = vec![0_u32; ic];
         let mut app_hist = 0_u32;
         for &ei in &app_edges {
             let e = &edges[ei as usize];
@@ -1766,6 +2043,9 @@ impl<N: Node> Book<N> {
                     channel: ch as u16,
                 })
             });
+            for t in &mut app_tap[range.clone()] {
+                *t = (*t).max(e.tap);
+            }
             let h = e.tap.max(e.old_tap);
             if cfg.history_frames > 0 || h > 0 || has_existing {
                 app_lined[range].fill(true);
@@ -1790,6 +2070,16 @@ impl<N: Node> Book<N> {
                 .collect();
             app_first = plan_lines.len() as u32;
             app_wait = self.size_group(&app_keys, &existing, app_hist, &mut plan_lines);
+            if prefill_on {
+                let first = app_first as usize;
+                for (k, l) in plan_lines[first..].iter().enumerate() {
+                    if l.fresh {
+                        let channel = l.key.channel;
+                        let source = PrefillSource::App { channel };
+                        prefill.push((first + k, source, app_tap[usize::from(channel)]));
+                    }
+                }
+            }
         }
 
         let fresh_lines = plan_lines.iter().filter(|l| l.fresh).count();
@@ -1926,9 +2216,18 @@ impl<N: Node> Book<N> {
             .max()
             .unwrap_or(0);
 
-        // 14. Waits and book entries for every edge.
+        // 14. Waits, bounds, fresh reads and book entries for every edge.
         let block = u64::from(cfg.max_block);
         let fade = u64::from(cfg.fade_frames);
+        let at_source = cfg.fade_placement == FadePlacement::AtSource;
+        let src_extra = |tap: u32| -> u64 {
+            if at_source && !MUTANT_SOURCE_BOUND_SHORT {
+                u64::from(tap)
+            } else {
+                0
+            }
+        };
+        let mut retaps: Vec<RetapCheck> = Vec::new();
         for e in edges.iter_mut().filter(|e| e.alive) {
             let needs_wait =
                 e.tap > 0 && matches!(e.act, Act::Fresh { .. } | Act::Start(StartKind::Retap));
@@ -1948,14 +2247,28 @@ impl<N: Node> Book<N> {
             } else {
                 u64::from(blocks) * block
             };
+            e.fresh = FreshRead::Silence;
+            e.level_delay = 0;
             e.book = match e.act {
                 Act::Fresh { fade: f } => {
-                    let bound = (if f { fade } else { 0 }) + wait_frames;
+                    if e.tap > 0 {
+                        e.fresh = fresh_read(cfg.fresh_line, f);
+                    }
+                    if f && at_source {
+                        e.level_delay = e.tap;
+                    }
+                    let f_in = if f { fade + src_extra(e.tap) } else { 0 };
+                    let bound = if e.fresh == FreshRead::Fill {
+                        f_in.max(wait_frames + u64::from(e.tap) + fade)
+                    } else {
+                        f_in + wait_frames
+                    };
                     EdgeBook {
                         live: true,
                         refs: 0,
                         tap: e.tap,
                         fade: e.fade_opt,
+                        aligned: e.aligned,
                         generation: 0,
                         last: if f { Last::In } else { Last::Steady },
                         pending: (bound > 0 || wait != NONE).then_some(Pending {
@@ -1964,6 +2277,8 @@ impl<N: Node> Book<N> {
                             tap: e.tap,
                             wait_line: wait,
                             bound,
+                            level_delay: e.level_delay,
+                            fresh: e.fresh,
                         }),
                         busy_until: 0,
                     }
@@ -1972,13 +2287,33 @@ impl<N: Node> Book<N> {
                     let old = self.edges[e.slot as usize];
                     let generation = old.generation.wrapping_add(1);
                     let (last, tap, bound) = match kind {
-                        StartKind::In => (Last::In, old.tap, fade),
-                        StartKind::Out => (Last::Out, old.tap, fade),
-                        StartKind::Retap => (Last::Retap, e.tap, 3 * fade + wait_frames),
+                        StartKind::In => (Last::In, old.tap, fade + src_extra(old.tap)),
+                        StartKind::Out => (Last::Out, old.tap, fade + src_extra(old.tap)),
+                        StartKind::Retap => {
+                            if e.tap > 0 {
+                                e.fresh = fresh_read(cfg.fresh_line, false);
+                            }
+                            let fill = if e.fresh == FreshRead::Fill {
+                                u64::from(e.tap)
+                            } else {
+                                0
+                            };
+                            retaps.push(RetapCheck {
+                                to: sink_endpoint(&nodes, e.to),
+                                pending: old.pending.is_some(),
+                                busy_until: old.busy_until,
+                            });
+                            let b = 3 * fade + wait_frames + src_extra(old.tap) + fill;
+                            (Last::Retap, e.tap, b)
+                        }
                     };
+                    if at_source && matches!(kind, StartKind::In | StartKind::Out) {
+                        e.level_delay = tap;
+                    }
                     EdgeBook {
                         tap,
                         fade: e.fade_opt,
+                        aligned: e.aligned,
                         generation,
                         last,
                         pending: Some(Pending {
@@ -1987,12 +2322,15 @@ impl<N: Node> Book<N> {
                             tap,
                             wait_line: wait,
                             bound,
+                            level_delay: e.level_delay,
+                            fresh: e.fresh,
                         }),
                         ..old
                     }
                 }
                 Act::Keep => EdgeBook {
                     fade: e.fade_opt,
+                    aligned: e.aligned,
                     ..self.edges[e.slot as usize]
                 },
             };
@@ -2010,7 +2348,20 @@ impl<N: Node> Book<N> {
             };
         }
 
-        // 16. Buffers by liveness. Feeds are level 0, node level l is l + 1.
+        // 16. Buffers by liveness. Feeds are tick 0. A node is at its level
+        // plus one, or at its run position plus one.
+        let pos = if use_positions {
+            buffers::positions(&order, total)
+        } else {
+            Vec::new()
+        };
+        let tick = |cn: usize| -> u32 {
+            if use_positions {
+                pos[cn]
+            } else {
+                nodes[cn].level + 1
+            }
+        };
         let mut intervals: Vec<Interval> = Vec::new();
         let mut feed_iv = vec![NONE; ic];
         {
@@ -2021,7 +2372,7 @@ impl<N: Node> Book<N> {
                     continue;
                 };
                 let end = match e.to {
-                    CTo::Node { n, .. } => nodes[n as usize].level + 1,
+                    CTo::Node { n, .. } => tick(n as usize),
                     CTo::App { .. } => 0,
                 };
                 let c = usize::from(channel);
@@ -2040,14 +2391,14 @@ impl<N: Node> Book<N> {
         let mut scratch_iv = vec![NONE; in_ports];
         for &cn in &order {
             let x = &nodes[cn as usize];
-            let lv = x.level + 1;
+            let lv = tick(cn as usize);
             for (p, &ch) in x.outs.iter().enumerate() {
                 let gp = port_base[cn as usize] as usize + p;
                 let end = by_out
                     .succ(gp)
                     .iter()
                     .fold(lv, |acc, &ei| match edges[ei as usize].to {
-                        CTo::Node { n, .. } => acc.max(nodes[n as usize].level + 1),
+                        CTo::Node { n, .. } => acc.max(tick(n as usize)),
                         CTo::App { .. } => acc,
                     });
                 out_iv[gp] = intervals.len() as u32;
@@ -2109,26 +2460,66 @@ impl<N: Node> Book<N> {
             event_ring_bytes,
             ring_entries,
             max_lead,
+            groups: grp,
+            units,
+            segments,
+            use_positions,
+            group_slots,
+            fresh_groups,
+            prefill,
+            retaps,
+            unaligned,
         })
     }
 
-    /// Sizes one group of lines that share a ring length: the channels of one
-    /// source port, or the application inputs.
+    /// Checks what depends on when the plan takes over, under
+    /// `TapCrossing::AtAdoption`, at engine frame `now`. Call it after
+    /// [`prepare`](Self::prepare) and before [`build`](Self::build).
     ///
-    /// **Ring length.** The group gets the largest of:
-    /// - the length its history needs: taps, old taps, earlier taps and the
-    ///   configured history;
-    /// - the length its existing lines already have.
+    /// - `GrowthTooSlow { blocks, frames_left }` for `When::AtFrame(f)` with
+    ///   `f < now + (blocks + 1) * max_block`, where `blocks` is the plan's
+    ///   `growth_blocks` (above 0).
+    /// - Under `BusyRetap::Refuse`, `RetapWhileFading { to }` for the first
+    ///   retap (in summation order) whose edge had an unconfirmed request, or
+    ///   whose confirmed requests end after the adoption frame (`f`, or `now`
+    ///   for `Asap`).
     ///
-    /// **Lines**
-    /// - An existing line that is shorter gets a growth request under its
-    ///   next generation.
-    /// - An existing line whose earlier growth is unconfirmed carries that
-    ///   growth again.
-    /// - Fresh lines start at the group's length.
-    ///
-    /// Returns the growing line with the longest copy, which is the one
-    /// edges should wait for, and its block count.
+    /// Under `TapCrossing::Settle` it always succeeds.
+    pub(crate) fn check_when(
+        &self,
+        p: &Prepared,
+        when: When,
+        now: u64,
+    ) -> Result<(), CompileError> {
+        if self.cfg.tap_crossing != TapCrossing::AtAdoption {
+            return Ok(());
+        }
+        if let When::AtFrame(f) = when
+            && p.growth_blocks > 0
+            && !MUTANT_GROWTH_SHORTFALL
+        {
+            let block = u64::from(self.cfg.max_block);
+            let need = now.saturating_add((u64::from(p.growth_blocks) + 1) * block);
+            if f < need {
+                return Err(CompileError::GrowthTooSlow {
+                    blocks: p.growth_blocks,
+                    frames_left: f.saturating_sub(now),
+                });
+            }
+        }
+        if self.cfg.busy_retap == BusyRetap::Refuse && !MUTANT_BUSY_REFUSE_UNCHECKED {
+            let at = match when {
+                When::Asap => now,
+                When::AtFrame(f) => f,
+            };
+            if let Some(r) = p.retaps.iter().find(|r| r.pending || r.busy_until > at) {
+                return Err(CompileError::RetapWhileFading { to: r.to });
+            }
+        }
+        Ok(())
+    }
+
+    /// Sizes one group of lines that share a ring length. See version 0.2.
     fn size_group(
         &self,
         keys: &[LineKey],
@@ -2209,10 +2600,10 @@ impl<N: Node> Book<N> {
     /// Builds the plan from a successful [`prepare`](Self::prepare), taking
     /// the node values out of `desc`.
     ///
-    /// It allocates the arenas and the rings, including the ring each attach
-    /// request carries, and it runs `Plan::validate`, so a bug in the
-    /// compiler panics here, on the control thread. Call it with the same,
-    /// unchanged book that prepared.
+    /// It allocates the arenas and the rings, builds the group and prefill
+    /// tables, and runs `Plan::validate` and `Plan::validate_init`, so a bug
+    /// in the compiler panics here, on the control thread. Call it with the
+    /// same, unchanged book that prepared.
     pub(crate) fn build(&self, p: Prepared, desc: Description<N>, when: When) -> Build<N> {
         let cfg = &self.cfg;
         let id = PlanId::new(self.next_id);
@@ -2256,6 +2647,15 @@ impl<N: Node> Book<N> {
             event_ring_bytes,
             ring_entries,
             max_lead,
+            groups: grp,
+            units,
+            segments,
+            use_positions,
+            group_slots,
+            fresh_groups,
+            prefill: prefill_src,
+            retaps: _,
+            unaligned,
         } = p;
 
         // Fresh parameter values, before the node values move.
@@ -2287,6 +2687,22 @@ impl<N: Node> Book<N> {
                 }
             }
         }
+
+        // Groups, sorted by slot in the plan.
+        let mut gperm: Vec<usize> = (0..grp.list.len()).collect();
+        gperm.sort_by_key(|&gi| group_slots[gi]);
+        let mut plan_gi = vec![NONE; grp.list.len()];
+        for (pi, &gi) in gperm.iter().enumerate() {
+            plan_gi[gi] = pi as u32;
+        }
+        let group_of_node = |cn: usize| -> u32 {
+            if cn < n_new {
+                let g = grp.member_of[cn];
+                if g == NONE { NONE } else { plan_gi[g as usize] }
+            } else {
+                NONE
+            }
+        };
 
         // Node tables: this description's, then those ghosts come from.
         let values: Vec<N> = desc.nodes.into_iter().map(|e| e.node).collect();
@@ -2428,12 +2844,14 @@ impl<N: Node> Book<N> {
                 from: eout_base[e.from_n as usize] + u32::from(e.from_port),
                 to: ein_base[e.to_n as usize] + u32::from(e.to_port),
                 feed,
+                dest_group: group_of_node(e.to_n as usize),
             });
         }
         let arena_len = arena.total();
         let event_arena = Box::<[EventIn<N::Event>]>::new_uninit_slice(arena_len);
         let item_bytes = core::mem::size_of::<EventIn<N::Event>>() as u64;
 
+        let mut op_of = vec![NONE; nodes.len()];
         let mut ops: Vec<Op> = Vec::with_capacity(order.len());
         let mut level_starts: Vec<u32> = Vec::with_capacity(level_count as usize);
         let mut in_ports: Vec<InPort> = Vec::new();
@@ -2443,8 +2861,11 @@ impl<N: Node> Book<N> {
         let mut base_nodes: Vec<BaseNode> = Vec::with_capacity(order.len());
         for (oi, &cn) in order.iter().enumerate() {
             let x = &nodes[cn as usize];
-            while level_starts.len() <= x.level as usize {
-                level_starts.push(oi as u32);
+            op_of[cn as usize] = oi as u32;
+            if !use_positions {
+                while level_starts.len() <= x.level as usize {
+                    level_starts.push(oi as u32);
+                }
             }
             let (table, node) = place(x, &mut tables, &mut table_of);
 
@@ -2527,7 +2948,10 @@ impl<N: Node> Book<N> {
                             CTo::Node { n, .. } if nodes[n as usize].is_ghost() => {
                                 Watch::Ghost(nodes[n as usize].slot)
                             }
-                            _ => Watch::Edge(e.slot),
+                            _ => Watch::Edge {
+                                slot: e.slot,
+                                dest_slot: dest_slot(&nodes, e.to),
+                            },
                         });
                     }
                 }
@@ -2550,6 +2974,7 @@ impl<N: Node> Book<N> {
                 lead: x.lead,
                 event_ins,
                 event_outs,
+                group: group_of_node(cn as usize),
             });
             base_nodes.push(BaseNode {
                 id: x.id,
@@ -2563,6 +2988,132 @@ impl<N: Node> Book<N> {
                 lead: x.lead,
             });
         }
+
+        // Group tables.
+        let unit_group = |cn: usize| -> u32 { units.as_ref().map_or(NONE, |u| u.group_of(cn)) };
+        let mut gl_members: Vec<GroupMember> = Vec::new();
+        let mut gl_ops: Vec<u32> = Vec::new();
+        let mut gl_bufs: Vec<u32> = Vec::new();
+        let mut gl_lines: Vec<u32> = Vec::new();
+        let mut gl_app: Vec<u32> = Vec::new();
+        let mut gl_events: Vec<u32> = Vec::new();
+        let mut gl_edges: Vec<u32> = Vec::new();
+        let mut gl_event_edges: Vec<u32> = Vec::new();
+        let mut plan_groups: Vec<PlanGroup> = Vec::with_capacity(gperm.len());
+        for &gi in &gperm {
+            let g = &grp.list[gi];
+            let gu = gi as u32;
+            let (s0, slen) = segments[gi];
+
+            let ms = gl_members.len();
+            let mut mem: Vec<GroupMember> = g
+                .members
+                .iter()
+                .map(|&mi| {
+                    let x = &nodes[mi as usize];
+                    GroupMember {
+                        op: op_of[mi as usize],
+                        slot: x.slot,
+                        inc: x.inc,
+                    }
+                })
+                .collect();
+            mem.sort_by_key(|m| (m.slot, m.inc));
+            gl_members.extend(mem);
+
+            let as0 = gl_ops.len();
+            if let Some(u) = units.as_ref() {
+                gl_ops.extend(u.absorbed[gi].iter().map(|&x| op_of[x as usize]));
+            }
+
+            let (bs, ls, aps, evs) = (gl_bufs.len(), gl_lines.len(), gl_app.len(), gl_events.len());
+            for &mi in &g.members {
+                let mi = mi as usize;
+                let x = &nodes[mi];
+                for (p, &ch) in x.outs.iter().enumerate() {
+                    let gp = port_base[mi] as usize + p;
+                    let outside = by_out.succ(gp).iter().any(|&ei| match edges[ei as usize].to {
+                        CTo::Node { n, .. } => unit_group(n as usize) != gu,
+                        CTo::App { .. } => false,
+                    });
+                    if !outside {
+                        continue;
+                    }
+                    let s = out_start[gp] as usize;
+                    gl_bufs.extend_from_slice(&bufs[s..s + usize::from(ch)]);
+                    let pl = port_lines[gp];
+                    if pl != NONE {
+                        let pl = pl as usize;
+                        gl_lines.extend_from_slice(&line_refs[pl..pl + usize::from(ch)]);
+                    }
+                }
+                let op = &ops[op_of[mi] as usize];
+                gl_app.extend(op.app_out.range().map(|e| e as u32));
+                for p in 0..x.event_outputs {
+                    let o = eout_base[mi] + u32::from(p);
+                    let leaves = out_of[o as usize]
+                        .iter()
+                        .any(|&j| grp.member_of[events[j as usize].to_n as usize] != gu);
+                    if leaves {
+                        gl_events.push(o);
+                    }
+                }
+            }
+
+            let es = gl_edges.len();
+            for &ei in &by_order {
+                let e = &edges[ei as usize];
+                if let CTo::Node { n, .. } = e.to
+                    && (n as usize) < n_new
+                    && grp.member_of[n as usize] == gu
+                {
+                    gl_edges.push(e.slot);
+                }
+            }
+            let ees = gl_event_edges.len();
+            for (j, e) in events.iter().enumerate() {
+                if grp.member_of[e.to_n as usize] == gu {
+                    gl_event_edges.push(j as u32);
+                }
+            }
+
+            plan_groups.push(PlanGroup {
+                id: g.id,
+                slot: group_slots[gi],
+                gate_op: op_of[g.gate as usize],
+                segment: Span::new(s0 as usize, slen as usize),
+                members: Span::new(ms, gl_members.len() - ms),
+                absorbed: Span::new(as0, gl_ops.len() - as0),
+                boundary_bufs: Span::new(bs, gl_bufs.len() - bs),
+                boundary_lines: Span::new(ls, gl_lines.len() - ls),
+                boundary_app: Span::new(aps, gl_app.len() - aps),
+                boundary_events: Span::new(evs, gl_events.len() - evs),
+                in_edges: Span::new(es, gl_edges.len() - es),
+                in_event_edges: Span::new(ees, gl_event_edges.len() - ees),
+            });
+        }
+        let group_lists = GroupLists {
+            members: gl_members.into(),
+            ops: gl_ops.into(),
+            bufs: gl_bufs.into(),
+            lines: gl_lines.into(),
+            app: gl_app.into(),
+            events: gl_events.into(),
+            edges: gl_edges.into(),
+            event_edges: gl_event_edges.into(),
+        };
+        let mut group_refs = group_slots.clone();
+        group_refs.sort_unstable();
+        let group_by_id: HashMap<GroupId, u32> = grp
+            .list
+            .iter()
+            .zip(&group_slots)
+            .map(|(g, &s)| (g.id, s))
+            .collect();
+        let fresh_group_inits: Vec<FreshGroup> = fresh_groups
+            .iter()
+            .map(|&(slot, id)| FreshGroup { slot, id })
+            .collect();
 
         // Edge requests, fresh edges, records and the base's edges.
         let mut starts: Vec<EdgeStart> = Vec::new();
@@ -2589,6 +3140,9 @@ impl<N: Node> Book<N> {
                         kind,
                         tap: pd.tap,
                         wait_line: pd.wait_line,
+                        dest_slot: dest_slot(&nodes, e.to),
+                        level_delay: pd.level_delay,
+                        fresh: pd.fresh,
                     });
                 }
             }
@@ -2598,6 +3152,8 @@ impl<N: Node> Book<N> {
                     fade: Fade::fresh(fade, cfg.fade_frames),
                     tap: e.tap,
                     wait_line: e.wait_line,
+                    level_delay: e.level_delay,
+                    fresh: e.fresh,
                 });
             }
             if let Some(key) = e.key {
@@ -2612,8 +3168,7 @@ impl<N: Node> Book<N> {
             });
         }
 
-        // Event-edge slots: fresh slots, ring requests with the rings attach
-        // requests carry, records and keys.
+        // Event-edge slots.
         let mut event_refs: Vec<u32> = Vec::with_capacity(events.len());
         let mut event_updates: Vec<(u32, EventBook)> = Vec::with_capacity(events.len());
         let mut fresh_event_slots: Vec<FreshEventSlot> = Vec::with_capacity(fresh_event_count);
@@ -2633,9 +3188,6 @@ impl<N: Node> Book<N> {
                 });
             }
             if let Some((generation, kind)) = e.req {
-                // An attach brings its own ring, allocated here on the
-                // control thread. It is freed with the plan if the request
-                // never applies.
                 let ring =
                     (kind == RingKind::Attach).then(|| EventRing::new(ring_entries as usize));
                 event_rings.push(EventRingReq {
@@ -2673,10 +3225,10 @@ impl<N: Node> Book<N> {
             }
         }
 
-        // Lines: fresh rings, grown rings and the base's lines.
+        // Lines: fresh rings, grown rings, prefill and the base's lines.
         let mut line_slots: Vec<u32> = Vec::with_capacity(lines.len());
         let mut line_updates: Vec<(u32, LineBook)> = Vec::with_capacity(lines.len());
-        let mut fresh_lines: Vec<FreshLine> = Vec::with_capacity(fresh_line_count);
+        let mut fresh_rings: Vec<FreshRing> = Vec::with_capacity(fresh_line_count);
         let mut grows: Vec<LineGrow> = Vec::new();
         let mut line_by_key: HashMap<LineKey, u32> = HashMap::with_capacity(lines.len());
         for l in &lines {
@@ -2684,7 +3236,7 @@ impl<N: Node> Book<N> {
             line_updates.push((l.slot, l.book));
             line_by_key.insert(l.key, l.slot);
             if l.fresh {
-                fresh_lines.push(FreshLine {
+                fresh_rings.push(FreshRing {
                     slot: l.slot,
                     ring: zeros(l.len),
                 });
@@ -2697,6 +3249,14 @@ impl<N: Node> Book<N> {
                 });
             }
         }
+        let prefill: Vec<Prefill> = prefill_src
+            .iter()
+            .map(|&(li, source, max_tap)| Prefill {
+                source,
+                line: lines[li].slot,
+                max_tap,
+            })
+            .collect();
 
         let mut slot_refs: Vec<SlotRef> = base_nodes
             .iter()
@@ -2747,6 +3307,9 @@ impl<N: Node> Book<N> {
             max_lead,
             event_bytes: arena_len as u64 * item_bytes,
             event_delay_bytes: self.event_delay_bytes + event_ring_bytes,
+            groups: grp.list.len() as u32,
+            unaligned_connections: unaligned,
+            prefilled_lines: prefill.len() as u32,
         };
         let stride = cfg.max_block as usize;
         let plan = Plan {
@@ -2768,6 +3331,7 @@ impl<N: Node> Book<N> {
                 slots: slot_refs.into(),
                 edges: edge_slots.into(),
                 lines: line_slots.into(),
+                groups: group_refs.into(),
             },
             event_ins: ev_ins.into(),
             event_outs: ev_outs.into(),
@@ -2777,6 +3341,9 @@ impl<N: Node> Book<N> {
             event_rings: event_rings.into(),
             event_refs: event_refs.into(),
             op_index: op_index.into(),
+            groups: plan_groups.into(),
+            group_lists,
+            prefill: prefill.into(),
             event_arena,
             silent_buf: silent,
             buffer_count,
@@ -2787,15 +3354,20 @@ impl<N: Node> Book<N> {
         if let Err(why) = plan.validate() {
             panic!("leyline: internal error: compiled an invalid plan: {why}");
         }
+        let init = Init {
+            states: fresh_states,
+            edges: fresh_edges,
+            lines: fresh_rings,
+            event_slots: fresh_event_slots,
+            groups: fresh_group_inits,
+        };
+        if let Err(why) = plan.validate_init(&init) {
+            panic!("leyline: internal error: compiled invalid fresh slots: {why}");
+        }
 
         Build {
             plan: Box::new(plan),
-            init: Init {
-                states: fresh_states,
-                edges: fresh_edges,
-                lines: fresh_lines,
-                event_slots: fresh_event_slots,
-            },
+            init,
             record: Record {
                 id,
                 edges: pending,
@@ -2812,6 +3384,7 @@ impl<N: Node> Book<N> {
                     line_by_key,
                     event_by_key,
                     fed,
+                    group_by_id,
                 },
                 fresh_slots,
                 edges: edge_updates,
@@ -2822,6 +3395,7 @@ impl<N: Node> Book<N> {
                 events: event_updates,
                 fresh_events: fresh_event_count,
                 event_bytes: event_ring_bytes,
+                fresh_groups: fresh_groups.len(),
             },
         }
     }
@@ -2830,10 +3404,9 @@ impl<N: Node> Book<N> {
     /// publishing, after [`Build::make_states`] has succeeded.
     ///
     /// It takes the fresh slots off the free lists, counts one reference from
-    /// the plan on every slot it uses, and returns what control needs:
-    /// - the plan to publish;
-    /// - the fresh slots to initialise first;
-    /// - the record to keep until the plan is adopted or displaced.
+    /// the plan on every slot it uses, and returns the plan to publish, the
+    /// fresh slots to initialise first, and the record to keep until the plan
+    /// is adopted or displaced.
     pub(crate) fn commit(&mut self, build: Build<N>) -> (Box<Plan<N>>, Init, Record) {
         let Build {
             plan,
@@ -2878,6 +3451,8 @@ impl<N: Node> Book<N> {
             let refs = e.refs;
             *e = EventBook { refs, ..book };
         }
+        self.free_groups
+            .truncate(self.free_groups.len() - commit.fresh_groups);
         for r in plan.refs.slots.iter() {
             self.slots[r.slot as usize].refs += 1;
         }
@@ -2886,6 +3461,9 @@ impl<N: Node> Book<N> {
         }
         for &l in plan.refs.lines.iter() {
             self.lines[l as usize].refs += 1;
+        }
+        for &g in plan.refs.groups.iter() {
+            self.groups[g as usize].refs += 1;
         }
         for &e in plan.event_refs.iter() {
             self.events[e as usize].refs += 1;
@@ -2900,8 +3478,9 @@ impl<N: Node> Book<N> {
     /// Drops one plan's references, for a plan that has returned or been
     /// displaced. `events` is the plan's event-edge slots.
     ///
-    /// Returns the slots that no plan refers to any more. Control drops their
-    /// states and rings before it compiles again.
+    /// Returns the slots that no plan refers to any more. A group slot whose
+    /// count reaches 0 goes back on the free list; control zeroes it when it
+    /// initialises it again.
     pub(crate) fn release(&mut self, refs: &Refs, events: &[u32]) -> Released {
         let mut out = Released::default();
         for r in refs.slots.iter() {
@@ -2933,6 +3512,13 @@ impl<N: Node> Book<N> {
                 out.lines.push(slot);
             }
         }
+        for &slot in refs.groups.iter() {
+            let g = &mut self.groups[slot as usize];
+            g.refs -= 1;
+            if g.refs == 0 {
+                self.free_groups.push(slot);
+            }
+        }
         for &slot in events {
             let e = &mut self.events[slot as usize];
             e.refs = if MUTANT_EVENT_SLOT_EARLY {
@@ -2952,12 +3538,6 @@ impl<N: Node> Book<N> {
     }
 
     /// The plan of `record` was adopted at engine frame `frame`.
-    ///
-    /// - Each edge request it carried is now known to be finished by
-    ///   `frame + bound`.
-    /// - Each event ring it attaches is now in its slot.
-    /// - Each event ring that drains from it is empty by `frame` plus the
-    ///   longest delay the ring served plus one block.
     pub(crate) fn on_adopted(&mut self, record: &Record, frame: u64) {
         for r in &record.edges {
             let e = &mut self.edges[r.slot as usize];
@@ -2984,11 +3564,7 @@ impl<N: Node> Book<N> {
     }
 
     /// The audio thread handed back a ring of event-edge slot `slot`, under
-    /// request `generation`: detached by it, or displaced by an attach of
-    /// that generation. A detach of that generation is now confirmed.
-    ///
-    /// The ring's bytes are freed separately, with
-    /// [`event_ring_freed`](Self::event_ring_freed).
+    /// request `generation`.
     pub(crate) fn on_event_ring_back(&mut self, slot: u32, generation: u32) {
         let e = &mut self.events[slot as usize];
         if e.pending == Some(RingPending::Detach(generation)) {
@@ -3001,11 +3577,8 @@ impl<N: Node> Book<N> {
         self.event_delay_bytes = self.event_delay_bytes.saturating_sub(bytes);
     }
 
-    /// Audio reported the ghost in `slot` released. It will never touch that
-    /// state again.
-    ///
-    /// Returns whether control should drop the state now. It returns `false`
-    /// for a repeated report.
+    /// Audio reported the ghost in `slot` released. Returns whether control
+    /// should drop the state now.
     pub(crate) fn on_ghost_done(&mut self, slot: u32) -> bool {
         let s = &mut self.slots[slot as usize];
         if s.live && !s.done {
@@ -3016,8 +3589,8 @@ impl<N: Node> Book<N> {
         }
     }
 
-    /// Audio completed growth `generation` of `line`, which now has a ring of `len`
-    /// frames.
+    /// Audio completed growth `generation` of `line`, which now has a ring of
+    /// `len` frames.
     pub(crate) fn on_line_grown(&mut self, line: u32, generation: u32, len: u32) {
         let l = &mut self.lines[line as usize];
         l.len = l.len.max(len);
@@ -3040,7 +3613,7 @@ impl<N: Node> Book<N> {
 mod tests {
     use super::*;
     use crate::config::DelayOverflow;
-    use crate::desc::ConnectOptions;
+    use crate::desc::{ConnectOptions, EventConnectOptions, NodeOptions};
     use crate::node::{EventPorts, Ports};
     use crate::process::Process;
     use crate::time::Time;
@@ -3053,6 +3626,8 @@ mod tests {
         kind: u8,
         ev_in: u16,
         ev_out: u16,
+        /// No fade on insertion; a fade on replacement.
+        sharp: bool,
     }
 
     const SRC: T = T {
@@ -3062,6 +3637,7 @@ mod tests {
         kind: 0,
         ev_in: 0,
         ev_out: 0,
+        sharp: false,
     };
     const FX: T = T {
         ins: &[1],
@@ -3070,6 +3646,7 @@ mod tests {
         kind: 1,
         ev_in: 0,
         ev_out: 0,
+        sharp: false,
     };
     /// Events in and out, no audio.
     const SEQ: T = T {
@@ -3079,6 +3656,7 @@ mod tests {
         kind: 2,
         ev_in: 1,
         ev_out: 1,
+        sharp: false,
     };
     /// Events in, audio out.
     const SYNTH: T = T {
@@ -3088,6 +3666,7 @@ mod tests {
         kind: 3,
         ev_in: 1,
         ev_out: 0,
+        sharp: false,
     };
     /// Audio and events in, audio out.
     const MIX: T = T {
@@ -3097,6 +3676,7 @@ mod tests {
         kind: 4,
         ev_in: 1,
         ev_out: 0,
+        sharp: false,
     };
     /// Audio and events in and out.
     const PROC: T = T {
@@ -3106,6 +3686,7 @@ mod tests {
         kind: 5,
         ev_in: 1,
         ev_out: 1,
+        sharp: false,
     };
 
     fn src_lat(lat: u32) -> T {
@@ -3134,6 +3715,12 @@ mod tests {
         fn compatible_with(&self, older: &Self) -> bool {
             self.kind == older.kind
         }
+        fn fade_on_insert(&self) -> bool {
+            !self.sharp
+        }
+        fn fade_on_replace(&self) -> bool {
+            true
+        }
         fn make_state(&self, _env: &Env) {}
         fn process(&self, _state: &mut (), cx: &mut Process<'_>) {
             let mut outs = cx.outputs();
@@ -3147,8 +3734,12 @@ mod tests {
         NodeId(n)
     }
 
+    fn cfg() -> Config {
+        Config::new(48_000, 128)
+    }
+
     fn book() -> Book<T> {
-        Book::new(&Config::new(48_000, 128))
+        Book::new(&cfg())
     }
 
     fn book_with(cfg: Config) -> Book<T> {
@@ -3187,11 +3778,22 @@ mod tests {
         &plan.event_ins[op.event_ins.start as usize + usize::from(port)]
     }
 
-    /// A ring request as plain data: slot, generation, kind, entries and the
-    /// capacity of the ring it carries.
+    /// The identities of the live ops of `plan`, in run order.
+    fn run_order(plan: &Plan<T>, b: &Book<T>, ids: &[u128]) -> Vec<u128> {
+        plan.ops
+            .iter()
+            .filter(|o| !o.ghost)
+            .map(|o| {
+                *ids.iter()
+                    .find(|&&n| b.resolve(id(n)).map(|t| t.slot) == Some(o.slot))
+                    .expect("a known node")
+            })
+            .collect()
+    }
+
+    /// A ring request as plain data.
     type ReqView = (u32, u32, RingKind, u32, Option<usize>);
 
-    /// The ring requests of `plan`.
     fn reqs(plan: &Plan<T>) -> Vec<ReqView> {
         plan.event_rings
             .iter()
@@ -3306,8 +3908,6 @@ mod tests {
         b.on_adopted(&r1, 0);
         let (plan, _, _) = publish(&mut b, delay_desc(1_000), 10_000);
         assert_eq!(plan.info.grown_lines, 1);
-        // The old ring is 256 frames; the copy is min(256, 1000) = 256
-        // frames, which is 2 blocks of 128.
         assert_eq!(plan.info.growth_blocks, 2);
         assert!(plan.info.growth_blocks <= Config::new(48_000, 128).worst_case_growth_blocks());
         assert_eq!(plan.grows[0].copy, 256);
@@ -3422,8 +4022,6 @@ mod tests {
 
     // ===== events =====
 
-    /// The worked example: `seq -> synth -> fx (64) -> out`, and optionally
-    /// `verb (32)` after `fx`. Control feeds the sequencer.
     fn song(verb: bool) -> Description<T> {
         let mut d = Description::new();
         d.add(id(1), SEQ)
@@ -3534,8 +4132,6 @@ mod tests {
         assert_eq!(lead_of(&b, 3), Some(0));
     }
 
-    /// `a (lat) -> c` in audio, `b -> c` in events, `c -> out`. The event
-    /// connection is delayed by `lat`.
     fn delayed(lat: u32) -> Description<T> {
         let mut d = Description::new();
         d.add(id(1), src_lat(lat))
@@ -3626,8 +4222,6 @@ mod tests {
     fn the_event_arena_is_sized_from_the_caps() {
         let mut b = book();
         let (plan, _, _) = publish(&mut b, song(false), 0);
-        // The sequencer's output (256), its control-fed input (1,024 + 9) and
-        // the synthesizer's direct input (256 + 9).
         assert_eq!(plan.event_arena.len(), 256 + 1_033 + 265);
         let item = core::mem::size_of::<EventIn<()>>() as u64;
         assert_eq!(plan.info.event_bytes, 1_554 * item);
@@ -3832,5 +4426,623 @@ mod tests {
         publish(&mut b, d, 0);
         let released = b.release(&p1.refs, &p1.event_refs);
         assert_eq!(released.event_rings, vec![slot]);
+    }
+
+    // ===== version 0.3: defaults =====
+
+    #[test]
+    fn defaults_keep_level_runs_and_empty_tables() {
+        let mut b = book();
+        let (plan, init, _) = publish(&mut b, chain(), 0);
+        assert_eq!(&*plan.levels, &[0, 1, 2], "level boundaries as before");
+        assert!(plan.ops.iter().all(|o| o.group == NONE));
+        assert!(plan.groups.is_empty() && plan.prefill.is_empty());
+        assert!(plan.refs.groups.is_empty() && init.groups.is_empty());
+        assert_eq!(plan.info.groups, 0);
+        assert_eq!(plan.info.unaligned_connections, 0);
+        assert_eq!(plan.info.prefilled_lines, 0);
+        assert!(init.edges.iter().all(|e| e.level_delay == 0));
+        assert!(init.edges.iter().all(|e| e.fresh == FreshRead::Silence));
+    }
+
+    // ===== version 0.3: alignment =====
+
+    #[test]
+    fn an_unaligned_connection_is_not_delayed() {
+        let mut b = book();
+        let mut d = Description::new();
+        d.add(id(1), src_lat(64))
+            .add(id(2), SRC)
+            .add(id(3), FX)
+            .connect(id(1).port(0), id(3).port(0))
+            .connect_with(
+                id(2).port(0),
+                id(3).port(0),
+                ConnectOptions::new().with_align(Align::Unaligned),
+            )
+            .connect_output(id(3).port(0), 0);
+        let (plan, init, _) = publish(&mut b, d, 0);
+        assert!(plan.edges.iter().all(|e| e.tap == 0));
+        assert_eq!(plan.info.latency, 64);
+        assert_eq!(plan.info.delay_lines, 0);
+        assert!(init.lines.is_empty());
+        assert_eq!(plan.info.unaligned_connections, 1);
+        assert_eq!(lead_of(&b, 1), Some(64));
+        assert_eq!(lead_of(&b, 2), Some(0), "its only path is unaligned");
+    }
+
+    #[test]
+    fn node_options_make_inherited_inputs_unaligned() {
+        let mut b = book();
+        let mut d = Description::new();
+        d.add(id(1), src_lat(64))
+            .add(id(2), SRC)
+            .add_with(id(3), MIX, NodeOptions::new().with_align_inputs(false))
+            .add(id(4), T { lat: 30, ..SEQ })
+            .connect(id(1).port(0), id(3).port(0))
+            .connect(id(2).port(0), id(3).port(0))
+            .connect_events(id(4).port(0), id(3).port(0))
+            .connect_output(id(3).port(0), 0);
+        let (plan, _, _) = publish(&mut b, d, 0);
+        assert_eq!(plan.info.latency, 0, "node 3 arrives at 0");
+        assert!(plan.edges.iter().all(|e| e.tap == 0));
+        assert_eq!(plan.event_edges[0].tap, 0);
+        assert_eq!(plan.info.unaligned_connections, 3);
+        assert_eq!(lead_of(&b, 1), Some(64));
+        assert_eq!(lead_of(&b, 4), Some(30));
+
+        // An explicitly aligned connection still raises the arrival time.
+        let mut d = Description::new();
+        d.add(id(1), src_lat(64))
+            .add(id(2), SRC)
+            .add_with(id(3), FX, NodeOptions::new().with_align_inputs(false))
+            .connect_with(
+                id(1).port(0),
+                id(3).port(0),
+                ConnectOptions::new().with_align(Align::Aligned),
+            )
+            .connect(id(2).port(0), id(3).port(0))
+            .connect_output(id(3).port(0), 0);
+        let (plan, _, _) = publish(&mut book(), d, 0);
+        assert_eq!(plan.info.latency, 64);
+        assert!(plan.edges.iter().all(|e| e.tap == 0));
+
+        // An event connection may opt out on its own.
+        let mut d = delayed(10);
+        d.events.clear();
+        d.connect_events_with(
+            id(2).port(0),
+            id(3).port(0),
+            EventConnectOptions::new().with_align(Align::Unaligned),
+        );
+        let (plan, _, _) = publish(&mut book(), d, 0);
+        assert_eq!((plan.event_edges[0].tap, plan.event_edges[0].ring), (0, false));
+    }
+
+    #[test]
+    fn an_unaligned_output_is_outside_the_total() {
+        let mut b = book();
+        let mut d = Description::new();
+        d.add(id(1), src_lat(7))
+            .add(id(2), src_lat(30))
+            .connect_output(id(1).port(0), 0)
+            .connect_output_with(
+                id(2).port(0),
+                1,
+                ConnectOptions::new().with_align(Align::Unaligned),
+            );
+        let (plan, _, _) = publish(&mut b, d, 0);
+        assert_eq!(plan.info.latency, 7);
+        assert!(plan.edges.iter().all(|e| e.tap == 0));
+        assert_eq!(lead_of(&b, 2), Some(30));
+        assert_eq!(plan.info.max_lead, 30);
+    }
+
+    #[test]
+    fn an_alignment_switch_retaps() {
+        let mut b = book();
+        let (_, _, r1) = publish(&mut b, delay_desc(64), 0);
+        b.on_adopted(&r1, 0);
+        let mut d = Description::new();
+        d.add(id(1), src_lat(64))
+            .add(id(2), SRC)
+            .add_with(id(3), FX, NodeOptions::new().with_align_inputs(false))
+            .connect(id(1).port(0), id(3).port(0))
+            .connect(id(2).port(0), id(3).port(0))
+            .connect_output(id(3).port(0), 0);
+        let (plan, init, _) = publish(&mut b, d, 10_000);
+        assert!(init.edges.is_empty(), "every slot continues");
+        assert!(plan.edges.iter().all(|e| e.tap == 0));
+        let retaps: Vec<&EdgeStart> = plan
+            .starts
+            .iter()
+            .filter(|s| s.kind == StartKind::Retap)
+            .collect();
+        assert_eq!(retaps.len(), 1);
+        assert_eq!(retaps[0].tap, 0);
+        assert_eq!(plan.info.delay_lines, 1, "the line stays");
+    }
+
+    // ===== version 0.3: groups =====
+
+    fn group_desc() -> Description<T> {
+        let mut d = Description::new();
+        d.add(id(1), SRC)
+            .add(id(2), SRC)
+            .add(id(3), FX)
+            .add(id(4), FX)
+            .add(id(5), SRC)
+            .connect(id(2).port(0), id(3).port(0))
+            .connect(id(3).port(0), id(4).port(0))
+            .connect_output(id(1).port(0), 0)
+            .connect_output(id(4).port(0), 0)
+            .connect_output(id(5).port(0), 1)
+            .group(GroupId(7), id(1), [id(2), id(3)]);
+        d
+    }
+
+    #[test]
+    fn a_group_compiles_to_a_contiguous_segment_with_boundaries() {
+        let mut b = book();
+        let (plan, init, _) = publish(&mut b, group_desc(), 0);
+        let ids = [1, 2, 3, 4, 5];
+        assert_eq!(run_order(&plan, &b, &ids), vec![1, 2, 3, 5, 4]);
+        assert!(plan.levels.is_empty(), "liveness over run positions");
+        assert_eq!(plan.info.levels, 3);
+        assert_eq!(plan.info.groups, 1);
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(init.groups.len(), 1);
+        let g = plan.groups[0];
+        assert_eq!(g.id, GroupId(7));
+        assert_eq!(g.gate_op, 0);
+        assert_eq!(g.segment, Span::new(1, 2));
+        assert_eq!(g.members.len, 2);
+        assert!(g.absorbed.is_empty());
+        assert_eq!(plan.ops[1].group, 0);
+        assert_eq!(plan.ops[2].group, 0);
+        assert!([0, 3, 4].iter().all(|&i| plan.ops[i].group == NONE));
+        let fx3 = plan.ops[2];
+        let out3 = plan.out_ports[fx3.outputs.start as usize];
+        let boundary = &plan.group_lists.bufs[g.boundary_bufs.range()];
+        assert_eq!(boundary, &plan.bufs[out3.bufs as usize..out3.bufs as usize + 1]);
+        assert_eq!(g.in_edges.len, 1, "the edge from 2 into 3");
+        assert_eq!(&*plan.refs.groups, &[g.slot]);
+    }
+
+    #[test]
+    fn group_descriptions_are_checked() {
+        let b = book();
+        let check = |d: &Description<T>| b.prepare(d, 0).err();
+
+        let mut d = group_desc();
+        d.groups.clear();
+        d.group(GroupId(7), id(1), [id(1), id(2)]);
+        assert_eq!(
+            check(&d),
+            Some(CompileError::GateInGroup {
+                group: GroupId(7),
+                gate: id(1)
+            })
+        );
+
+        let mut d = group_desc();
+        d.group(GroupId(8), id(5), [id(3)]);
+        assert_eq!(
+            check(&d),
+            Some(CompileError::NodeInTwoGroups {
+                node: id(3),
+                first: GroupId(7),
+                second: GroupId(8)
+            })
+        );
+
+        let mut d = group_desc();
+        d.group(GroupId(7), id(5), []);
+        assert_eq!(check(&d), Some(CompileError::DuplicateGroup(GroupId(7))));
+
+        let mut d = group_desc();
+        d.groups.clear();
+        d.group(GroupId(7), id(1), [id(2), id(4)]);
+        assert_eq!(
+            check(&d),
+            Some(CompileError::GroupNotConvex {
+                group: GroupId(7),
+                via: id(3)
+            })
+        );
+
+        let mut c = cfg();
+        c.max_groups = 0;
+        assert_eq!(
+            book_with(c).prepare(&group_desc(), 0).err(),
+            Some(CompileError::TooManyGroups { count: 1, cap: 0 })
+        );
+    }
+
+    #[test]
+    fn group_slots_continue_and_are_released() {
+        let mut c = cfg();
+        c.max_groups = 1;
+        let mut b = book_with(c);
+        let (p1, i1, _) = publish(&mut b, group_desc(), 0);
+        let slot = p1.groups[0].slot;
+        assert_eq!(b.group_slot(GroupId(7)), Some(slot));
+        let (p2, i2, _) = publish(&mut b, group_desc(), 0);
+        assert_eq!(i1.groups.len(), 1);
+        assert!(i2.groups.is_empty(), "the slot continues under its identity");
+        assert_eq!(p2.groups[0].slot, slot);
+        b.release(&p1.refs, &p1.event_refs);
+
+        let renamed = |g: u128| {
+            let mut d = group_desc();
+            d.groups[0].id = GroupId(g);
+            d
+        };
+        let (p3, _, _) = publish(&mut b, renamed(8), 0);
+        assert_ne!(p3.groups[0].slot, slot);
+        assert_eq!(
+            b.prepare(&renamed(9), 0).err(),
+            Some(CompileError::GroupSlotsBusy)
+        );
+        b.release(&p2.refs, &p2.event_refs);
+        publish(&mut b, renamed(9), 0);
+    }
+
+    // ===== version 0.3: description order =====
+
+    fn desc_cfg() -> Config {
+        let mut c = cfg();
+        c.run_order = RunOrder::Description;
+        c
+    }
+
+    #[test]
+    fn description_order_runs_in_description_order() {
+        let mut d = Description::new();
+        d.add(id(1), SRC)
+            .add(id(2), FX)
+            .add(id(3), SRC)
+            .connect(id(1).port(0), id(2).port(0))
+            .connect_output(id(2).port(0), 0)
+            .connect_output(id(3).port(0), 1);
+        let mut b = book();
+        let (plan, _, _) = publish(&mut b, d.clone(), 0);
+        assert_eq!(run_order(&plan, &b, &[1, 2, 3]), vec![1, 3, 2]);
+        let mut b = book_with(desc_cfg());
+        let (plan, _, _) = publish(&mut b, d, 0);
+        assert_eq!(run_order(&plan, &b, &[1, 2, 3]), vec![1, 2, 3]);
+        assert!(plan.levels.is_empty());
+        assert_eq!(plan.info.levels, 2);
+    }
+
+    #[test]
+    fn description_order_is_checked() {
+        let b = book_with(desc_cfg());
+        let mut d = Description::new();
+        d.add(id(2), FX)
+            .add(id(1), SRC)
+            .connect(id(1).port(0), id(2).port(0));
+        assert_eq!(
+            b.prepare(&d, 0).err(),
+            Some(CompileError::OutOfOrder {
+                from: Endpoint::NodeOutput(id(1).port(0)),
+                to: Endpoint::NodeInput(id(2).port(0))
+            })
+        );
+        let mut d = Description::new();
+        d.add(id(1), SRC)
+            .add(id(2), SRC)
+            .add(id(3), SRC)
+            .add(id(4), SRC)
+            .group(GroupId(1), id(1), [id(2), id(4)]);
+        assert_eq!(
+            b.prepare(&d, 0).err(),
+            Some(CompileError::GroupNotContiguous(GroupId(1)))
+        );
+        assert!(book().prepare(&d, 0).is_ok(), "only under description order");
+    }
+
+    #[test]
+    fn a_ghost_edge_against_description_order_is_cut_and_reported() {
+        let first = || {
+            let mut d = Description::new();
+            d.add(id(1), FX)
+                .add(id(2), FX)
+                .connect(id(1).port(0), id(2).port(0))
+                .connect_output(id(2).port(0), 0);
+            d
+        };
+        let second = || {
+            let mut d = Description::new();
+            d.add(id(2), FX)
+                .add(id(1), FX)
+                .connect_output(id(2).port(0), 0)
+                .connect_output(id(1).port(0), 1);
+            d
+        };
+        let mut b = book_with(desc_cfg());
+        publish(&mut b, first(), 0);
+        let (plan, _, _) = publish(&mut b, second(), 0);
+        assert_eq!(plan.info.cut_edges, vec![(id(1).port(0), id(2).port(0))]);
+        assert_eq!(plan.info.fading_connections, 0);
+
+        let mut b = book();
+        publish(&mut b, first(), 0);
+        let (plan, _, _) = publish(&mut b, second(), 0);
+        assert!(plan.info.cut_edges.is_empty());
+        assert_eq!(plan.info.fading_connections, 1);
+    }
+
+    // ===== version 0.3: fades =====
+
+    #[test]
+    fn the_first_plan_may_start_at_full_level() {
+        let mut c = cfg();
+        c.fade_first_plan = false;
+        let mut b = book_with(c);
+        let (p1, init, _) = publish(&mut b, chain(), 0);
+        assert!(init.edges.iter().all(|e| e.fade == Fade::STEADY));
+        assert!(p1.in_ports.iter().all(|p| p.kind == InKind::Direct));
+        let mut d = chain();
+        d.add(id(4), SRC).connect_output(id(4).port(0), 1);
+        let (_, init, _) = publish(&mut b, d, 0);
+        assert_eq!(init.edges.len(), 1);
+        assert_ne!(init.edges[0].fade, Fade::STEADY, "a base with edges fades");
+
+        let mut b = book();
+        let (_, init, _) = publish(&mut b, chain(), 0);
+        assert!(init.edges.iter().all(|e| e.fade != Fade::STEADY));
+    }
+
+    #[test]
+    fn a_replacement_fades_by_fade_on_replace() {
+        let sharp = T {
+            kind: 9,
+            sharp: true,
+            ..SRC
+        };
+        let mut b = book();
+        let mut d = Description::new();
+        d.add(id(1), SRC).connect_output(id(1).port(0), 0);
+        publish(&mut b, d, 0);
+        let mut d = Description::new();
+        d.add(id(1), sharp.clone())
+            .add(id(2), sharp)
+            .connect_output(id(1).port(0), 0)
+            .connect_output(id(2).port(0), 1);
+        let (plan, init, _) = publish(&mut b, d, 0);
+        assert_eq!(init.edges.len(), 2);
+        for e in &init.edges {
+            let dest = plan
+                .edges
+                .iter()
+                .find(|p| p.slot == e.slot)
+                .expect("an edge")
+                .dest;
+            if dest == 0 {
+                assert_ne!(e.fade, Fade::STEADY, "the replacement fades in");
+            } else {
+                assert_eq!(e.fade, Fade::STEADY, "the insertion does not");
+            }
+        }
+    }
+
+    #[test]
+    fn source_fades_carry_the_tap_and_live_longer() {
+        let delayed_edge = |init: &Init| *init.edges.iter().find(|e| e.tap == 64).expect("tap 64");
+        let mut b = book();
+        let (_, init, _) = publish(&mut b, delay_desc(64), 0);
+        let e = delayed_edge(&init);
+        assert_eq!(e.level_delay, 0);
+        assert_eq!(b.edges[e.slot as usize].pending.map(|p| p.bound), Some(240));
+
+        let mut c = cfg();
+        c.fade_placement = FadePlacement::AtSource;
+        let mut b = book_with(c);
+        let (_, init, r1) = publish(&mut b, delay_desc(64), 0);
+        let e = delayed_edge(&init);
+        assert_eq!(e.level_delay, 64);
+        assert_eq!(b.edges[e.slot as usize].pending.map(|p| p.bound), Some(304));
+        b.on_adopted(&r1, 0);
+        let mut d = delay_desc(64);
+        d.remove(id(2));
+        d.add(id(2), SRC);
+        let (plan, _, _) = publish(&mut b, d, 10_000);
+        let out = plan
+            .starts
+            .iter()
+            .find(|s| s.kind == StartKind::Out)
+            .expect("a fade-out");
+        assert_eq!(out.level_delay, 64);
+    }
+
+    // ===== version 0.3: fresh lines =====
+
+    /// Two delayed connections into node 3: from node 2, which fades in, and
+    /// from node 4, which opts out of fades.
+    fn two_delayed() -> Description<T> {
+        let mut d = Description::new();
+        d.add(id(1), src_lat(64))
+            .add(id(2), SRC)
+            .add(id(3), FX)
+            .add(id(4), SRC)
+            .connect(id(1).port(0), id(3).port(0))
+            .connect(id(2).port(0), id(3).port(0))
+            .connect_with(
+                id(4).port(0),
+                id(3).port(0),
+                ConnectOptions::new().with_fade(false),
+            )
+            .connect_output(id(3).port(0), 0);
+        d
+    }
+
+    /// The fresh reads of the delayed edges, as (fades in, read).
+    fn fresh_reads(mode: FreshLine) -> Vec<(bool, FreshRead)> {
+        let mut c = cfg();
+        c.fresh_line = mode;
+        let (_, init, _) = publish(&mut book_with(c), two_delayed(), 0);
+        let mut v: Vec<(bool, FreshRead)> = init
+            .edges
+            .iter()
+            .filter(|e| e.tap == 64)
+            .map(|e| (e.fade != Fade::STEADY, e.fresh))
+            .collect();
+        v.sort_by_key(|&(f, _)| f);
+        v
+    }
+
+    #[test]
+    fn fresh_reads_are_chosen_per_edge() {
+        use FreshRead::{Fill, Silence};
+        assert_eq!(fresh_reads(FreshLine::Silence), vec![(false, Silence), (true, Silence)]);
+        assert_eq!(fresh_reads(FreshLine::Prefill), vec![(false, Silence), (true, Silence)]);
+        assert_eq!(
+            fresh_reads(FreshLine::DirectUntilFilled),
+            vec![(false, Fill), (true, Fill)]
+        );
+        assert_eq!(
+            fresh_reads(FreshLine::DirectUnlessFadingIn),
+            vec![(false, Fill), (true, Silence)]
+        );
+    }
+
+    #[test]
+    fn a_fill_bounds_its_edge_by_the_tap() {
+        let mut c = cfg();
+        c.fresh_line = FreshLine::DirectUntilFilled;
+        let mut b = book_with(c);
+        let (_, init, r1) = publish(&mut b, two_delayed(), 0);
+        for e in init.edges.iter().filter(|e| e.tap == 64) {
+            let bound = b.edges[e.slot as usize].pending.map(|p| p.bound);
+            assert_eq!(bound, Some(64 + 240), "max(fade-in, tap + fade)");
+        }
+        b.on_adopted(&r1, 0);
+
+        let mut b = book_with(cfg_fill(FreshLine::DirectUnlessFadingIn));
+        let (_, _, r1) = publish(&mut b, delay_desc(10), 0);
+        b.on_adopted(&r1, 0);
+        let (plan, _, _) = publish(&mut b, delay_desc(1_000), 10_000);
+        let retap = plan
+            .starts
+            .iter()
+            .find(|s| s.kind == StartKind::Retap)
+            .expect("a retap");
+        assert_eq!(retap.fresh, FreshRead::Fill, "a retap has no fade-in");
+        let bound = b.edges[retap.slot as usize].pending.map(|p| p.bound);
+        assert_eq!(bound, Some(3 * 240 + 256 + 1_000));
+
+        let mut b = book();
+        let (_, _, r1) = publish(&mut b, delay_desc(10), 0);
+        b.on_adopted(&r1, 0);
+        let (plan, _, _) = publish(&mut b, delay_desc(1_000), 10_000);
+        let retap = plan
+            .starts
+            .iter()
+            .find(|s| s.kind == StartKind::Retap)
+            .expect("a retap");
+        assert_eq!(retap.fresh, FreshRead::Silence);
+        let bound = b.edges[retap.slot as usize].pending.map(|p| p.bound);
+        assert_eq!(bound, Some(3 * 240 + 256));
+    }
+
+    fn cfg_fill(mode: FreshLine) -> Config {
+        let mut c = cfg();
+        c.fresh_line = mode;
+        c
+    }
+
+    fn prefill_desc(extra: bool) -> Description<T> {
+        let mut d = Description::new();
+        d.add(id(1), SRC)
+            .add(id(2), src_lat(64))
+            .add(id(3), FX)
+            .connect(id(2).port(0), id(3).port(0))
+            .connect_output(id(3).port(0), 0);
+        if extra {
+            d.connect(id(1).port(0), id(3).port(0));
+        }
+        d
+    }
+
+    #[test]
+    fn fresh_lines_of_kept_sources_are_prefilled() {
+        let mut b = book_with(cfg_fill(FreshLine::Prefill));
+        publish(&mut b, prefill_desc(false), 0);
+        let (plan, init, _) = publish(&mut b, prefill_desc(true), 0);
+        let src = b.resolve(id(1)).expect("live");
+        assert_eq!(init.lines.len(), 1);
+        assert_eq!(plan.info.prefilled_lines, 1);
+        assert_eq!(
+            &*plan.prefill,
+            &[Prefill {
+                source: PrefillSource::Node {
+                    slot: src.slot,
+                    inc: src.inc,
+                    port: 0,
+                    channel: 0
+                },
+                line: init.lines[0].slot,
+                max_tap: 64
+            }]
+        );
+
+        let mut b = book();
+        publish(&mut b, prefill_desc(false), 0);
+        let (plan, _, _) = publish(&mut b, prefill_desc(true), 0);
+        assert!(plan.prefill.is_empty());
+    }
+
+    // ===== version 0.3: adoption checks =====
+
+    #[test]
+    fn a_certain_growth_shortfall_is_refused_under_at_adoption() {
+        let mut c = cfg();
+        c.tap_crossing = TapCrossing::AtAdoption;
+        let mut b = book_with(c);
+        let (_, _, r1) = publish(&mut b, delay_desc(10), 0);
+        b.on_adopted(&r1, 0);
+        let p = b.prepare(&delay_desc(1_000), 10_000).expect("compiles");
+        assert_eq!(p.growth_blocks, 2);
+        assert_eq!(
+            b.check_when(&p, When::AtFrame(10_383), 10_000),
+            Err(CompileError::GrowthTooSlow {
+                blocks: 2,
+                frames_left: 383
+            })
+        );
+        assert_eq!(b.check_when(&p, When::AtFrame(10_384), 10_000), Ok(()));
+        assert_eq!(b.check_when(&p, When::Asap, 10_000), Ok(()));
+
+        let mut b = book();
+        let (_, _, r1) = publish(&mut b, delay_desc(10), 0);
+        b.on_adopted(&r1, 0);
+        let p = b.prepare(&delay_desc(1_000), 10_000).expect("compiles");
+        assert_eq!(b.check_when(&p, When::AtFrame(10_001), 10_000), Ok(()));
+    }
+
+    #[test]
+    fn a_busy_retap_is_refused_only_when_asked() {
+        let run = |busy: BusyRetap| {
+            let mut c = cfg();
+            c.tap_crossing = TapCrossing::AtAdoption;
+            c.busy_retap = busy;
+            let mut b = book_with(c);
+            let (_, _, r1) = publish(&mut b, delay_desc(10), 0);
+            b.on_adopted(&r1, 0);
+            let p2 = b.prepare(&delay_desc(20), 10_000).expect("compiles");
+            assert_eq!(b.check_when(&p2, When::Asap, 10_000), Ok(()), "settled");
+            let build = b.build(p2, delay_desc(20), When::Asap);
+            b.commit(build);
+            let p3 = b.prepare(&delay_desc(30), 10_000).expect("compiles");
+            b.check_when(&p3, When::Asap, 10_000)
+        };
+        assert_eq!(
+            run(BusyRetap::Refuse),
+            Err(CompileError::RetapWhileFading {
+                to: Endpoint::NodeInput(id(3).port(0))
+            })
+        );
+        assert_eq!(run(BusyRetap::Defer), Ok(()));
     }
 }

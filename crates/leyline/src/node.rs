@@ -1,8 +1,9 @@
-//! The trait the application's node type implements.
+//! The trait the application's node type implements, and what a gate sees.
 
 use crate::config::Env;
+use crate::desc::GroupId;
 use crate::ids::ParamIndex;
-use crate::process::Process;
+use crate::process::{ParamValue, Process};
 
 /// The audio ports of a node: the channel count of each input port and of
 /// each output port.
@@ -68,15 +69,19 @@ impl EventPorts {
 /// [`event_ports`](Node::event_ports). An application with no events writes
 /// `type Event = ();`.
 ///
+/// **New in version 0.3:** the provided methods
+/// [`fade_on_replace`](Node::fade_on_replace), [`gate`](Node::gate) and
+/// [`resume`](Node::resume). Existing implementations compile unchanged.
+///
 /// # Threads
 ///
 /// - The methods that describe a node run on the control thread, during
 ///   [`Control::publish`](crate::Control::publish): `ports`, `event_ports`,
 ///   `latency`, `param_count`, `param_default`, `compatible_with`,
-///   `fade_on_insert` and `make_state`.
-/// - [`process`](Node::process) and [`is_silent`](Node::is_silent) run on the
-///   audio thread. They must not allocate, free, lock, wait or make system
-///   calls.
+///   `fade_on_insert`, `fade_on_replace` and `make_state`.
+/// - [`process`](Node::process), [`is_silent`](Node::is_silent),
+///   [`gate`](Node::gate) and [`resume`](Node::resume) run on the audio
+///   thread. They must not allocate, free, lock, wait or make system calls.
 /// - The control thread may read a node value while the audio thread
 ///   processes it, so `Self: Sync` is required.
 ///
@@ -232,7 +237,8 @@ pub trait Node: Send + Sync + 'static {
     /// - If the answer is `true`, the state survives: it is the same value,
     ///   not a copy.
     /// - If the answer is `false`, a fresh state is made, and the old instance
-    ///   fades out as a ghost while the new one fades in.
+    ///   fades out as a ghost while the new one fades in (see
+    ///   [`fade_on_replace`](Node::fade_on_replace)).
     ///
     /// The ports may differ between `older` and `self`. Audio connections to
     /// ports that changed fade in and out like any other change of
@@ -243,7 +249,7 @@ pub trait Node: Send + Sync + 'static {
     fn compatible_with(&self, older: &Self) -> bool;
 
     /// Whether this node's audio connections fade in when the node is
-    /// inserted. Event connections never fade.
+    /// inserted under a new identity. Event connections never fade.
     ///
     /// The default is `true`. Return `false` for sounds whose attack must stay
     /// sharp, such as a game's one-shot effects. Removal still fades out,
@@ -251,6 +257,17 @@ pub trait Node: Send + Sync + 'static {
     /// [`ConnectOptions`](crate::ConnectOptions).
     fn fade_on_insert(&self) -> bool {
         true
+    }
+
+    /// Whether this node's audio connections fade in when the node replaces
+    /// an incompatible node under the same identity.
+    ///
+    /// The default is [`fade_on_insert`](Node::fade_on_insert), which keeps
+    /// version 2's behaviour. An application that wants sharp insertions but
+    /// smooth replacements returns `false` from `fade_on_insert` and `true`
+    /// here.
+    fn fade_on_replace(&self) -> bool {
+        self.fade_on_insert()
     }
 
     /// Makes a fresh state.
@@ -279,7 +296,9 @@ pub trait Node: Send + Sync + 'static {
     /// **When it is called**
     /// - A block whose adoption point falls inside it, or one longer than
     ///   [`Config::max_block`](crate::Config::max_block), is processed as
-    ///   several shorter runs.
+    ///   several shorter runs. With groups and
+    ///   [`Config::gate_period`](crate::Config::gate_period), runs are also
+    ///   cut at multiples of the period.
     /// - [`Process::frame`] tells where each run starts.
     fn process(&self, state: &mut Self::State, cx: &mut Process<'_, Self::Event>);
 
@@ -294,5 +313,131 @@ pub trait Node: Send + Sync + 'static {
     fn is_silent(&self, state: &Self::State) -> bool {
         let _ = state;
         false
+    }
+
+    /// Called on the audio thread at each decision point of every group this
+    /// node gates. `true` runs the group, `false` suspends it.
+    ///
+    /// It runs before any node of the run starting at the decision frame. It
+    /// sees the gate's own state and parameters (see [`GateContext`]); a
+    /// parameter change on the gate is how the application wakes a group.
+    /// Realtime rules apply. The default is `true`.
+    fn gate(&self, state: &Self::State, cx: &GateContext<'_>) -> bool {
+        let _ = (state, cx);
+        true
+    }
+
+    /// Called on the audio thread before the first `process` after this
+    /// instance was suspended.
+    ///
+    /// By then, the parameter changes due during the suspension have been
+    /// applied, and each fed event input holds one
+    /// [`ResetCause::Suspended`](crate::ResetCause::Suspended) at frame 0.
+    /// Realtime rules apply. The default does nothing.
+    fn resume(&self, state: &mut Self::State, resume: Resume) {
+        let _ = (state, resume);
+    }
+}
+
+/// The parameter records a gate reads. The runner implements it over the
+/// gate's records as recorded at the decision frame.
+pub(crate) trait GateParams {
+    /// Every parameter's target, as [`Process::params`] returns them.
+    fn targets(&self) -> &[f64];
+    /// One parameter's target, as [`Process::param`] returns it.
+    fn target(&self, index: ParamIndex) -> f64;
+    /// One parameter's record, as [`Process::param_value`] returns it.
+    fn value(&self, index: ParamIndex) -> ParamValue;
+}
+
+/// What a gate sees when it decides. See [`Node::gate`].
+pub struct GateContext<'a> {
+    group: GroupId,
+    frame: u64,
+    adopted_at: u64,
+    suspended_for: Option<u64>,
+    params: &'a (dyn GateParams + 'a),
+}
+
+impl<'a> GateContext<'a> {
+    /// A context for a decision of `group` at `frame`.
+    pub(crate) fn new(
+        group: GroupId,
+        frame: u64,
+        adopted_at: u64,
+        suspended_for: Option<u64>,
+        params: &'a (dyn GateParams + 'a),
+    ) -> Self {
+        GateContext {
+            group,
+            frame,
+            adopted_at,
+            suspended_for,
+            params,
+        }
+    }
+
+    /// The group being decided.
+    #[must_use]
+    pub fn group(&self) -> GroupId {
+        self.group
+    }
+
+    /// The engine frame of the decision.
+    #[must_use]
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    /// The engine frame at which the running plan was actually adopted: the
+    /// frame its first run started. See [`Process::adopted_at`].
+    #[must_use]
+    pub fn adopted_at(&self) -> u64 {
+        self.adopted_at
+    }
+
+    /// Frames the group has been suspended, or `None` if it is running.
+    #[must_use]
+    pub fn suspended_for(&self) -> Option<u64> {
+        self.suspended_for
+    }
+
+    /// As [`Process::param`], under
+    /// [`Config::param_visibility`](crate::Config::param_visibility): under
+    /// `AfterRun`, the last change before the decision frame; under
+    /// `FromRunStart`, also a change at it.
+    #[must_use]
+    pub fn param(&self, index: ParamIndex) -> f64 {
+        self.params.target(index)
+    }
+
+    /// Every parameter's value, as [`param`](Self::param) gives them.
+    #[must_use]
+    pub fn params(&self) -> &[f64] {
+        self.params.targets()
+    }
+
+    /// As [`Process::param_value`]: the target, the ramp and the frame the
+    /// change started.
+    #[must_use]
+    pub fn param_value(&self, index: ParamIndex) -> ParamValue {
+        self.params.value(index)
+    }
+}
+
+/// How long an instance was suspended. See [`Node::resume`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Resume {
+    /// Frames skipped.
+    pub frames: u64,
+    /// The engine frame at which it stopped running.
+    pub since: u64,
+}
+
+impl Resume {
+    /// A resume after `frames` frames suspended from `since`.
+    pub(crate) const fn new(frames: u64, since: u64) -> Self {
+        Resume { frames, since }
     }
 }

@@ -2,11 +2,12 @@
 //!
 //! The *mechanism* of a realtime audio graph. It covers:
 //! - compiling a description of nodes and connections into an immutable plan;
-//! - delay compensation;
+//! - delay compensation, with connections inside or outside it;
 //! - keeping each node's state across edits;
 //! - handing new plans to the audio thread without locks;
 //! - timed delivery of parameter changes and of application-defined events
-//!   between nodes.
+//!   between nodes;
+//! - groups of nodes that a gate node may suspend.
 //!
 //! It ships no DSP, no node kinds, no audio device, no files and no clock. It
 //! counts frames. Your application defines the nodes, usually as one `enum`,
@@ -27,6 +28,7 @@
 //! - **Audio** runs in the realtime callback. [`Audio::process`]:
 //!   - adopts new plans at a block start or at an exact frame;
 //!   - applies parameter changes;
+//!   - asks gates whether their groups run;
 //!   - runs the nodes and writes the outputs.
 //!
 //!   It never allocates, frees, locks or makes a system call.
@@ -41,17 +43,30 @@
 //! **Delivery does not depend on how blocks are cut** when all of these hold:
 //! 1. every send arrives before it is due;
 //! 2. no event buffer refuses a push or defers an item;
-//! 3. plans are adopted with [`When::AtFrame`].
+//! 3. plans are adopted with [`When::AtFrame`];
+//! 4. no event reaches a suspended group member (those are dropped, counted
+//!    and replaced by [`ResetCause::Suspended`]).
 //!
 //! `Now`, `NowPlus`, late sends, refusals and deferrals are outside this
 //! guarantee.
 //!
 //! ## The lead
 //!
-//! A node's lead is `L - t(v)`: the graph's total latency minus the node's
-//! input arrival time. It is 0 for a node that reaches no application output.
+//! The lead seen through a connection `e` from node `u` to `w` is
+//! `latency(u) + tap(e) + lead(w)`, with the lead of an application output
+//! being 0. A node's lead is:
+//! 1. `L - t(u)` if it reaches an application output through **aligned**
+//!    connections only: the graph's total latency minus the node's input
+//!    arrival time;
+//! 2. the **largest** path value, if it reaches an output only through paths
+//!    that contain an unaligned connection (see [`Align`]); events and
+//!    parameters sent with [`Time::Heard`] to it are timed for its slowest
+//!    path;
+//! 3. 0 for a node that reaches no application output.
+//!
 //! It assumes the node's latency applies to its events and parameters as it
-//! does to its audio input. See [`Control::lead`].
+//! does to its audio input. See [`Control::lead`] and
+//! [`PlanInfo::max_lead`].
 //!
 //! ## Recommended settings for a music app
 //!
@@ -82,27 +97,41 @@
 //!   fades out while the new one fades in.
 //! - A node that leaves the graph is faded out as a ghost over
 //!   [`Config::fade_frames`] and then released. It is released at once if it
-//!   cannot be heard, or as soon as [`Node::is_silent`] says so.
+//!   cannot be heard, if it is asleep in a suspended group, or as soon as
+//!   [`Node::is_silent`] says so.
 //!
 //! **Connections**
 //! - Added audio connections fade in, and removed ones fade out.
-//! - A node may opt out with [`Node::fade_on_insert`], and a single connection
-//!   may opt out with [`ConnectOptions`].
+//! - A node may opt out with [`Node::fade_on_insert`], and separately for
+//!   replacements with [`Node::fade_on_replace`]. A single connection may opt
+//!   out with [`ConnectOptions`]. With [`Config::fade_first_plan`] false, the
+//!   first plan starts at full level.
 //! - When the fading capacity is full, `publish` refuses with
 //!   [`CompileError::FadeCapacity`]. A fade is never cut short.
+//! - [`Config::fade_placement`] chooses whether a fade sits where the
+//!   destination reads, or at the source before the delay.
 //!
 //! **Delay compensation**
-//! - Every path into a node is delayed so that its inputs line up with the
-//!   latest one.
-//! - A change of delay is a crossfade between the old and the new tap.
+//! - Every aligned path into a node is delayed so that its inputs line up
+//!   with the latest one. An unaligned connection is never delayed.
+//! - A change of delay is a crossfade between the old and the new tap. Under
+//!   [`TapCrossing::AtAdoption`] it crosses at the adoption frame, which a
+//!   node reads with [`Process::adopted_at`].
 //! - A delay line that must grow gets its larger ring allocated on the control
 //!   thread. The audio thread copies the history across in steps of at most
 //!   [`Config::max_block`] samples per line per block, and the old tap keeps
 //!   playing until the copy is complete.
-//! - The worst case is [`Config::worst_case_growth_blocks`] blocks, counting
-//!   the first block whose start is at or after the adoption point.
+//! - The worst case is [`Config::worst_case_growth_blocks`] blocks.
+//! - A tap that grows on a line without history reads by
+//!   [`Config::fresh_line`]: silence, history written ahead of adoption, or
+//!   the undelayed signal until the line is filled.
 //! - A delay over [`Config::max_delay_frames`] is refused by default. See
 //!   [`DelayOverflow`].
+//!
+//! **Groups**
+//! - A plan that changes a group's member set runs the group from its
+//!   adoption frame, waking it if it was suspended (counted). The gate decides
+//!   again at the next decision point. See [`Description::group`].
 //!
 //! ## Parameters
 //!
@@ -117,6 +146,8 @@
 //! - Changes are never dropped silently. A full queue returns
 //!   [`SendError::QueueFull`], and a full room for waiting changes returns
 //!   [`SendError::RoomFull`]. Each case is counted in [`Status`].
+//! - [`Config::param_visibility`] chooses whether a change at a run's first
+//!   frame is visible through [`Process::param`] in that run.
 //!
 //! ## Offline rendering, and bit-exactness
 //!
@@ -126,6 +157,10 @@
 //! - the same messages are drained in the same blocks;
 //! - the sequence of block lengths is the same, unless your nodes do not
 //!   depend on it;
+//! - with groups and [`Config::gate_period`] `None`, the sequence of call
+//!   lengths is the same, whatever your nodes do;
+//! - under [`TapCrossing::AtAdoption`], no adoption is counted late;
+//! - under [`FreshLine::Prefill`], no prefill is counted short;
 //! - the build and the machine are the same;
 //! - **the floating-point environment is the same.**
 //!
@@ -151,7 +186,8 @@
 //!
 //! `unsafe` is used only in:
 //! - the lock-free ring and mailbox;
-//! - the cells that hold node states, delay lines and audio-private records;
+//! - the cells that hold node states, delay lines, group slots and
+//!   audio-private records;
 //! - the split borrow of a plan's buffer arena.
 //!
 //! Each block states why it is sound. The protocols are checked with `loom`,
@@ -189,15 +225,20 @@ mod runner;
 mod loom_models;
 
 pub use crate::audio::{Audio, Io, Processed};
-pub use crate::config::{Config, DelayOverflow, Env};
-pub use crate::control::{Collected, Control, DeliveryStats, PushStats, Retract, Status, Stopped};
-pub use crate::desc::{ConnectOptions, Description};
+pub use crate::config::{
+    BusyRetap, Config, DelayOverflow, Env, FadePlacement, FreshLine, ParamVisibility, RunOrder,
+    SilentTurn, TapCrossing,
+};
+pub use crate::control::{
+    Collected, Control, DeliveryStats, GroupStats, PushStats, Retract, Status, Stopped,
+};
+pub use crate::desc::{Align, ConnectOptions, Description, EventConnectOptions, GroupId, NodeOptions};
 pub use crate::error::{CompileError, ConfigError, PublishError, SendError, TakeError};
 pub use crate::event::{
     EventIn, EventInputs, EventOutput, EventOutputs, Incoming, PushError, ResetCause,
 };
 pub use crate::ids::{Endpoint, NodeId, ParamIndex, PlanId, PortRef};
-pub use crate::node::{EventPorts, Node, Ports};
+pub use crate::node::{EventPorts, GateContext, Node, Ports, Resume};
 pub use crate::offline::Offline;
 pub use crate::plan::{PlanInfo, When};
 pub use crate::process::{Input, Inputs, Output, Outputs, ParamEvent, ParamValue, Parts, Process};

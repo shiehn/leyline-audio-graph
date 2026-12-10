@@ -32,10 +32,16 @@
 //! ring and is freed here. Each access to a shared cell cites a rule of
 //! `shared.rs`:
 //! - **R2**: control may touch slots that no plan in flight refers to. This
-//!   covers fresh slots before publishing, and released slots, including
-//!   event-edge slots and their rings.
+//!   covers fresh slots before publishing (states, edges, lines, event-edge
+//!   slots and group slots), and released slots, including event-edge slots
+//!   and their rings.
 //! - **R3**: control may touch the state cell of a ghost whose `GhostDone`
-//!   it has popped.
+//!   it has popped. An asleep ghost, or one absorbed into a group that
+//!   suspended, reaches control the same way.
+//!
+//! **Group slots** carry nothing to free. Control initialises a fresh one
+//! under R2 (running, not forced) and zeroes its counters; the book frees it
+//! when the last plan that refers to it comes back.
 //!
 //! **Event rings** are freed here in three cases: a released event-edge slot
 //! still holds one, a ring comes back through the return ring, or a plan
@@ -53,7 +59,7 @@ use core::marker::PhantomData;
 use crate::audio::{Audio, Io, Processed};
 use crate::compile::{Book, Init, Record, Released, Target};
 use crate::config::Config;
-use crate::desc::Description;
+use crate::desc::{Description, GroupId};
 use crate::error::{CompileError, ConfigError, PublishError, SendError, TakeError};
 use crate::ids::{NodeId, ParamIndex, PlanId};
 use crate::node::Node;
@@ -163,8 +169,17 @@ pub struct DeliveryStats {
     /// Events held behind earlier events of their connection after its delay
     /// shrank.
     pub events_held_for_order: u64,
-    /// Resets delivered, for edits and seeks.
+    /// Resets delivered, for edits, seeks and resumes.
     pub resets: u64,
+    /// Events that reached a member of a suspended group, from control or
+    /// through an event connection, and were dropped. The member reads one
+    /// [`ResetCause::Suspended`](crate::ResetCause::Suspended) per fed input
+    /// instead when it resumes.
+    pub events_dropped_suspended: u64,
+    /// Parameter changes due while their instance was suspended. They were
+    /// applied to its records (collapsed to the latest per parameter), and
+    /// not delivered as `param_events`. They are not counted as late.
+    pub params_applied_suspended: u64,
 }
 
 /// Counters of refused pushes, all since creation.
@@ -181,6 +196,19 @@ pub struct PushStats {
     pub out_of_run: u64,
 }
 
+/// Counters of one group, since its slot was created. See
+/// [`Control::group_stats`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GroupStats {
+    /// Runs the group spent suspended.
+    pub suspended_runs: u64,
+    /// Frames skipped while suspended.
+    pub frames_skipped: u64,
+    /// Times a plan changed the member set while the group was suspended.
+    pub wakes: u64,
+}
+
 /// A snapshot of the engine's state and counters, from
 /// [`Control::status`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -192,7 +220,9 @@ pub struct Status {
     pub pending: Option<PlanId>,
     /// The engine frame at the end of the last rendered call.
     pub frame: u64,
-    /// Plans adopted after their requested frame had passed.
+    /// Plans adopted after their requested frame had passed, including those
+    /// that waited for their delay lines to grow under
+    /// [`TapCrossing::AtAdoption`](crate::TapCrossing::AtAdoption).
     pub late_adoptions: u64,
     /// The total lateness of those adoptions, in frames.
     pub late_frames: u64,
@@ -217,6 +247,30 @@ pub struct Status {
     pub delivery: DeliveryStats,
     /// Refused pushes.
     pub pushes: PushStats,
+    /// Runs groups spent suspended, over every group.
+    pub suspended_runs: u64,
+    /// Frames groups skipped while suspended, over every group.
+    pub frames_skipped: u64,
+    /// Suspended groups woken by a plan: their member set changed, or they
+    /// vanished while members played on.
+    pub group_wakes: u64,
+    /// Adoptions that waited for their delay lines to finish growing, under
+    /// [`TapCrossing::AtAdoption`](crate::TapCrossing::AtAdoption). Those
+    /// scheduled with [`When::AtFrame`] are also counted late.
+    pub adoptions_waited_for_growth: u64,
+    /// Tap changes that reached a connection still fading, under
+    /// `TapCrossing::AtAdoption` and
+    /// [`BusyRetap::Defer`](crate::BusyRetap::Defer), and so crossed after
+    /// the adoption frame.
+    pub retaps_deferred: u64,
+    /// Fill crossfades that started after their plan's adoption frame, under
+    /// [`FreshLine::DirectUntilFilled`](crate::FreshLine::DirectUntilFilled)
+    /// or [`FreshLine::DirectUnlessFadingIn`](crate::FreshLine::DirectUnlessFadingIn).
+    pub fill_crossfades: u64,
+    /// Prefilled lines whose largest reading tap exceeded the time between
+    /// the take and the adoption, under
+    /// [`FreshLine::Prefill`](crate::FreshLine::Prefill).
+    pub prefill_short: u64,
 }
 
 /// What [`Control::collect`] freed since the previous call.
@@ -332,6 +386,10 @@ impl<N: Node> Control<N> {
     /// Call [`collect`](Self::collect) just before `check` for the two to
     /// agree.
     ///
+    /// It does not know the adoption time, so it does not make the checks
+    /// that depend on it ([`CompileError::GrowthTooSlow`],
+    /// [`CompileError::RetapWhileFading`]).
+    ///
     /// # Errors
     ///
     /// Returns the [`CompileError`] that `publish` would return.
@@ -350,8 +408,8 @@ impl<N: Node> Control<N> {
     /// **Steps**
     /// 1. It collects first, so that finished fades and returned slots are
     ///    known.
-    /// 2. It compiles. A refused description changes nothing, and is handed
-    ///    back inside the error.
+    /// 2. It compiles, and checks the plan against `when`. A refused
+    ///    description changes nothing, and is handed back inside the error.
     /// 3. It calls [`Node::make_state`] for every fresh node, on this thread,
     ///    before it changes anything. If `make_state` panics, the panic
     ///    propagates and the engine is as it was before the call, apart from
@@ -365,10 +423,13 @@ impl<N: Node> Control<N> {
     /// # Errors
     ///
     /// Returns a [`PublishError`] holding the [`CompileError`] and the
-    /// description. One case to know about:
-    /// [`CompileError::PlanPoolExhausted`] means every plan place is in
-    /// flight even after collecting. This happens only if the audio thread
-    /// has not run for a long time.
+    /// description. Cases to know about:
+    /// - [`CompileError::PlanPoolExhausted`] means every plan place is in
+    ///   flight even after collecting. This happens only if the audio thread
+    ///   has not run for a long time.
+    /// - [`CompileError::GrowthTooSlow`] and
+    ///   [`CompileError::RetapWhileFading`] depend on `when` and on the
+    ///   current frame.
     #[allow(clippy::result_large_err)] // the error hands the description back, by design
     pub fn publish(
         &mut self,
@@ -392,6 +453,12 @@ impl<N: Node> Control<N> {
                 });
             }
         };
+        if let Err(error) = self.book.check_when(&prepared, when, now) {
+            return Err(PublishError {
+                error,
+                description: desc,
+            });
+        }
         let before = if MUTANT_FREE_BEFORE_POP {
             self.book.base_slots()
         } else {
@@ -474,6 +541,16 @@ impl<N: Node> Control<N> {
                 free_event_ring(&mut self.book, &mut self.unreported, old, ring_bytes);
             }
         }
+        for fg in &init.groups {
+            // SAFETY: R2, as above: a fresh group slot from the book's free
+            // list, referred to only by the unpublished plan. The mailbox's
+            // Release hands it to the runner (R4).
+            unsafe { core.groups.init(fg.slot) };
+            // The counters are Relaxed atomics. No plan in flight refers to
+            // the slot, so the runner is not adding to them, and R4 publishes
+            // the zeroing with the slot.
+            core.stats.zero_group(fg.slot);
+        }
     }
 
     /// Refuses a [`Time::NowPlus`] offset at or above `max_block`.
@@ -513,6 +590,9 @@ impl<N: Node> Control<N> {
     ///   waits for that plan.
     /// - If the instance leaves or becomes a ghost first, the send is dropped
     ///   and counted.
+    /// - If it reaches the instance while its group is suspended, it is
+    ///   dropped and counted in `events_dropped_suspended` (see
+    ///   [`Description::group`]).
     ///
     /// **When.** Sends are kept in order and delivered at their absolute
     /// frames, whatever the block lengths (under the conditions in the crate
@@ -559,6 +639,8 @@ impl<N: Node> Control<N> {
     /// **Which instance.** As [`send`](Self::send). A change for an instance
     /// that exists only in a plan not yet adopted waits for that plan, and
     /// holds from the adoption point, or from its offset if that is later.
+    /// A change for an instance whose group is suspended is applied to its
+    /// records when it resumes, collapsed to the latest per parameter.
     ///
     /// # Errors
     ///
@@ -626,6 +708,10 @@ impl<N: Node> Control<N> {
     /// converted per node, so a heard-time reset lines up with each node's
     /// audio. Nodes read [`ResetCause::Seek`](crate::ResetCause::Seek).
     ///
+    /// A member of a suspended group does not read the seeks that fall while
+    /// it sleeps: the [`ResetCause::Suspended`](crate::ResetCause::Suspended)
+    /// it reads at resume subsumes them.
+    ///
     /// # Errors
     ///
     /// [`SendError::NoPlan`], [`SendError::OffsetOutOfRange`],
@@ -679,6 +765,23 @@ impl<N: Node> Control<N> {
         self.book.resolve(node).map(|t| t.lead)
     }
 
+    /// The counters of group `id` in the latest published plan, or `None` if
+    /// that plan has no such group.
+    ///
+    /// They count since the group's slot was created: they survive plan
+    /// changes while the group keeps its identity, and start at zero for a
+    /// group that is new in a plan.
+    #[must_use]
+    pub fn group_stats(&self, id: GroupId) -> Option<GroupStats> {
+        let slot = self.book.group_slot(id)?;
+        let c = self.engine.core.stats.group(slot);
+        Some(GroupStats {
+            suspended_runs: c.suspended_runs,
+            frames_skipped: c.frames_skipped,
+            wakes: c.wakes,
+        })
+    }
+
     /// Frees everything the audio thread has returned, and drops the states
     /// of ghosts that have finished fading.
     ///
@@ -717,6 +820,13 @@ impl<N: Node> Control<N> {
                 out_of_order: c.push_out_of_order,
                 out_of_run: c.push_out_of_run,
             },
+            suspended_runs: c.suspended_runs,
+            frames_skipped: c.frames_skipped,
+            group_wakes: c.group_wakes,
+            adoptions_waited_for_growth: c.adoptions_waited_for_growth,
+            retaps_deferred: c.retaps_deferred,
+            fill_crossfades: c.fill_crossfades,
+            prefill_short: c.prefill_short,
         }
     }
 
@@ -834,6 +944,9 @@ impl<N: Node> Control<N> {
 
     /// Frees a plan the runner will never touch again: returned through the
     /// ring, displaced in the mailbox, or taken from it at shutdown.
+    ///
+    /// The book releases its state, edge, line, event-edge and group slot
+    /// counts. Group slots carry nothing to drop.
     fn free_plan(&mut self, mut plan: Box<Plan<N>>) {
         if MUTANT_DROP_STATE_ON_RETIRE {
             for r in plan.refs.slots.iter() {
@@ -1425,6 +1538,48 @@ mod tests {
         );
         drop(control);
         assert_eq!(drops.load(StdOrdering::SeqCst), 2, "node 1's state, once");
+    }
+
+    #[test]
+    fn group_stats_follow_the_latest_plan() {
+        let drops = StdArc::new(StdAtomicUsize::new(0));
+        let (mut control, mut audio) = create::<Dc>(config()).expect("valid");
+        assert_eq!(control.group_stats(GroupId(3)), None, "nothing published");
+        let mut d = one(1, &drops);
+        d.add(NodeId(2), dc(&drops))
+            .connect_output(NodeId(2).port(0), 0)
+            .group(GroupId(3), NodeId(1), [NodeId(2)]);
+        control.publish(d, When::Asap).expect("compiles");
+        assert_eq!(render(&mut audio), (Processed::Rendered, [1.0; 8]));
+        assert_eq!(
+            control.group_stats(GroupId(3)),
+            Some(GroupStats::default()),
+            "the default gate runs its group"
+        );
+        assert_eq!(control.group_stats(GroupId(4)), None);
+        let s = control.status();
+        assert_eq!((s.suspended_runs, s.frames_skipped, s.group_wakes), (0, 0, 0));
+        control
+            .publish(one(1, &drops), When::Asap)
+            .expect("compiles");
+        assert_eq!(control.group_stats(GroupId(3)), None, "the group is gone");
+    }
+
+    #[test]
+    fn the_new_counters_start_at_zero() {
+        let (control, _audio) = create::<Dc>(config()).expect("valid");
+        let s = control.status();
+        assert_eq!(
+            (
+                s.adoptions_waited_for_growth,
+                s.retaps_deferred,
+                s.fill_crossfades,
+                s.prefill_short
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(s.delivery.events_dropped_suspended, 0);
+        assert_eq!(s.delivery.params_applied_suspended, 0);
     }
 
     // ===== sends, refusals and event rings =====

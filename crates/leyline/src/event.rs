@@ -49,6 +49,13 @@ pub enum ResetCause {
     /// [`Control::seek`](crate::Control::seek)), at a frame converted with
     /// this node's lead.
     Seek,
+    /// The instance resumes after a suspension of its group, at frame 0 of
+    /// its first run. Events that reached it while suspended were dropped and
+    /// counted (`DeliveryStats::events_dropped_suspended`). It subsumes the
+    /// seek and edit resets that fell during the suspension. See
+    /// [`Description::group`](crate::Description::group) for how far ahead
+    /// to wake a group that receives timed events.
+    Suspended,
 }
 
 /// The body of one item on an event input.
@@ -87,8 +94,8 @@ pub struct EventIn<E> {
     pub deferred: bool,
     /// The feed it came from: its position among the connections into this
     /// port, in description order. A control feed counts at the position of
-    /// [`connect_sends`](crate::Description::connect_sends). For `Seek` and
-    /// `Leaving` it is 0. Pushed items carry 0.
+    /// [`connect_sends`](crate::Description::connect_sends). For `Seek`,
+    /// `Leaving` and `Suspended` it is 0. Pushed items carry 0.
     pub feed: u16,
     /// The event or the reset.
     pub kind: Incoming<E>,
@@ -532,6 +539,16 @@ mod tests {
                 Incoming::Event(1),
             ]
         );
+    }
+
+    #[test]
+    fn a_suspended_reset_sorts_before_events_at_frame_zero() {
+        let mut items = [
+            (item(0, 1, Incoming::Event(9)), 0),
+            (item(0, 0, Incoming::Reset(ResetCause::Suspended)), 0),
+        ];
+        items.sort_by_key(|(e, seq)| e.order_key(*seq));
+        assert_eq!(items[0].0.kind, Incoming::Reset(ResetCause::Suspended));
     }
 
     #[test]

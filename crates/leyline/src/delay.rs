@@ -8,6 +8,11 @@
 //! - `pos` counts every frame ever written and wraps at `usize::MAX`. Ring
 //!   lengths divide `usize::MAX + 1`, so `frame & (len - 1)` stays correct
 //!   across the wrap, for rings of any length at once.
+//! - `written` counts the frames written since the line started, as a
+//!   saturating `u64`. It never wraps, and growth carries it across, because
+//!   growth carries the history across. It measures *valid history*: a read
+//!   at tap `d` of a run of `n` frames reads only frames the line holds when
+//!   `d + n <= written` (`FreshLine::DirectUntilFilled`).
 //! - The source writes each run right after it is produced.
 //! - A read at tap `d` for `n` frames returns frames `pos - n - d .. pos - d`.
 //!   This is valid while `d + n <= len`. The compiler sizes rings to hold the
@@ -20,28 +25,35 @@
 //! 1. **writes every new frame to both rings** from then on;
 //! 2. **copies the history** `[p0 - c, p0)` from the old ring to the new one,
 //!    oldest first, at most `max_block` frames per step. It takes one step per
-//!    chunk, at the chunk's start. `c` is the requested copy, clamped to the
-//!    old ring's length;
+//!    chunk, at the chunk's start, for every plan it holds that grows the
+//!    line, so a line grown by both its running and its scheduled plan takes
+//!    two steps. `c` is the requested copy, clamped to the old ring's length;
 //! 3. **installs the new ring** after the last step. The old ring goes back
 //!    to control.
 //!
-//! Until step 3, readers see the old ring with the old taps.
+//! Until step 3, readers see the old ring with the old taps. Installing is
+//! transparent to them: the copy covers every tap they read, and the new
+//! ring is longer.
 //!
 //! **Why no frame is overwritten before it is copied**
 //! - At step `k` (counted from 0), at most `k · B` frames have been written
 //!   since `p0`, because a chunk writes at most `B = max_block` frames.
 //! - The old ring therefore still holds every frame from `p0 + k·B - Lo` on,
 //!   where `Lo` is its length.
-//! - Step `k` copies from `p0 - c + k·B`. Since `c <= Lo`, that frame is
-//!   still intact.
+//! - Step `k` copies from `p0 - c + k·B`, or further on when more than one
+//!   step was taken in a chunk. Since `c <= Lo`, that frame is still intact.
 //!
-//! The copy takes `max(1, ceil(c / B))` steps, which
+//! The copy takes at most `max(1, ceil(c / B))` steps, which
 //! [`Config::worst_case_growth_blocks`](crate::Config::worst_case_growth_blocks)
 //! bounds.
 
 use crate::fade::{Dir, FadeTable, add_into, copy_into};
 use crate::plan::LineGrow;
 use crate::shared::newer;
+
+/// Mutant: the first contribution of a mix is added to the stale scratch
+/// instead of written.
+const MUTANT_MIX_FIRST_ADDS: bool = cfg!(leyline_mutant = "mix_first_adds");
 
 /// The gain a read is mixed with.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -50,14 +62,23 @@ pub(crate) enum Gain {
     Unity,
     /// A ramp in direction `Dir` at this position for the first sample.
     Ramp(Dir, u32),
+    /// The product of a level ramp (the first pair) and a crossfade ramp
+    /// (the second pair), each at its position for the first sample. See
+    /// [`FadeTable::mix2`].
+    Product(Dir, u32, Dir, u32),
 }
 
 impl Gain {
+    /// The gain `by` frames later.
     #[inline]
-    fn advanced(self, by: usize) -> Gain {
+    pub(crate) fn advanced(self, by: usize) -> Gain {
+        let by = u32::try_from(by).unwrap_or(u32::MAX);
         match self {
             Gain::Unity => Gain::Unity,
-            Gain::Ramp(dir, pos) => Gain::Ramp(dir, pos.saturating_add(by as u32)),
+            Gain::Ramp(dir, pos) => Gain::Ramp(dir, pos.saturating_add(by)),
+            Gain::Product(a, pa, b, pb) => {
+                Gain::Product(a, pa.saturating_add(by), b, pb.saturating_add(by))
+            }
         }
     }
 }
@@ -69,10 +90,12 @@ impl Gain {
 /// to a direct read.
 #[inline]
 pub(crate) fn mix_slice(fades: &FadeTable, dst: &mut [f32], src: &[f32], gain: Gain, first: bool) {
+    let first = first && !MUTANT_MIX_FIRST_ADDS;
     match gain {
         Gain::Unity if first => copy_into(dst, src),
         Gain::Unity => add_into(dst, src),
         Gain::Ramp(dir, pos) => fades.mix(dst, src, dir, pos, first),
+        Gain::Product(a, pa, b, pb) => fades.mix2(dst, src, (a, pa), (b, pb), first),
     }
 }
 
@@ -89,6 +112,22 @@ fn write_ring(ring: &mut [f32], pos: usize, src: &[f32]) {
     let first = src.len().min(len - at);
     ring[at..at + first].copy_from_slice(&src[..first]);
     ring[..src.len() - first].copy_from_slice(&src[first..]);
+}
+
+/// Writes `n` zeros into `ring` with the first at frame `pos`.
+fn zero_ring(ring: &mut [f32], pos: usize, n: usize) {
+    let len = ring.len();
+    if len == 0 {
+        return;
+    }
+    if n >= len {
+        ring.fill(0.0);
+        return;
+    }
+    let at = pos & (len - 1);
+    let first = n.min(len - at);
+    ring[at..at + first].fill(0.0);
+    ring[..n - first].fill(0.0);
 }
 
 /// A growth in progress.
@@ -113,6 +152,8 @@ pub(crate) struct Grown {
 pub(crate) struct Line {
     ring: Box<[f32]>,
     pos: usize,
+    /// Frames written since the line started, saturating.
+    written: u64,
     /// The last growth generation applied.
     generation: u32,
     growth: Option<Growth>,
@@ -124,18 +165,20 @@ impl Line {
         Line {
             ring: Box::default(),
             pos: 0,
+            written: 0,
             generation: 0,
             growth: None,
         }
     }
 
     /// A fresh line on `ring`, which control zeroed. Its length must be a
-    /// power of two.
+    /// power of two. Nothing has been written to it.
     pub(crate) fn fresh(ring: Box<[f32]>) -> Line {
         debug_assert!(ring.is_empty() || ring.len().is_power_of_two());
         Line {
             ring,
             pos: 0,
+            written: 0,
             generation: 0,
             growth: None,
         }
@@ -147,10 +190,29 @@ impl Line {
         self.ring.len()
     }
 
+    /// Frames written since the line started, saturating. Growth does not
+    /// change it.
+    #[inline]
+    pub(crate) fn written(&self) -> u64 {
+        self.written
+    }
+
     /// Whether a growth is in progress.
     #[cfg(test)]
     pub(crate) fn is_growing(&self) -> bool {
         self.growth.is_some()
+    }
+
+    /// Whether growth request `generation` is complete: it was started, and
+    /// its ring is installed (or a newer growth replaced it). A request not
+    /// yet started is not complete.
+    #[inline]
+    pub(crate) fn growth_done(&self, generation: u32) -> bool {
+        !newer(generation, self.generation)
+            && self
+                .growth
+                .as_ref()
+                .is_none_or(|g| g.generation != generation)
     }
 
     /// Writes one run, to the new ring as well while growing.
@@ -161,6 +223,21 @@ impl Line {
             write_ring(&mut g.ring, self.pos, src);
         }
         self.pos = self.pos.wrapping_add(src.len());
+        self.written = self.written.saturating_add(src.len() as u64);
+    }
+
+    /// Writes `n` frames of silence, to the new ring as well while growing.
+    ///
+    /// It is exactly [`write`](Self::write) of `n` zeros, without needing a
+    /// buffer of them.
+    #[inline]
+    pub(crate) fn write_zeros(&mut self, n: usize) {
+        zero_ring(&mut self.ring, self.pos, n);
+        if let Some(g) = self.growth.as_mut() {
+            zero_ring(&mut g.ring, self.pos, n);
+        }
+        self.pos = self.pos.wrapping_add(n);
+        self.written = self.written.saturating_add(n as u64);
     }
 
     /// Mixes the `dst.len()` frames delayed by `tap` into `dst`, with `gain`.
@@ -224,8 +301,9 @@ impl Line {
 
     /// One growth step: copies at most `max_block` frames of history.
     ///
-    /// Call it once per chunk, at the chunk's start. It returns the completed
-    /// growth when the new ring was installed by this step.
+    /// Call it once per chunk and per plan that grows the line, at the
+    /// chunk's start. It returns the completed growth when the new ring was
+    /// installed by this step.
     pub(crate) fn step(&mut self, max_block: usize) -> Option<Grown> {
         let g = self.growth.as_mut()?;
         let old = &self.ring;
@@ -255,12 +333,13 @@ impl Line {
         })
     }
 
-    /// Takes every ring out, and leaves an unused line. Control calls this,
-    /// and frees the rings.
+    /// Takes every ring out, and leaves an unused line with nothing written.
+    /// Control calls this, and frees the rings.
     pub(crate) fn take_rings(&mut self) -> (Box<[f32]>, Option<Box<[f32]>>) {
         let ring = core::mem::take(&mut self.ring);
         let growth = self.growth.take().map(|g| g.ring);
         self.pos = 0;
+        self.written = 0;
         self.generation = 0;
         (ring, growth)
     }
@@ -304,6 +383,27 @@ mod tests {
         for (i, d) in dst.iter().enumerate() {
             assert_eq!(*d, fades.gain(Dir::In, 2 + i as u32), "i = {i}");
         }
+    }
+
+    #[test]
+    fn a_product_continues_across_the_wrap() {
+        let fades = FadeTable::new(8);
+        let mut line = Line::fresh(zeros(8));
+        for _ in 0..3 {
+            line.write(&[1.0; 3]);
+        }
+        let mut dst = [0.0_f32; 4];
+        let gain = Gain::Product(Dir::In, 2, Dir::Out, 1);
+        line.mix_tap(&fades, &mut dst, 0, gain, true);
+        for (i, d) in dst.iter().enumerate() {
+            let i = i as u32;
+            let g = fades.gain(Dir::In, 2 + i) * fades.gain(Dir::Out, 1 + i);
+            assert_eq!(d.to_bits(), g.to_bits(), "i = {i}");
+        }
+        assert_eq!(
+            Gain::Product(Dir::In, 2, Dir::Out, 1).advanced(3),
+            Gain::Product(Dir::In, 5, Dir::Out, 4)
+        );
     }
 
     #[test]
@@ -440,5 +540,47 @@ mod tests {
         assert!(line.start_growth(&mut req).is_none());
         let grown = line.step(4).expect("installed at once");
         assert_eq!(grown.len, 16);
+    }
+
+    #[test]
+    fn written_counts_frames_and_survives_growth() {
+        let mut line = Line::fresh(zeros(8));
+        assert_eq!(line.written(), 0);
+        line.write(&[1.0; 4]);
+        line.write_zeros(3);
+        assert_eq!(line.written(), 7);
+        let mut req = LineGrow {
+            line: 0,
+            generation: 1,
+            ring: Some(zeros(32)),
+            copy: 8,
+        };
+        assert!(!line.growth_done(1), "not started");
+        assert!(line.start_growth(&mut req).is_none());
+        assert!(!line.growth_done(1), "in progress");
+        line.write(&[2.0; 4]);
+        assert_eq!(line.written(), 11);
+        let mut steps = 0;
+        while line.step(4).is_none() {
+            steps += 1;
+            assert!(steps < 4);
+        }
+        assert!(line.growth_done(1));
+        assert_eq!(line.written(), 11, "growth carries the count across");
+        let expect = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0];
+        assert_eq!(read(&line, 0, 11), expect);
+        let _ = line.take_rings();
+        assert_eq!(line.written(), 0, "an unused line has nothing written");
+    }
+
+    #[test]
+    fn writing_zeros_is_writing_silence() {
+        let mut line = Line::fresh(zeros(8));
+        line.write(&[5.0; 8]);
+        line.write_zeros(3);
+        assert_eq!(read(&line, 0, 4), vec![5.0, 0.0, 0.0, 0.0]);
+        line.write_zeros(20);
+        assert_eq!(read(&line, 0, 8), vec![0.0; 8], "longer than the ring");
+        assert_eq!(line.written(), 31);
     }
 }

@@ -10,8 +10,8 @@
 //! # Credits
 //!
 //! - Every event send and every parameter change takes a **credit** before it
-//!   is pushed. There are `timed_send_capacity` of them, one per entry of the
-//!   store, so the store never overflows. With none left, the message is
+//!   is pushed. There are `timed_send_capacity` of them, one per entry of
+//!   the store, so the store never overflows. With none left, the message is
 //!   refused with `SendError::RoomFull`.
 //! - Every reset marker takes a **seek credit**, one per place in the seek
 //!   ring. It comes back when every op is past the marker.
@@ -20,7 +20,7 @@
 //!   for the message is given back at once.
 //! - Only control takes credits. The runner gives them back, with Release, at
 //!   the end of each chunk, for every entry that left the store: delivered,
-//!   dropped, retracted or retired.
+//!   dropped, retracted, retired, applied at resume or collapsed.
 //!
 //! # The store
 //!
@@ -47,13 +47,40 @@
 //!   instance as a live node, when control no longer feeds its port, or when
 //!   its parameter index no longer exists.
 //!
+//! # Suspended instances (version 0.3)
+//!
+//! An instance asleep in a suspended group takes nothing from the store
+//! while it sleeps. What reaches it is handled by rule 5 of the design:
+//! - **At route time**, an event already past due for an asleep instance is
+//!   dropped and counted in `events_dropped_suspended`. A parameter change
+//!   for an asleep instance collapses the past-due changes of the same
+//!   `(instance, index)` to the latest one, by (frame, arrival); the others
+//!   leave the store and count in `params_applied_suspended`. A suspended
+//!   instance therefore holds at most one past-due change per index.
+//! - **At resume** at frame `r` ([`Pipeline::resume`]), every change due
+//!   before `r` is applied to the instance's records in (frame, arrival)
+//!   order, with `since` its own frame, and counted in
+//!   `params_applied_suspended`. They are not delivered as `param_events`.
+//!   Every event due before `r` is dropped and counted. Entries due at or
+//!   after `r` stay and are delivered normally. The seek markers before `r`
+//!   are skipped ([`Pipeline::skip_seeks`]): the `Suspended` reset subsumes
+//!   them.
+//!
+//! # Parameter visibility (version 0.3)
+//!
+//! Under `ParamVisibility::FromRunStart`, a gate's decision sees the changes
+//! `take_params` will deliver at frame 0 of the run, neither late nor
+//! deferred. [`Pipeline::peek_params`] finds exactly those, with the same
+//! walk and room, and removes nothing. [`apply_run_start`] applies the same
+//! selection from an op's delivered `param_events`.
+//!
 //! # The seek ring
 //!
 //! Markers wait in a ring of `seek_queue_len`. Each op takes each marker
 //! once (a per-slot sequence number), at the marker's frame converted with
 //! its lead. A marker retires, and its seek credit comes back, at the end of
 //! the first chunk that ends after its frame: no lead is negative, so every
-//! op that ran took it by then.
+//! op that ran took it by then, and every asleep op skips it at resume.
 //!
 //! # Why messages address an instance
 //!
@@ -110,6 +137,22 @@ const MUTANT_SEND_TO_GHOST: bool = cfg!(leyline_mutant = "send_to_ghost");
 const MUTANT_SEEK_UNCONVERTED: bool = cfg!(leyline_mutant = "seek_unconverted");
 /// Mutant: a ramp is delivered as a step to its target.
 const MUTANT_RAMP_DROPPED: bool = cfg!(leyline_mutant = "ramp_frames_dropped");
+/// Mutant: the changes due during a suspension leave the store at resume
+/// without being applied to the records.
+const MUTANT_SUSPENDED_PARAM_DROPPED: bool = cfg!(leyline_mutant = "suspended_param_dropped");
+/// Mutant: events due during a suspension are kept, and delivered late at
+/// resume, instead of dropped.
+const MUTANT_SUSPENDED_EVENTS_DELIVERED: bool =
+    cfg!(leyline_mutant = "suspended_events_delivered");
+/// Mutant: events dropped for a suspended instance are not counted.
+const MUTANT_SUSPENDED_DROP_UNCOUNTED: bool = cfg!(leyline_mutant = "suspended_drop_uncounted");
+/// Mutant: at resume, events due at or after the resume frame are dropped
+/// too.
+const MUTANT_SUSPENDED_WAKE_EVENT_DROPPED: bool =
+    cfg!(leyline_mutant = "suspended_wake_event_dropped");
+/// Mutant: under `FromRunStart`, the frame-0 changes are not applied before
+/// the node runs.
+const MUTANT_PARAM_VISIBILITY_IGNORED: bool = cfg!(leyline_mutant = "param_visibility_ignored");
 
 /// "No entry" in the list links.
 const NIL: u32 = u32::MAX;
@@ -350,6 +393,34 @@ pub(crate) struct Window {
     pub(crate) start: u64,
     /// The engine frame after the run's last sample.
     pub(crate) end: u64,
+}
+
+/// One instance's parameter records, borrowed for an update.
+pub(crate) struct ParamRecords<'a> {
+    /// Each parameter's target.
+    pub(crate) params: &'a mut [f64],
+    /// Each parameter's last ramp length.
+    pub(crate) ramps: &'a mut [u32],
+    /// The engine frame of each parameter's last change.
+    pub(crate) since: &'a mut [u64],
+}
+
+impl ParamRecords<'_> {
+    /// Records change `change` of parameter `index`, started at engine frame
+    /// `at`. An index past the records is ignored.
+    #[inline]
+    pub(crate) fn record(&mut self, index: ParamIndex, change: Change, at: u64) {
+        let i = usize::from(index);
+        if let Some(p) = self.params.get_mut(i) {
+            *p = change.target();
+        }
+        if let Some(r) = self.ramps.get_mut(i) {
+            *r = change.frames();
+        }
+        if let Some(s) = self.since.get_mut(i) {
+            *s = at;
+        }
+    }
 }
 
 // ===== the store =====
@@ -624,8 +695,22 @@ impl<E: Copy> Pipeline<E> {
         }
     }
 
-    /// Places every newly collected message for the chunk `c`.
+    /// Places every newly collected message for the chunk `c`, as if no
+    /// instance were asleep.
     pub(crate) fn route(&mut self, c: &Chunk<'_>, d: &mut DeliveryStats) {
+        self.route_with(c, &|_| false, d);
+    }
+
+    /// Places every newly collected message for the chunk `c`. `asleep`
+    /// tells whether the instance in a state slot is asleep in a suspended
+    /// group: its past-due events are dropped and counted, and its past-due
+    /// parameter changes collapse per index.
+    pub(crate) fn route_with(
+        &mut self,
+        c: &Chunk<'_>,
+        asleep: &dyn Fn(u32) -> bool,
+        d: &mut DeliveryStats,
+    ) {
         let mut inbox = core::mem::take(&mut self.inbox);
         if MUTANT_RETRACT_FIRST {
             for (msg, _) in &inbox {
@@ -636,7 +721,7 @@ impl<E: Copy> Pipeline<E> {
         }
         for (msg, seq) in inbox.drain(..) {
             match msg {
-                Msg::Send(t) => self.place(c, t, seq, d),
+                Msg::Send(t) => self.place(c, t, seq, asleep, d),
                 Msg::Retract(r) => {
                     if !MUTANT_RETRACT_FIRST {
                         self.retract(c, &r, d);
@@ -648,7 +733,14 @@ impl<E: Copy> Pipeline<E> {
         self.inbox = inbox;
     }
 
-    fn place(&mut self, c: &Chunk<'_>, t: Timed<E>, seq: u64, d: &mut DeliveryStats) {
+    fn place(
+        &mut self,
+        c: &Chunk<'_>,
+        t: Timed<E>,
+        seq: u64,
+        asleep: &dyn Fn(u32) -> bool,
+        d: &mut DeliveryStats,
+    ) {
         let in_cur = c.cur.is_some_and(|l| live(l, t.slot, t.inc, &t.body));
         let in_next = c.next.is_some_and(|l| live(l, t.slot, t.inc, &t.body));
         let newest = c.next.or(c.cur).map(|l| l.id());
@@ -677,6 +769,20 @@ impl<E: Copy> Pipeline<E> {
                 }
             }
         };
+        let sleeping = (in_cur || in_next) && asleep(t.slot);
+        if sleeping
+            && matches!(t.body, Body::Event { .. })
+            && !MUTANT_SUSPENDED_EVENTS_DELIVERED
+            && !matches!(due, Due::Unfixed(_))
+            && proc_frame(due, lead_of(c, t.slot, t.inc)) < c.start
+        {
+            // Already past due for an asleep instance: certainly dropped.
+            if !MUTANT_SUSPENDED_DROP_UNCOUNTED {
+                d.events_dropped_suspended += 1;
+            }
+            self.owed += 1;
+            return;
+        }
         let Some(i) = self.free.pop() else {
             // By the credits, never: a slot is free for every message.
             Self::gone(d, &t.body);
@@ -698,6 +804,62 @@ impl<E: Copy> Pipeline<E> {
         self.insert(i);
         if MUTANT_CREDIT_EARLY {
             self.owed += 1;
+        }
+        if sleeping && let Body::Param { index, .. } = t.body {
+            self.compact(c, t.slot, t.inc, index, d);
+        }
+    }
+
+    /// Collapses the past-due changes of parameter `index` of the asleep
+    /// instance `(slot, inc)` to the latest one by (frame, arrival). The
+    /// others leave the store, counted as applied while suspended: applying
+    /// them in order at resume would leave the latest in the records.
+    fn compact(
+        &mut self,
+        c: &Chunk<'_>,
+        slot: u32,
+        inc: u32,
+        index: ParamIndex,
+        d: &mut DeliveryStats,
+    ) {
+        let Some(l) = self.lists.get(slot as usize).copied() else {
+            return;
+        };
+        let lead = lead_of(c, slot, inc);
+        let start = c.start;
+        let hit = |e: &Entry<E>| {
+            e.inc == inc
+                && matches!(e.body, Some(Body::Param { index: i, .. }) if i == index)
+                && proc_frame(e.due, lead) < start
+        };
+        let mut best: Option<(u64, u64, u32)> = None;
+        for ends in l {
+            let mut i = ends[0];
+            while i != NIL {
+                let e = self.ent(i);
+                if hit(&e) {
+                    let key = (proc_frame(e.due, lead), e.seq);
+                    if best.is_none_or(|b| key > (b.0, b.1)) {
+                        best = Some((key.0, key.1, i));
+                    }
+                }
+                i = e.next;
+            }
+        }
+        let Some((_, _, keep)) = best else {
+            return;
+        };
+        for k in 0..2 {
+            let mut i = self.lists[slot as usize][k][0];
+            while i != NIL {
+                let e = self.ent(i);
+                let next = e.next;
+                if i != keep && hit(&e) {
+                    self.release(i);
+                    d.params_applied_suspended += 1;
+                }
+                i = next;
+            }
         }
     }
 
@@ -832,6 +994,13 @@ impl<E: Copy> Pipeline<E> {
             emit(f.saturating_sub(start) as u32, f < start);
             *seen = m.seq;
         }
+    }
+
+    /// Marks every marker that slot `slot` would take before engine frame
+    /// `before`, at lead `lead`, as taken, without delivering it. A resuming
+    /// instance calls it: its `Suspended` reset subsumes those seeks.
+    pub(crate) fn skip_seeks(&mut self, slot: u32, lead: u64, before: u64) {
+        self.take_seeks(slot, lead, before, before, |_, _| {});
     }
 
     /// Ends a chunk that ended at engine frame `end`: retires the markers
@@ -974,6 +1143,106 @@ impl<E: Copy> Pipeline<E> {
         });
     }
 
+    /// Hands `apply` each parameter change that
+    /// [`take_params`](Self::take_params) with the same window and the same
+    /// effective room `cap` would deliver at frame 0 neither late nor
+    /// deferred, in delivery order, with its engine frame. It removes and
+    /// flags nothing.
+    ///
+    /// `cap` must be the room `take_params` will use: the smaller of its
+    /// `cap` and its output's capacity. Nothing touches the slot's lists
+    /// between the two calls, so the selection is identical.
+    pub(crate) fn peek_params(
+        &mut self,
+        w: &Window,
+        cap: usize,
+        mut apply: impl FnMut(ParamIndex, Change, u64),
+    ) {
+        let start = w.start;
+        let mut n = 0_usize;
+        self.walk(w, |e, frame| {
+            let Some(Body::Param { index, change }) = e.body else {
+                return Act::Skip;
+            };
+            let late = e.late || (!e.deferred && frame < start);
+            if n >= cap {
+                return Act::Skip;
+            }
+            if late && MUTANT_LATE_DROPPED {
+                return Act::Skip;
+            }
+            n += 1;
+            if !late && !e.deferred && frame == start {
+                let change = if MUTANT_RAMP_DROPPED {
+                    Change::Step(change.target())
+                } else {
+                    change
+                };
+                apply(index, change, frame);
+            }
+            Act::Skip
+        });
+    }
+
+    /// Resumes the instance of `w` at engine frame `w.start` after a
+    /// suspension.
+    ///
+    /// - Every parameter change due before `w.start` is applied to `rec` in
+    ///   (frame, arrival) order, with `since` its own frame, and leaves the
+    ///   store, counted in `params_applied_suspended`.
+    /// - Every event due before `w.start` is dropped, counted in
+    ///   `events_dropped_suspended`.
+    /// - Entries due at or after `w.start` stay.
+    ///
+    /// `w.end` is ignored. Returns the changes applied and the events
+    /// dropped.
+    pub(crate) fn resume(
+        &mut self,
+        w: &Window,
+        rec: ParamRecords<'_>,
+        d: &mut DeliveryStats,
+    ) -> (u32, u32) {
+        let mut rec = rec;
+        let r = w.start;
+        let walk_w = Window {
+            end: if MUTANT_SUSPENDED_WAKE_EVENT_DROPPED {
+                u64::MAX
+            } else {
+                r
+            },
+            ..*w
+        };
+        let (mut applied, mut dropped) = (0_u32, 0_u32);
+        self.walk(&walk_w, |e, frame| match e.body {
+            Some(Body::Param { index, change }) => {
+                if frame >= r {
+                    return Act::Skip;
+                }
+                if !MUTANT_SUSPENDED_PARAM_DROPPED {
+                    rec.record(index, change, frame);
+                }
+                applied += 1;
+                d.params_applied_suspended += 1;
+                Act::Take
+            }
+            Some(Body::Event { .. }) => {
+                if MUTANT_SUSPENDED_EVENTS_DELIVERED {
+                    return Act::Skip;
+                }
+                if frame >= r && !MUTANT_SUSPENDED_WAKE_EVENT_DROPPED {
+                    return Act::Skip;
+                }
+                dropped += 1;
+                if !MUTANT_SUSPENDED_DROP_UNCOUNTED {
+                    d.events_dropped_suspended += 1;
+                }
+                Act::Take
+            }
+            None => Act::Skip,
+        });
+        (applied, dropped)
+    }
+
     /// Hands `emit` the events of `w` for event input `port`, at most
     /// `room`, as items of feed `feed`. The rest stay, deferred. Returns how
     /// many it handed.
@@ -1113,6 +1382,36 @@ pub(crate) fn apply_events(
     }
 }
 
+/// Under `ParamVisibility::FromRunStart`, records the changes of a run that
+/// started at engine frame `run_frame` that fall at its first frame and are
+/// neither late nor deferred, before the node runs.
+///
+/// They stay in `events`, so the node still sees them in `param_events` at
+/// frame 0, and `apply_events` after the run records them again, to the
+/// same values.
+#[inline]
+pub(crate) fn apply_run_start(
+    params: &mut [f64],
+    ramps: &mut [u32],
+    since: &mut [u64],
+    run_frame: u64,
+    events: &[ParamEvent],
+) {
+    if MUTANT_PARAM_VISIBILITY_IGNORED {
+        return;
+    }
+    let mut rec = ParamRecords {
+        params,
+        ramps,
+        since,
+    };
+    for e in events.iter().take_while(|e| e.frame == 0) {
+        if !e.late && !e.deferred {
+            rec.record(e.index, e.change, run_frame);
+        }
+    }
+}
+
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
@@ -1239,6 +1538,17 @@ mod tests {
             self.rx.route(&c, &mut self.d);
         }
 
+        fn route_asleep(&mut self, cur: &Fake, start: u64) {
+            self.rx.collect();
+            let c = Chunk {
+                cur: Some(cur as &dyn Lookup),
+                next: None,
+                split: None,
+                start,
+            };
+            self.rx.route_with(&c, &|_| true, &mut self.d);
+        }
+
         fn params(&mut self, w: &Window, cap: usize) -> Vec<ParamEvent> {
             let mut out = Vec::with_capacity(cap);
             self.rx.take_params(w, cap, &mut out, &mut self.d);
@@ -1250,6 +1560,19 @@ mod tests {
             self.rx
                 .take_events(w, 0, 0, 16, &mut self.d, |e| out.push(e));
             out
+        }
+
+        fn resume(&mut self, slot: u32, r: u64) -> ([f64; 2], [u32; 2], [u64; 2], (u32, u32)) {
+            let mut params = [0.0; 2];
+            let mut ramps = [0_u32; 2];
+            let mut since = [0_u64; 2];
+            let rec = ParamRecords {
+                params: &mut params,
+                ramps: &mut ramps,
+                since: &mut since,
+            };
+            let got = self.rx.resume(&win(slot, 0, r, r), rec, &mut self.d);
+            (params, ramps, since, got)
         }
 
         fn end(&mut self, end: u64) {
@@ -1436,6 +1759,30 @@ mod tests {
     }
 
     #[test]
+    fn a_resuming_slot_skips_the_markers_before_its_resume() {
+        let mut r = rig(8, 8);
+        assert!(r.seeks.try_reserve());
+        assert_eq!(
+            r.tx.send(
+                Msg::Reset {
+                    at: Time::Heard(100)
+                },
+                None,
+                &r.stats
+            ),
+            Ok(())
+        );
+        r.route(None, None, None, 0);
+        r.rx.skip_seeks(1, 40, 70);
+        let mut seen = Vec::new();
+        r.rx.take_seeks(1, 40, 64, 128, |f, late| seen.push((1, f, late)));
+        assert!(seen.is_empty(), "the marker at 60 was subsumed");
+        r.rx.skip_seeks(2, 0, 70);
+        r.rx.take_seeks(2, 0, 64, 128, |f, late| seen.push((2, f, late)));
+        assert_eq!(seen, vec![(2, 36, false)], "a marker at or after resume stays");
+    }
+
+    #[test]
     fn a_full_ring_refuses_and_returns_the_credit() {
         let mut r = rig(2, 8);
         assert_eq!(r.send(param(1, Time::Now, 0.0)), Ok(()));
@@ -1503,5 +1850,150 @@ mod tests {
         let ramp = [ev(5, Change::Ramp { to: 3.0, frames: 8 })];
         apply_events(&mut params, &mut ramps, &mut since, 200, &ramp);
         assert_eq!((params, ramps, since), ([3.0, 0.0], [8, 0], [205, 0]));
+    }
+
+    #[test]
+    fn run_start_application_takes_frame_zero_changes_that_are_on_time() {
+        let ev = |frame, index, value, late, deferred| ParamEvent {
+            frame,
+            index,
+            change: Change::Ramp {
+                to: value,
+                frames: 4,
+            },
+            late,
+            deferred,
+        };
+        let mut params = [0.0, 0.0, 0.0];
+        let mut ramps = [0_u32; 3];
+        let mut since = [0_u64; 3];
+        let events = [
+            ev(0, 0, 9.0, true, false),
+            ev(0, 1, 8.0, false, true),
+            ev(0, 2, 1.0, false, false),
+            ev(3, 2, 2.0, false, false),
+        ];
+        apply_run_start(&mut params, &mut ramps, &mut since, 64, &events);
+        assert_eq!(params, [0.0, 0.0, 1.0], "late and deferred are not early");
+        assert_eq!((ramps[2], since[2]), (4, 64));
+        apply_events(&mut params, &mut ramps, &mut since, 64, &events[2..3]);
+        assert_eq!((params[2], ramps[2], since[2]), (1.0, 4, 64), "idempotent");
+    }
+
+    #[test]
+    fn resume_applies_changes_in_order_and_drops_earlier_events() {
+        let mut r = rig(8, 8);
+        let p = Fake {
+            id: 1,
+            live: &[(1, 1, 0)],
+            fed: true,
+        };
+        assert_eq!(r.send(param(1, Time::Processing(20), 2.0)), Ok(()));
+        let ramp = Msg::Send(Timed {
+            slot: 1,
+            inc: 1,
+            plan: 1,
+            at: Time::Processing(10),
+            body: Body::Param {
+                index: 1,
+                change: Change::Ramp {
+                    to: 0.5,
+                    frames: 100,
+                },
+            },
+        });
+        assert_eq!(r.send(ramp), Ok(()));
+        assert_eq!(r.send(param(1, Time::Processing(10), 1.0)), Ok(()));
+        assert_eq!(r.send(event(1, Time::Processing(15), 7)), Ok(()));
+        assert_eq!(r.send(event(1, Time::Processing(30), 8)), Ok(()));
+        assert_eq!(r.send(param(1, Time::Processing(40), 4.0)), Ok(()));
+        r.route(Some(&p), None, None, 0);
+        let (params, ramps, since, got) = r.resume(1, 30);
+        assert_eq!(got, (3, 1));
+        assert_eq!(params, [2.0, 0.5], "the latest change wins");
+        assert_eq!(ramps, [0, 100]);
+        assert_eq!(since, [20, 10], "each change keeps its own frame");
+        assert_eq!(
+            (r.d.params_applied_suspended, r.d.events_dropped_suspended),
+            (3, 1)
+        );
+        assert_eq!(r.rx.stored(), 2, "entries at or after the resume stay");
+        let ev = r.events(&win(1, 0, 30, 64));
+        assert_eq!(ev.len(), 1);
+        assert_eq!((ev[0].frame, ev[0].late), (0, false), "the waking event");
+        let got = r.params(&win(1, 0, 30, 64), 8);
+        assert_eq!(frames(&got), vec![(10, 4.0, false, false)]);
+        r.end(64);
+        assert_eq!(r.credits.available(), 8);
+    }
+
+    #[test]
+    fn changes_for_an_asleep_instance_collapse_per_index_at_route_time() {
+        let mut r = rig(8, 8);
+        let p = Fake {
+            id: 1,
+            live: &[(1, 1, 0)],
+            fed: true,
+        };
+        assert_eq!(r.send(param(1, Time::Processing(10), 1.0)), Ok(()));
+        assert_eq!(r.send(param(1, Time::Processing(20), 2.0)), Ok(()));
+        assert_eq!(r.send(param(1, Time::Processing(20), 2.5)), Ok(()));
+        assert_eq!(r.send(param(1, Time::Processing(150), 3.0)), Ok(()));
+        r.route_asleep(&p, 100);
+        assert_eq!(r.rx.stored(), 2, "one past-due change, and the future one");
+        assert_eq!(r.d.params_applied_suspended, 2);
+        r.end(164);
+        assert_eq!(r.credits.available(), 6);
+        let (params, _, since, got) = r.resume(1, 200);
+        assert_eq!(got, (2, 0));
+        assert_eq!((params[0], since[0]), (3.0, 150));
+        assert_eq!(r.d.params_applied_suspended, 4);
+    }
+
+    #[test]
+    fn a_past_due_event_for_an_asleep_instance_is_dropped_at_route_time() {
+        let mut r = rig(8, 8);
+        let p = Fake {
+            id: 1,
+            live: &[(1, 1, 0)],
+            fed: true,
+        };
+        assert_eq!(r.send(event(1, Time::Processing(50), 1)), Ok(()));
+        assert_eq!(r.send(event(1, Time::Processing(150), 2)), Ok(()));
+        assert_eq!(r.send(event(1, Time::Now, 3)), Ok(()));
+        r.route_asleep(&p, 100);
+        assert_eq!(r.d.events_dropped_suspended, 1);
+        assert_eq!(r.rx.stored(), 2, "due at or after the chunk start stays");
+        r.end(164);
+        assert_eq!(r.credits.available(), 7);
+    }
+
+    #[test]
+    fn the_peek_finds_exactly_the_on_time_frame_zero_changes() {
+        let mut r = rig(8, 8);
+        let p = Fake {
+            id: 1,
+            live: &[(1, 1, 0)],
+            fed: true,
+        };
+        for (f, v) in [(64, 1.0), (64, 2.0), (70, 3.0), (10, 0.5)] {
+            assert_eq!(r.send(param(1, Time::Processing(f), v)), Ok(()));
+        }
+        r.route(Some(&p), None, None, 64);
+        let w = win(1, 0, 64, 128);
+        let mut seen = Vec::new();
+        r.rx.peek_params(&w, 8, |i, c, f| seen.push((i, c.target(), f)));
+        assert_eq!(seen, vec![(0, 1.0, 64), (0, 2.0, 64)]);
+        assert_eq!(r.rx.stored(), 4, "the peek removes nothing");
+        seen.clear();
+        r.rx.peek_params(&w, 2, |i, c, f| seen.push((i, c.target(), f)));
+        assert_eq!(seen, vec![(0, 1.0, 64)], "the late change takes room first");
+        let got = r.params(&w, 2);
+        assert_eq!(
+            frames(&got),
+            vec![(0, 0.5, true, false), (0, 1.0, false, false)],
+            "and take_params delivers the same selection"
+        );
+        assert_eq!(r.d.params_deferred, 0, "the peek flagged nothing");
     }
 }

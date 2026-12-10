@@ -2,18 +2,29 @@
 //! a plan's event arena.
 //!
 //! **Intervals.** Each mono buffer value lives over a closed interval of
-//! levels:
-//! - it starts at the level whose node, or feed, writes it;
-//! - it ends at the last level that reads it.
+//! *ticks*:
+//! - it starts at the tick whose node, or feed, writes it;
+//! - it ends at the last tick that reads it.
 //!
-//! **The rule.** A buffer freed after level `L` may be reused only by a value
-//! defined at a level strictly greater than `L`. Two consequences follow:
-//! - two values defined at one level never share a buffer;
+//! **Ticks.** The application input feeds are tick 0. After that there are
+//! two clocks:
+//! - **levels**, for a plan whose ops run level by level (no groups, under
+//!   `RunOrder::Levels`): a node of level `l` is at tick `l + 1`;
+//! - **run positions** (version 0.3), for any other plan: op `k` of the run
+//!   order is at tick `k + 1` (see [`positions`]).
+//!
+//! The algorithm and its argument are the same for both: only the clock
+//! differs. A plan without groups under `RunOrder::Levels` keeps level
+//! liveness, so its buffer count is version 0.2's.
+//!
+//! **The rule.** A buffer freed after tick `L` may be reused only by a value
+//! defined at a tick strictly greater than `L`. Two consequences follow:
+//! - two values defined at one tick never share a buffer;
 //! - a node's outputs never alias anything it reads.
 //!
 //! **Optimality.** The intervals form an interval graph. Greedy assignment in
 //! order of start uses exactly as many buffers as the largest number of
-//! intervals alive at one level, which is the minimum [Golumbic 1980].
+//! intervals alive at one tick, which is the minimum [Golumbic 1980].
 //!
 //! **The event arena** is not shared by liveness: each event output and each
 //! event input gets a region of its own, back to back, so no two regions of
@@ -22,14 +33,14 @@
 use core::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use crate::plan::Span;
+use crate::plan::{NONE, Span};
 
-/// A closed interval of levels, `def ..= end`.
+/// A closed interval of ticks, `def ..= end`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Interval {
-    /// The level that writes the value.
+    /// The tick that writes the value.
     pub(crate) def: u32,
-    /// The last level that reads it. It is never below `def`.
+    /// The last tick that reads it. It is never below `def`.
     pub(crate) end: u32,
 }
 
@@ -69,11 +80,23 @@ pub(crate) fn assign(intervals: &[Interval], first: u32) -> (Vec<u32>, u32) {
     (out, next)
 }
 
+/// The run-position tick of every node of a graph of `total` nodes: op `k`
+/// of `order` is at tick `k + 1`, leaving tick 0 to the feeds. A node not in
+/// `order` gets `NONE`.
+pub(crate) fn positions(order: &[u32], total: usize) -> Vec<u32> {
+    let mut pos = vec![NONE; total];
+    for (k, &x) in order.iter().enumerate() {
+        pos[x as usize] = k as u32 + 1;
+    }
+    pos
+}
+
 /// The room, in items, of an event input's region:
 /// - `per_output` for each undelayed node feed, whose pushes it may copy;
 /// - `per_input`, if it has a waiting source (a feed through a ring, or
 ///   control's feed);
-/// - `1 + seeks` for resets: one edit reset and one per queued seek.
+/// - `1 + seeks` for resets: one edit or suspension reset and one per queued
+///   seek.
 pub(crate) fn event_input_room(
     node_feeds: usize,
     waiting: bool,
@@ -183,6 +206,32 @@ mod tests {
                 .unwrap_or(0);
             assert_eq!(count as usize - 1, clique);
         }
+    }
+
+    #[test]
+    fn positions_count_from_one_in_run_order() {
+        assert_eq!(positions(&[2, 0, 1], 4), vec![2, 3, 1, NONE]);
+        assert!(positions(&[], 2).iter().all(|&p| p == NONE));
+    }
+
+    /// Two chains `a -> b` and `c -> d`, all four nodes on levels 0 and 1, run
+    /// as `a, b, c, d` (b and its group run before c). Over positions, `a`'s
+    /// output dies at `b` and can be reused by `c`'s, which level liveness
+    /// cannot do; the assignment stays sound.
+    #[test]
+    fn run_positions_reuse_across_one_level() {
+        let pos = positions(&[0, 1, 2, 3], 4);
+        let ivs = [
+            iv(pos[0], pos[1]),
+            iv(pos[1], pos[1]),
+            iv(pos[2], pos[3]),
+            iv(pos[3], pos[3]),
+        ];
+        let (bufs, count) = assign(&ivs, 1);
+        assert_eq!(count, 3);
+        assert_eq!(bufs[0], bufs[2], "a's buffer is free when c runs");
+        let by_level = [iv(1, 2), iv(2, 2), iv(1, 2), iv(2, 2)];
+        assert_eq!(assign(&by_level, 1).1, 5);
     }
 
     #[test]

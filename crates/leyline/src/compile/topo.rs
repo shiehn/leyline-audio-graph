@@ -1,15 +1,16 @@
 //! Graph algorithms for the compiler:
-//! - Kahn's topological sort [Kahn 1962];
+//! - Kahn's topological sort [Kahn 1962], plain and with priorities;
 //! - extraction of one cycle;
 //! - Tarjan's strongly connected components [Tarjan 1972];
 //! - longest-path levels [Sugiyama et al. 1981];
 //! - reverse reachability.
 //!
 //! All of them are iterative, so a deep graph cannot overflow the stack.
-//! All of them are deterministic: ties go to the lower index, and successors
-//! are visited in the order their edges were given.
+//! All of them are deterministic: ties go to the lower index (or the lower
+//! key), and successors are visited in the order their edges were given.
 
-use std::collections::VecDeque;
+use core::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 
 /// A directed graph, or any grouping of items by key, in compressed sparse
 /// row form.
@@ -88,6 +89,43 @@ pub(crate) fn kahn(g: &Csr) -> Result<Vec<u32>, Vec<bool>> {
             *d -= 1;
             if *d == 0 {
                 queue.push_back(s);
+            }
+        }
+    }
+    if order.len() == n {
+        Ok(order)
+    } else {
+        Err(indeg.iter().map(|&d| d > 0).collect())
+    }
+}
+
+/// Kahn's algorithm with priorities: among the nodes ready to run, the one
+/// with the smallest `(key(v), v)` runs first.
+///
+/// The compiler uses it over the graph with each group contracted to one
+/// unit, keyed by (lowest member level, lowest index). The error is as for
+/// [`kahn`].
+pub(crate) fn kahn_by<K: Ord + Copy>(
+    g: &Csr,
+    key: impl Fn(u32) -> K,
+) -> Result<Vec<u32>, Vec<bool>> {
+    let n = g.len();
+    let mut indeg = vec![0_u32; n];
+    for &t in &g.targets {
+        indeg[t as usize] += 1;
+    }
+    let mut ready: BinaryHeap<Reverse<(K, u32)>> = (0..n as u32)
+        .filter(|&v| indeg[v as usize] == 0)
+        .map(|v| Reverse((key(v), v)))
+        .collect();
+    let mut order = Vec::with_capacity(n);
+    while let Some(Reverse((_, v))) = ready.pop() {
+        order.push(v);
+        for &s in g.succ(v as usize) {
+            let d = &mut indeg[s as usize];
+            *d -= 1;
+            if *d == 0 {
+                ready.push(Reverse((key(s), s)));
             }
         }
     }
@@ -254,6 +292,18 @@ mod tests {
     fn kahn_orders_and_breaks_ties_by_index() {
         let g = Csr::from_edges(4, &[(2, 0), (3, 1)]);
         assert_eq!(kahn(&g), Ok(vec![2, 3, 0, 1]));
+    }
+
+    #[test]
+    fn kahn_by_runs_the_smallest_key_first() {
+        // 0 -> 1, 2 alone, 3 alone. Keys: 0 -> 5, 1 -> 0, 2 -> 1, 3 -> 1.
+        let g = Csr::from_edges(4, &[(0, 1)]);
+        let keys = [5_u32, 0, 1, 1];
+        assert_eq!(kahn_by(&g, |v| keys[v as usize]), Ok(vec![2, 3, 0, 1]));
+        // With equal keys, the lower index wins.
+        assert_eq!(kahn_by(&g, |_| 0_u32), Ok(vec![0, 1, 2, 3]));
+        let cyclic = Csr::from_edges(2, &[(0, 1), (1, 0)]);
+        assert_eq!(kahn_by(&cyclic, |v| v), Err(vec![true, true]));
     }
 
     #[test]

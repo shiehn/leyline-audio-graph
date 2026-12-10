@@ -20,6 +20,18 @@
 //! connection mixed into a scratch buffer is bit-identical to reading the
 //! source directly, including the sign of zero. This keeps rendering
 //! independent of whether the compiler chose a direct read or a mix.
+//!
+//! **Products of two ramps** (version 0.3). A read may be shaped by a level
+//! fade and a crossfade at once: a connection that fades in while it
+//! crosses from its undelayed signal to its delayed one, under
+//! `FreshLine::DirectUntilFilled`. [`FadeTable::mix2`] evaluates, per
+//! sample, `(g_level × g_cross) × x` in `f32`, in that order. A read whose
+//! factor has passed the end of a fade-out contributes nothing for that
+//! sample: it writes `+0.0` when it is the first contribution, and adds
+//! nothing otherwise, exactly as the single-ramp kernel does. A factor past
+//! the end of a fade-in is exactly 1, and `1 × g` is exactly `g`. A unity
+//! gain is never multiplied in: a read with one ramp uses
+//! [`FadeTable::mix`], and a read with none is a plain copy or add.
 
 /// The direction of a ramp.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -57,18 +69,25 @@ impl FadeTable {
         self.gains.len() as u32
     }
 
+    /// The gain at position `pos` of a ramp in direction `dir`, with the
+    /// table extended by 1 past the end of a fade-in and by 0 past the end
+    /// of a fade-out.
+    #[inline]
+    fn gain_at(&self, dir: Dir, pos: u64) -> f32 {
+        let f = self.gains.len() as u64;
+        match dir {
+            Dir::In if pos < f => self.gains[pos as usize],
+            Dir::In => 1.0,
+            Dir::Out if pos < f => self.gains[(f - 1 - pos) as usize],
+            Dir::Out => 0.0,
+        }
+    }
+
     /// The gain at position `pos` of a ramp in direction `dir`.
     #[inline]
     #[cfg(test)]
     pub(crate) fn gain(&self, dir: Dir, pos: u32) -> f32 {
-        let f = self.gains.len();
-        let p = pos as usize;
-        match dir {
-            Dir::In if p < f => self.gains[p],
-            Dir::In => 1.0,
-            Dir::Out if p < f => self.gains[f - 1 - p],
-            Dir::Out => 0.0,
-        }
+        self.gain_at(dir, u64::from(pos))
     }
 
     /// Mixes `src` into `dst` along a ramp in direction `dir` that is at
@@ -115,6 +134,42 @@ impl FadeTable {
             }
         }
     }
+
+    /// Mixes `src` into `dst` with the product of two ramps: a level ramp
+    /// `level = (dir, pos)` and a crossfade ramp `cross = (dir, pos)`, both
+    /// at their positions for the first sample.
+    ///
+    /// Per sample it computes `(g_level × g_cross) × x` in `f32`. A sample
+    /// whose level or cross factor has passed the end of a fade-out writes
+    /// `+0.0` if `first` is set and adds nothing otherwise. It processes the
+    /// shorter of the two slices.
+    pub(crate) fn mix2(
+        &self,
+        dst: &mut [f32],
+        src: &[f32],
+        level: (Dir, u32),
+        cross: (Dir, u32),
+        first: bool,
+    ) {
+        let f = self.gains.len() as u64;
+        let ended = |dir: Dir, p: u64| dir == Dir::Out && p >= f;
+        for (i, (d, s)) in dst.iter_mut().zip(src).enumerate() {
+            let pa = u64::from(level.1) + i as u64;
+            let pb = u64::from(cross.1) + i as u64;
+            if ended(level.0, pa) || ended(cross.0, pb) {
+                if first {
+                    *d = 0.0;
+                }
+                continue;
+            }
+            let g = self.gain_at(level.0, pa) * self.gain_at(cross.0, pb);
+            if first {
+                *d = g * *s;
+            } else {
+                *d += g * *s;
+            }
+        }
+    }
 }
 
 /// Copies `src` into `dst`, over the shorter length.
@@ -133,6 +188,10 @@ pub(crate) fn add_into(dst: &mut [f32], src: &[f32]) {
 }
 
 /// The kind of fade an edge is in.
+///
+/// An edge slot keeps two of these: its level fade (`Steady`, `In`, `Out`,
+/// `Gone`) and its crossfade between taps (`Steady` when idle, `Retap` while
+/// crossing).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FadeKind {
     /// Full gain.
@@ -161,6 +220,12 @@ impl Fade {
     /// Full gain, not fading.
     pub(crate) const STEADY: Fade = Fade {
         kind: FadeKind::Steady,
+        pos: 0,
+    };
+
+    /// Faded out for good.
+    pub(crate) const GONE: Fade = Fade {
+        kind: FadeKind::Gone,
         pos: 0,
     };
 
@@ -207,10 +272,7 @@ impl Fade {
     ///   latency change.
     pub(crate) fn fade_out(self, frames: u32) -> Fade {
         if frames == 0 {
-            return Fade {
-                kind: FadeKind::Gone,
-                pos: 0,
-            };
+            return Fade::GONE;
         }
         match self.kind {
             FadeKind::In => Fade {
@@ -347,5 +409,39 @@ mod tests {
         assert_eq!(o.kind, FadeKind::Gone);
         assert_eq!(Fade::fresh(true, 0), Fade::STEADY);
         assert_eq!(Fade::STEADY.fade_out(0).kind, FadeKind::Gone);
+        assert_eq!(Fade::STEADY.fade_out(0), Fade::GONE);
+    }
+
+    #[test]
+    fn a_product_multiplies_level_then_cross() {
+        let t = FadeTable::new(8);
+        let src = [0.75_f32, -1.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let mut dst = [9.0_f32; 10];
+        t.mix2(&mut dst, &src, (Dir::In, 2), (Dir::Out, 1), true);
+        for (i, (d, s)) in dst.iter().zip(&src).enumerate() {
+            let i = i as u32;
+            if 1 + i >= 8 {
+                assert_eq!(d.to_bits(), 0.0_f32.to_bits(), "an ended fade-out, i = {i}");
+            } else {
+                let g = t.gain(Dir::In, 2 + i) * t.gain(Dir::Out, 1 + i);
+                assert_eq!(d.to_bits(), (g * *s).to_bits(), "i = {i}");
+            }
+        }
+        let mut sum = [0.5_f32; 10];
+        t.mix2(&mut sum, &src, (Dir::In, 2), (Dir::Out, 1), false);
+        assert_eq!(&sum[7..], &[0.5; 3], "an ended fade-out adds nothing");
+    }
+
+    #[test]
+    fn a_product_with_an_ended_fade_in_equals_the_single_ramp() {
+        let t = FadeTable::new(4);
+        let src = [0.3_f32, -0.7, 1.1, 0.9, -0.2, 0.4];
+        let mut a = [0.0_f32; 6];
+        let mut b = [0.0_f32; 6];
+        t.mix2(&mut a, &src, (Dir::In, 4), (Dir::In, 1), true);
+        t.mix(&mut b, &src, Dir::In, 1, true);
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
     }
 }

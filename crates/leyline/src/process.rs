@@ -51,7 +51,8 @@ pub struct ParamValue {
     /// The last change's ramp length, 0 for a step.
     pub ramp_frames: u32,
     /// The engine frame at which the last change started. With
-    /// [`Process::frame`], a node can resume a ramp across runs.
+    /// [`Process::frame`], a node can resume a ramp across runs, including
+    /// one that started while its group was suspended.
     pub since: u64,
 }
 
@@ -157,6 +158,8 @@ pub(crate) struct ProcessParts<'a, E> {
     pub(crate) frames: usize,
     /// The engine frame of the run's first sample.
     pub(crate) frame: u64,
+    /// The engine frame at which the running plan was adopted.
+    pub(crate) adopted_at: u64,
     /// The environment.
     pub(crate) env: &'a Env,
     /// The plan's arena.
@@ -193,12 +196,14 @@ pub(crate) struct ProcessParts<'a, E> {
 ///
 /// **Inputs**
 /// - An unconnected input reads silence.
-/// - An input with several connections reads their sum.
+/// - An input with several connections reads their sum (see
+///   [`ConnectOptions`](crate::ConnectOptions) for the summation rule).
 ///
 /// **Outputs** must be written completely.
 pub struct Process<'a, E: Copy + 'static = ()> {
     frames: usize,
     frame: u64,
+    adopted_at: u64,
     env: &'a Env,
     arena: Arena<'a>,
     inputs: &'a [InPort],
@@ -230,6 +235,7 @@ impl<'a, E: Copy + 'static> Process<'a, E> {
         Process {
             frames: parts.frames,
             frame: parts.frame,
+            adopted_at: parts.adopted_at,
             env: parts.env,
             arena: parts.arena,
             inputs: parts.inputs,
@@ -261,6 +267,19 @@ impl<'a, E: Copy + 'static> Process<'a, E> {
     #[must_use]
     pub fn frame(&self) -> u64 {
         self.frame
+    }
+
+    /// The engine frame at which the plan this node runs under was adopted:
+    /// the frame its first run started. A late adoption reports the frame it
+    /// actually happened. Tap changes of that plan cross at this frame,
+    /// except deferred retaps and fill crossfades, which are counted
+    /// (`Status::retaps_deferred`, `Status::fill_crossfades`).
+    ///
+    /// Every op of the plan sees the same value, ghosts included.
+    #[inline]
+    #[must_use]
+    pub fn adopted_at(&self) -> u64 {
+        self.adopted_at
     }
 
     /// The sample rate and the longest possible run.
@@ -334,6 +353,23 @@ impl<'a, E: Copy + 'static> Process<'a, E> {
 
     /// Parameter `index`'s target at the start of this run.
     ///
+    /// **Which changes it shows** depends on
+    /// [`Config::param_visibility`](crate::Config::param_visibility):
+    /// - `AfterRun` (the default): the last change whose frame is **before**
+    ///   the run's first frame. A change inside the run, even at its first
+    ///   frame, is seen here from the next run on.
+    /// - `FromRunStart`: also a change **at** the run's first frame that is
+    ///   neither late nor deferred. It is still delivered in
+    ///   [`param_events`](Self::param_events) at frame 0.
+    ///
+    /// **It depends on how runs are cut**, in both modes: it is a function of
+    /// the run's start frame, and which frames start runs depends on the
+    /// cuts. `param()` at the run start plus `param_events()` within the run
+    /// reconstructs the exact trajectory, whatever the cuts.
+    ///
+    /// Changes sent while the node's group was suspended are applied before
+    /// its first run, and show here then.
+    ///
     /// For an index at or above [`Node::param_count`](crate::Node::param_count),
     /// it returns 0.
     #[inline]
@@ -342,14 +378,16 @@ impl<'a, E: Copy + 'static> Process<'a, E> {
         self.params.get(usize::from(index)).copied().unwrap_or(0.0)
     }
 
-    /// Every parameter's target at the start of this run, by index.
+    /// Every parameter's target at the start of this run, by index, as
+    /// [`param`](Self::param) gives them.
     #[inline]
     #[must_use]
     pub fn params(&self) -> &[f64] {
         self.params
     }
 
-    /// Parameter `index`'s last change before this run. Past
+    /// Parameter `index`'s last change as of the start of this run, as
+    /// [`param`](Self::param) defines it. Past
     /// [`Node::param_count`](crate::Node::param_count), every field is 0.
     #[must_use]
     pub fn param_value(&self, index: ParamIndex) -> ParamValue {
@@ -362,7 +400,7 @@ impl<'a, E: Copy + 'static> Process<'a, E> {
     }
 
     /// The parameter changes inside this run, sorted by frame, then by send
-    /// order.
+    /// order. It is the same under both parameter visibility modes.
     ///
     /// Smoothing is up to the node. After the run, each parameter records its
     /// last change.
@@ -680,6 +718,7 @@ mod tests {
                 Process::from_parts(ProcessParts {
                     frames: 3,
                     frame: 10,
+                    adopted_at: 6,
                     env: &env,
                     arena,
                     inputs: &ins,
@@ -696,6 +735,7 @@ mod tests {
             };
             assert_eq!(cx.frames(), 3);
             assert_eq!(cx.frame(), 10);
+            assert_eq!(cx.adopted_at(), 6);
             assert_eq!(cx.param(0), 0.5);
             assert_eq!(cx.param(9), 0.0);
             let v = cx.param_value(0);
@@ -761,6 +801,7 @@ mod tests {
                 Process::from_parts(ProcessParts {
                     frames: 4,
                     frame: 0,
+                    adopted_at: 0,
                     env: &env,
                     arena,
                     inputs: &[],
