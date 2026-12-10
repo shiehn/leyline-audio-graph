@@ -24,10 +24,7 @@
 //!    4. for each run: decide the groups if it starts at a decision point,
 //!       resume what must resume, run the ops (skipping suspended segments
 //!       and writing their boundary silence), and write the prefilled lines;
-//!    5. if the scheduled plan is not adopted in this chunk, warm a share of
-//!       it (`Config::warm_scheduled`): read the records and tables of its
-//!       next ops, and call `Node::warm` on their nodes;
-//!    6. end the chunk: retire seek markers every op is past, give credits
+//!    5. end the chunk: retire seek markers every op is past, give credits
 //!       back, and add the chunk's counts to the statistics.
 //! 5. **Publish the engine frame.**
 //!
@@ -138,12 +135,6 @@ const MUTANT_PREFILL_SHORT_UNCOUNTED: bool = cfg!(leyline_mutant = "prefill_shor
 /// lines keep being written after it went back to control.
 const MUTANT_PREFILL_WRITES_RETIRED_PLAN: bool =
     cfg!(leyline_mutant = "prefill_writes_retired_plan");
-/// Mutant: the scheduled plan is also warmed in the chunk that adopts it.
-const MUTANT_WARM_IN_ADOPTION_CHUNK: bool = cfg!(leyline_mutant = "warm_in_adoption_chunk");
-/// Mutant: a chunk warms its whole share, past `Config::warm_ops_per_chunk`.
-const MUTANT_WARM_CAP_IGNORED: bool = cfg!(leyline_mutant = "warm_cap_ignored");
-/// Mutant: plans are warmed with `Config::warm_scheduled` false.
-const MUTANT_WARM_FLAG_IGNORED: bool = cfg!(leyline_mutant = "warm_flag_ignored");
 
 #[cfg(test)]
 thread_local! {
@@ -1019,29 +1010,6 @@ unsafe fn growth_complete<N: Node>(t: &Tables<N::State>, plan: &Plan<N>) -> bool
     })
 }
 
-// ===== warming =====
-
-/// Touches op `op` of the scheduled plan, so that the chunk that adopts the
-/// plan finds it in cache: the op record, its port records, the buffer
-/// indices of its outputs, and its node, through `Node::warm`.
-///
-/// It reads only what the runner holds: the plan and the node values in it.
-/// No state, line or edge is touched.
-fn warm_op<N: Node>(plan: &Plan<N>, op: &Op) {
-    let mut acc = op.lead ^ u64::from(op.slot) ^ op.table as u64 ^ op.node as u64;
-    for p in &plan.in_ports[op.inputs.range()] {
-        acc ^= u64::from(p.kind == InKind::Mix);
-    }
-    for p in &plan.out_ports[op.outputs.range()] {
-        acc ^= u64::from(p.lines);
-        for &b in &plan.bufs[p.bufs as usize..][..usize::from(p.channels)] {
-            acc ^= u64::from(b);
-        }
-    }
-    core::hint::black_box(acc);
-    plan.tables[op.table as usize][op.node as usize].warm();
-}
-
 // ===== the runner =====
 
 /// The audio-private state: the running and scheduled plans, the message
@@ -1074,8 +1042,6 @@ pub(crate) struct Runner<N: Node> {
     /// For a mutant only: lines of displaced plans still stepped.
     retired_lines: Box<[u32]>,
     retired_len: usize,
-    /// The scheduled plan's ops warmed so far, from its first op.
-    warm_pos: usize,
 }
 
 impl<N: Node> Runner<N> {
@@ -1109,7 +1075,6 @@ impl<N: Node> Runner<N> {
             prefill_len: 0,
             retired_lines: vec![NONE; retired].into_boxed_slice(),
             retired_len: 0,
-            warm_pos: 0,
         }
     }
 
@@ -1177,7 +1142,6 @@ impl<N: Node> Runner<N> {
         self.take_frame = self.frame;
         self.grows_started = false;
         self.waited = false;
-        self.warm_pos = 0;
         if core.config.tap_crossing == TapCrossing::AtAdoption && !MUTANT_GROWTH_STARTS_AT_ADOPTION
         {
             // SAFETY: R1: the runner holds `plan`.
@@ -1268,41 +1232,6 @@ impl<N: Node> Runner<N> {
         prefill[..*prefill_len].sort_unstable_by_key(|p| p.key);
     }
 
-    /// Warms the next share of the scheduled plan's ops, in a chunk that
-    /// starts at engine frame `start` and does not adopt the plan.
-    ///
-    /// The share is the ops not yet warmed divided by the chunks left before
-    /// the adoption point, rounded up, and at most
-    /// `Config::warm_ops_per_chunk`. A plan without a frame ahead (`Asap`,
-    /// or one waiting for its growth) has one chunk left. It allocates,
-    /// locks and waits for nothing, and reads only the scheduled plan.
-    fn warm_ahead(&mut self, config: &Config, start: u64) {
-        let Some(plan) = self.scheduled.as_deref() else {
-            return;
-        };
-        let from = self.warm_pos.min(plan.ops.len());
-        let remaining = plan.ops.len() - from;
-        if remaining == 0 {
-            return;
-        }
-        let block = u64::from(config.max_block.max(1));
-        let chunks_left = match plan.when {
-            When::AtFrame(f) if f > start => ((f - start) / block).max(1),
-            _ => 1,
-        };
-        let share = (remaining as u64).div_ceil(chunks_left);
-        let cap = if MUTANT_WARM_CAP_IGNORED {
-            u64::MAX
-        } else {
-            u64::from(config.warm_ops_per_chunk)
-        };
-        let n = share.min(cap) as usize;
-        for op in &plan.ops[from..from + n] {
-            warm_op(plan, op);
-        }
-        self.warm_pos = from + n;
-    }
-
     /// Renders one chunk of `len` frames at offset `off` of the call. Returns
     /// whether a plan rendered any of it.
     ///
@@ -1343,11 +1272,6 @@ impl<N: Node> Runner<N> {
                 split = None;
                 self.waited = true;
             }
-        }
-        let warm =
-            (core.config.warm_scheduled || MUTANT_WARM_FLAG_IGNORED) && self.scheduled.is_some();
-        if warm && split.is_some() && MUTANT_WARM_IN_ADOPTION_CHUNK {
-            self.warm_ahead(&core.config, start);
         }
         if let Some((0, late)) = split {
             // SAFETY: forwarded from the caller (runner role).
@@ -1431,11 +1355,6 @@ impl<N: Node> Runner<N> {
             pos = end;
         }
 
-        if warm && split.is_none() {
-            // Not adopted in this chunk: warm a share of it for the chunk
-            // that will adopt it.
-            self.warm_ahead(&core.config, start);
-        }
         let end = start + len as u64;
         self.pipeline
             .end_chunk(end, &core.credits, &core.seek_credits);
@@ -1740,7 +1659,6 @@ impl<N: Node> Runner<N> {
         self.retired_len = 0;
         self.grows_started = false;
         self.waited = false;
-        self.warm_pos = 0;
     }
 }
 

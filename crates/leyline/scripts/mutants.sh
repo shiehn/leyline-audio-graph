@@ -203,9 +203,6 @@ BEHAVIOUR=(
   "silent_turn_gone_takes_turn:silent_turn::gone_edge_takes_no_turn"
   "edit_events_return_before_clear:lib::runner::tests::a_plan_without_event_inputs_still_cuts_the_dropped_rings,lib::runner::tests::the_early_return_of_edit_events_changes_nothing"
   "adopt_walk_skips_last:$PRM::the_live_walk_matches_the_walk_over_the_capacity,$PRM::an_adoption_drops_every_gone_entry_of_a_full_table,$PRM::a_release_during_the_walk_keeps_it_going"
-  "warm_in_adoption_chunk:warm::a_plan_adopted_in_the_chunk_that_took_it_is_not_warmed"
-  "warm_cap_ignored:warm::no_chunk_warms_more_than_its_share_or_its_cap"
-  "warm_flag_ignored:warm::warm_scheduled_false_warms_nothing,warm::warming_never_changes_the_output"
 )
 
 selected=("$@")

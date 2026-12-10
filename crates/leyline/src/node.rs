@@ -73,8 +73,6 @@ impl EventPorts {
 /// [`fade_on_replace`](Node::fade_on_replace), [`gate`](Node::gate) and
 /// [`resume`](Node::resume). Existing implementations compile unchanged.
 ///
-/// **New in version 0.3.1:** the provided method [`warm`](Node::warm).
-///
 /// # Threads
 ///
 /// - The methods that describe a node run on the control thread, during
@@ -82,9 +80,8 @@ impl EventPorts {
 ///   `latency`, `param_count`, `param_default`, `compatible_with`,
 ///   `fade_on_insert`, `fade_on_replace` and `make_state`.
 /// - [`process`](Node::process), [`is_silent`](Node::is_silent),
-///   [`gate`](Node::gate), [`resume`](Node::resume) and [`warm`](Node::warm)
-///   run on the audio thread. They must not allocate, free, lock, wait or
-///   make system calls.
+///   [`gate`](Node::gate) and [`resume`](Node::resume) run on the audio
+///   thread. They must not allocate, free, lock, wait or make system calls.
 /// - The control thread may read a node value while the audio thread
 ///   processes it, so `Self: Sync` is required.
 ///
@@ -340,21 +337,6 @@ pub trait Node: Send + Sync + 'static {
     fn resume(&self, state: &mut Self::State, resume: Resume) {
         let _ = (state, resume);
     }
-
-    /// Touches this node value's hot fields, so that the block that adopts a
-    /// plan finds them in cache.
-    ///
-    /// With [`Config::warm_scheduled`](crate::Config::warm_scheduled), the
-    /// runner calls it on the audio thread, once for each op it warms, in the
-    /// blocks between taking a plan scheduled ahead and adopting it. It is
-    /// not called for a plan adopted in the block that took it.
-    ///
-    /// It sees the node value, never the state, and the control thread may
-    /// read the same value meanwhile, so it should only read: loading the
-    /// fields [`process`](Node::process) reads first, through
-    /// [`core::hint::black_box`], is enough. It must not change what the node
-    /// renders. Realtime rules apply. The default does nothing.
-    fn warm(&self) {}
 }
 
 /// The parameter records a gate reads. The runner implements it over the

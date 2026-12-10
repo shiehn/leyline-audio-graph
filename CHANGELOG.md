@@ -4,31 +4,17 @@ Both crates of this workspace, `leyline` and `leyline-notes`, share one version.
 
 ## 0.3.1
 
-Cheaper adoption of a plan on the audio thread. The rendered samples are unchanged, and the interface gains one
-provided method and two configuration fields, all with defaults: an application that compiled against 0.3.0
-compiles unchanged.
+Cheaper adoption of a plan on the audio thread. The rendered samples and the interface are unchanged: an application
+that compiled against 0.3.0 compiles unchanged.
 
 ### Added
 
-- **Warming a scheduled plan.**
-  - `Config::warm_scheduled` (default `true`) and `Config::warm_ops_per_chunk` (default 256). In every chunk
-    between the take of a plan scheduled ahead and its adoption, the runner reads a share of the plan's ops (their
-    records, their port records and their output buffer indices) and calls `Node::warm` on their nodes, so the
-    adopting chunk finds them in cache. A chunk warms at most `ceil(remaining / chunks left)` ops, and never more
-    than `warm_ops_per_chunk`. A plan adopted in the chunk that took it is not warmed. With `false`, nothing is
-    warmed.
-  - The provided method `Node::warm`, empty by default. It runs on the audio thread, sees only the node value, and
-    should only read.
 - **Tests.**
-  - `tests/warm.rs`: the same output, bit for bit, with warming on and off; no warming of a plan adopted in the
-    chunk that took it; each chunk's share and cap, counted through `Node::warm`; nothing warmed with
-    `warm_scheduled` false.
   - Unit tests of the adoption walk in `params.rs`: equivalence with the walk over the whole capacity on randomised
     pipelines, a full table, an empty table, a release during the walk, and arrival order at equal frames.
   - Unit tests of `edit_events` in `runner.rs`: the early return against the full walk, and the rings dropped by a
     plan without event inputs still cleared and counted.
-- **Mutants**, listed in `check-cfg`: `edit_events_return_before_clear`, `adopt_walk_skips_last`,
-  `warm_in_adoption_chunk`, `warm_cap_ignored` and `warm_flag_ignored`.
+- **Mutants**, listed in `check-cfg`: `edit_events_return_before_clear` and `adopt_walk_skips_last`.
 
 ### Changed
 
@@ -42,14 +28,13 @@ compiles unchanged.
 
 ### Kept
 
-- The audio thread never allocates, frees, locks, waits or makes a system call. Warming reads only the scheduled
-  plan, which the runner holds, and the node values in it.
+- The audio thread never allocates, frees, locks, waits or makes a system call.
 - Plan semantics, timing, fades and tap crossings are unchanged. The loom models are unchanged.
 - `leyline` gains no dependency.
 
 ### Migrating from 0.3.0
 
-Nothing is required. The new `Config` fields take their defaults from `Config::new`.
+Nothing is required.
 
 ## 0.3.0
 

@@ -359,25 +359,6 @@ pub struct Config {
     /// How a silent connection takes part in summing an input. See
     /// [`SilentTurn`].
     pub silent_turn: SilentTurn,
-
-    // ----- new in version 0.3.1 -----
-    /// Whether the runner warms a plan scheduled ahead, in the chunks between
-    /// taking it and adopting it.
-    ///
-    /// In each such chunk it reads a share of the plan's ops (their records,
-    /// port records and output buffer indices) and calls
-    /// [`Node::warm`](crate::Node::warm) on their nodes, so the chunk that
-    /// adopts the plan finds them in cache.
-    /// - A chunk warms at most `ceil(remaining / chunks left)` ops, and at
-    ///   most [`warm_ops_per_chunk`](Self::warm_ops_per_chunk).
-    /// - A plan adopted in the chunk that took it is not warmed.
-    /// - Warming never allocates, locks or changes the output.
-    ///
-    /// `false` keeps the behaviour of version 0.3.0. The default is `true`.
-    pub warm_scheduled: bool,
-    /// The most ops one chunk warms under
-    /// [`warm_scheduled`](Self::warm_scheduled). `0` warms nothing.
-    pub warm_ops_per_chunk: u32,
 }
 
 impl Config {
@@ -413,7 +394,6 @@ impl Config {
     /// | fresh line | silence |
     /// | parameter visibility | after the run |
     /// | silent turn | skip |
-    /// | warm scheduled plans, ops per chunk | yes; 256 |
     #[must_use]
     pub fn new(sample_rate: u32, max_block: u32) -> Self {
         Config {
@@ -456,8 +436,6 @@ impl Config {
             fresh_line: FreshLine::Silence,
             param_visibility: ParamVisibility::AfterRun,
             silent_turn: SilentTurn::Skip,
-            warm_scheduled: true,
-            warm_ops_per_chunk: 256,
         }
     }
 
@@ -863,17 +841,6 @@ mod tests {
         assert_eq!(c.param_visibility, ParamVisibility::AfterRun);
         assert_eq!(c.silent_turn, SilentTurn::Skip);
         assert_eq!(c.max_group_members, c.max_nodes);
-    }
-
-    #[test]
-    fn warming_is_on_by_default_with_a_cap() {
-        let c = Config::new(48_000, 128);
-        assert!(c.warm_scheduled);
-        assert_eq!(c.warm_ops_per_chunk, 256);
-        assert_eq!(c.validate(), Ok(()));
-        let mut c = c;
-        c.warm_ops_per_chunk = 0;
-        assert_eq!(c.validate(), Ok(()), "a cap of 0 warms nothing");
     }
 
     #[test]
