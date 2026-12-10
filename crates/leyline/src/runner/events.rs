@@ -68,6 +68,28 @@ const MUTANT_RESET_SKIP_LEAVING: bool = cfg!(leyline_mutant = "reset_skip_leavin
 const MUTANT_SUSPENDED_EVENTS_DELIVERED: bool = cfg!(leyline_mutant = "suspended_events_delivered");
 /// Mutant: events dropped for a suspended member are not counted.
 const MUTANT_SUSPENDED_DROP_UNCOUNTED: bool = cfg!(leyline_mutant = "suspended_drop_uncounted");
+/// Mutant: `edit_events` returns for a plan without event inputs before it
+/// clears the rings of the connections that plan drops.
+const MUTANT_RETURN_BEFORE_CLEAR: bool = cfg!(leyline_mutant = "edit_events_return_before_clear");
+
+#[cfg(test)]
+thread_local! {
+    /// On this thread, `edit_events` walks a plan without event inputs as
+    /// any other, so a test can compare the early return with the full walk.
+    pub(super) static FULL_WALK: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Whether `edit_events` may skip the walk of a plan without event inputs.
+#[cfg(test)]
+fn may_skip_walk() -> bool {
+    !FULL_WALK.with(core::cell::Cell::get)
+}
+
+/// Whether `edit_events` may skip the walk of a plan without event inputs.
+#[cfg(not(test))]
+fn may_skip_walk() -> bool {
+    true
+}
 
 /// Whether `group` (an index into the running plan's groups, or `NONE`) is
 /// suspended in this run.
@@ -530,6 +552,9 @@ fn feed_change<N: Node>(
 /// dropped connections still carry, and records the edit reset of every
 /// event input of `new`.
 ///
+/// A plan without event inputs has no edit reset to record: once the rings
+/// are cleared, its ops are not walked.
+///
 /// # Safety
 ///
 /// R1 for the event-edge slots of `old` and of `new`: the runner holds both.
@@ -546,6 +571,9 @@ pub(super) unsafe fn edit_events<N: Node>(
     let Some(old) = old else {
         return;
     };
+    if MUTANT_RETURN_BEFORE_CLEAR && new.event_ins.is_empty() {
+        return;
+    }
     for e in new.event_edges.iter() {
         if let Some(m) = sc.mark.get_mut(e.slot as usize) {
             *m = true;
@@ -565,6 +593,11 @@ pub(super) unsafe fn edit_events<N: Node>(
         if let Some(m) = sc.mark.get_mut(e.slot as usize) {
             *m = false;
         }
+    }
+    // No op of a plan without event inputs has any, so the walk below would
+    // record nothing.
+    if new.event_ins.is_empty() && may_skip_walk() {
+        return;
     }
     for o in new.op_index.iter() {
         let Some(new_op) = new.ops.get(o.op as usize) else {

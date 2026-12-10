@@ -46,6 +46,11 @@
 //!   adopted one is dropped and counted when that plan does not run its
 //!   instance as a live node, when control no longer feeds its port, or when
 //!   its parameter index no longer exists.
+//! - **The in-use list.** Every entry in the store is also linked into one
+//!   intrusive list, so an adoption visits the live entries only, and does
+//!   no work with none in use. The order of that walk does not matter: an
+//!   entry whose frame is fixed at adoption is re-inserted by (key, arrival),
+//!   like every insertion.
 //!
 //! # Suspended instances (version 0.3)
 //!
@@ -152,6 +157,8 @@ const MUTANT_SUSPENDED_WAKE_EVENT_DROPPED: bool =
 /// Mutant: under `FromRunStart`, the frame-0 changes are not applied before
 /// the node runs.
 const MUTANT_PARAM_VISIBILITY_IGNORED: bool = cfg!(leyline_mutant = "param_visibility_ignored");
+/// Mutant: an adoption's walk of the live entries stops before the last one.
+const MUTANT_WALK_SKIPS_LAST: bool = cfg!(leyline_mutant = "adopt_walk_skips_last");
 
 /// "No entry" in the list links.
 const NIL: u32 = u32::MAX;
@@ -457,6 +464,9 @@ struct Entry<E> {
     deferred: bool,
     prev: u32,
     next: u32,
+    /// The previous and next entries in the in-use list.
+    used_prev: u32,
+    used_next: u32,
 }
 
 impl<E> Entry<E> {
@@ -471,6 +481,8 @@ impl<E> Entry<E> {
         deferred: false,
         prev: NIL,
         next: NIL,
+        used_prev: NIL,
+        used_next: NIL,
     };
 }
 
@@ -585,6 +597,13 @@ pub(crate) struct Pipeline<E> {
     /// Credits to give back at the end of the chunk.
     owed: u32,
     seeks_owed: u32,
+    /// The first entry of the in-use list.
+    used: u32,
+    /// Entries in the store: the length of the in-use list.
+    live: u32,
+    /// Entries the adoptions visited, for the tests.
+    #[cfg(all(test, not(loom)))]
+    visits: u64,
 }
 
 impl<E: Copy> Pipeline<E> {
@@ -632,15 +651,16 @@ impl<E: Copy> Pipeline<E> {
         }
     }
 
-    /// Links entry `i` into its list: after every entry with a key not
-    /// above its own, walking back from the tail.
+    /// Links entry `i` into its list: after every entry whose (key, arrival)
+    /// is below its own, walking back from the tail. Arrival breaks ties, so
+    /// the result does not depend on the order in which entries are linked.
     fn insert(&mut self, i: u32) {
         let e = self.ent(i);
         let l = Self::list_of(&e);
         let mut after = self.ends(l)[1];
         if matches!(l, Lst::Slot(..)) {
-            let key = self.key(i);
-            while after != NIL && self.key(after) > key {
+            let key = (self.key(i), e.seq);
+            while after != NIL && (self.key(after), self.ent(after).seq) > key {
                 after = self.ent(after).prev;
             }
         }
@@ -679,9 +699,38 @@ impl<E: Copy> Pipeline<E> {
         }
     }
 
+    /// Links entry `i` at the head of the in-use list.
+    fn link_used(&mut self, i: u32) {
+        let head = self.used;
+        let m = self.ent_mut(i);
+        m.used_prev = NIL;
+        m.used_next = head;
+        if head != NIL {
+            self.ent_mut(head).used_prev = i;
+        }
+        self.used = i;
+        self.live += 1;
+    }
+
+    /// Unlinks entry `i` from the in-use list. Its neighbours stay linked,
+    /// so a walk that already holds the next entry goes on.
+    fn unlink_used(&mut self, i: u32) {
+        let e = self.ent(i);
+        if e.used_prev == NIL {
+            self.used = e.used_next;
+        } else {
+            self.ent_mut(e.used_prev).used_next = e.used_next;
+        }
+        if e.used_next != NIL {
+            self.ent_mut(e.used_next).used_prev = e.used_prev;
+        }
+        self.live -= 1;
+    }
+
     /// Removes entry `i` from the store, owing its credit back.
     fn release(&mut self, i: u32) {
         self.unlink(i);
+        self.unlink_used(i);
         *self.ent_mut(i) = Entry::EMPTY;
         self.free.push(i);
         self.owed += 1;
@@ -801,8 +850,11 @@ impl<E: Copy> Pipeline<E> {
             deferred: false,
             prev: NIL,
             next: NIL,
+            used_prev: NIL,
+            used_next: NIL,
         };
         self.insert(i);
+        self.link_used(i);
         if MUTANT_CREDIT_EARLY {
             self.owed += 1;
         }
@@ -1020,7 +1072,69 @@ impl<E: Copy> Pipeline<E> {
     /// Plan `new` takes over at engine frame `frame`, in the chunk that
     /// starts at `start`: waiting `Now` entries of its instances get their
     /// frame, and entries it shows gone are dropped and counted.
+    ///
+    /// It walks the in-use list, so it costs O(live entries), and nothing
+    /// with none in use. A release during the walk unlinks only the entry
+    /// released, after the walk has read the next one.
     pub(crate) fn adopt(
+        &mut self,
+        new: &dyn Lookup,
+        frame: u64,
+        start: u64,
+        d: &mut DeliveryStats,
+    ) {
+        if self.live == 0 {
+            return;
+        }
+        let id = new.id();
+        let mut i = self.used;
+        while i != NIL {
+            let next = self.ent(i).used_next;
+            if MUTANT_WALK_SKIPS_LAST && next == NIL {
+                break;
+            }
+            #[cfg(all(test, not(loom)))]
+            {
+                self.visits += 1;
+            }
+            self.settle(new, id, i, frame, start, d);
+            i = next;
+        }
+    }
+
+    /// Settles entry `i` at the adoption of `new`, whose id is `id`, at
+    /// engine frame `frame` in the chunk that starts at `start`: a waiting
+    /// `Now` entry of an instance `new` runs gets its frame, and an entry
+    /// `new` shows gone is dropped and counted. A free entry is left alone.
+    fn settle(
+        &mut self,
+        new: &dyn Lookup,
+        id: u64,
+        i: u32,
+        frame: u64,
+        start: u64,
+        d: &mut DeliveryStats,
+    ) {
+        let e = self.ent(i);
+        let Some(body) = e.body else {
+            return;
+        };
+        if live(new, e.slot, e.inc, &body) {
+            if let Due::Unfixed(o) = e.due {
+                self.unlink(i);
+                self.ent_mut(i).due = Due::Proc(frame.max(start + u64::from(o)));
+                self.insert(i);
+            }
+        } else if e.plan <= id {
+            Self::gone(d, &body);
+            self.release(i);
+        }
+    }
+
+    /// The adoption walk of version 0.3.0, over the whole capacity. The
+    /// tests compare [`adopt`](Self::adopt) with it.
+    #[cfg(all(test, not(loom)))]
+    fn adopt_by_capacity(
         &mut self,
         new: &dyn Lookup,
         frame: u64,
@@ -1029,20 +1143,7 @@ impl<E: Copy> Pipeline<E> {
     ) {
         let id = new.id();
         for i in 0..self.entries.len() as u32 {
-            let e = self.ent(i);
-            let Some(body) = e.body else {
-                continue;
-            };
-            if live(new, e.slot, e.inc, &body) {
-                if let Due::Unfixed(o) = e.due {
-                    self.unlink(i);
-                    self.ent_mut(i).due = Due::Proc(frame.max(start + u64::from(o)));
-                    self.insert(i);
-                }
-            } else if e.plan <= id {
-                Self::gone(d, &body);
-                self.release(i);
-            }
+            self.settle(new, id, i, frame, start, d);
         }
     }
 
@@ -1309,6 +1410,8 @@ impl<E: Copy> Pipeline<E> {
             *l = [[NIL; 2]; 2];
         }
         self.pend = [NIL; 2];
+        self.used = NIL;
+        self.live = 0;
         for (msg, _) in self.inbox.drain(..) {
             lost.count(&msg);
         }
@@ -1327,6 +1430,18 @@ impl<E: Copy> Pipeline<E> {
     #[cfg(test)]
     pub(crate) fn stored(&self) -> usize {
         self.entries.iter().filter(|e| e.body.is_some()).count()
+    }
+
+    /// The length of the in-use list, walked.
+    #[cfg(all(test, not(loom)))]
+    fn used_len(&self) -> usize {
+        let mut n = 0;
+        let mut i = self.used;
+        while i != NIL {
+            n += 1;
+            i = self.ent(i).used_next;
+        }
+        n
     }
 }
 
@@ -1355,6 +1470,10 @@ pub(crate) fn message_channel<E>(cfg: &Config) -> (Sender<E>, Pipeline<E>) {
             seen: vec![0; slots].into_boxed_slice(),
             owed: 0,
             seeks_owed: 0,
+            used: NIL,
+            live: 0,
+            #[cfg(all(test, not(loom)))]
+            visits: 0,
         },
     )
 }
@@ -2002,5 +2121,284 @@ mod tests {
             "and take_params delivers the same selection"
         );
         assert_eq!(r.d.params_deferred, 0, "the peek flagged nothing");
+    }
+
+    // ===== the adoption walk (version 0.3.1) =====
+
+    /// A tiny deterministic generator for the randomised tests.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    /// The plan running before the adoption.
+    static RUNNING: Fake = Fake {
+        id: 1,
+        live: &[(1, 1, 0), (2, 1, 0), (3, 1, 8)],
+        fed: true,
+    };
+
+    /// The plans an adoption may bring: the same instances; one of them with
+    /// a new lead; a replaced slot 3 and a new instance; none.
+    static ADOPTED: [Fake; 4] = [
+        Fake {
+            id: 2,
+            live: &[(1, 1, 0), (2, 1, 0), (3, 1, 8)],
+            fed: true,
+        },
+        Fake {
+            id: 2,
+            live: &[(1, 1, 4)],
+            fed: true,
+        },
+        Fake {
+            id: 2,
+            live: &[(2, 1, 0), (3, 2, 0)],
+            fed: true,
+        },
+        Fake {
+            id: 2,
+            live: &[],
+            fed: true,
+        },
+    ];
+
+    fn win_of(slot: u32, inc: u32, lead: u64, start: u64, end: u64) -> Window {
+        Window {
+            slot,
+            inc,
+            lead,
+            start,
+            end,
+        }
+    }
+
+    /// A random send: one of three slots, two incarnations and three plans,
+    /// at any kind of time, an event or a parameter change.
+    fn random_send(g: &mut Lcg) -> Msg<u8> {
+        let slot = 1 + g.below(3) as u32;
+        let inc = 1 + g.below(2) as u32;
+        let plan = 1 + g.below(3);
+        let at = match g.below(4) {
+            0 => Time::Heard(80 + g.below(80)),
+            1 => Time::Processing(60 + g.below(80)),
+            2 => Time::Now,
+            _ => Time::NowPlus(g.below(6) as u32),
+        };
+        let body = if g.below(2) == 0 {
+            Body::Param {
+                index: 0,
+                change: Change::Step(g.below(100) as f64),
+            }
+        } else {
+            Body::Event {
+                port: 0,
+                event: g.below(200) as u8,
+            }
+        };
+        Msg::Send(Timed {
+            slot,
+            inc,
+            plan,
+            at,
+            body,
+        })
+    }
+
+    /// What one randomised session showed: every item delivered after the
+    /// adoption, the delivery counts, what was left, and the credits.
+    #[derive(Debug, PartialEq)]
+    struct Outcome {
+        delivered: Vec<(u32, u32, u32, u64, bool, bool)>,
+        counts: [u64; 6],
+        left: (u32, u32),
+        credits: u32,
+    }
+
+    /// One randomised session from `seed`:
+    /// - two rounds of sends, the first partly delivered, which shuffles the
+    ///   free list;
+    /// - an adoption by the live walk, or, with `by_capacity`, by the walk
+    ///   over the capacity;
+    /// - everything the adopted plan runs, delivered.
+    ///
+    /// It also returns how many entries the adoption dropped.
+    fn session(seed: u64, by_capacity: bool) -> (Outcome, u64) {
+        let mut g = Lcg(seed);
+        let mut r = rig(32, 24);
+        let adopted = &ADOPTED[g.below(4) as usize];
+        for start in [0, 64] {
+            for _ in 0..4 + g.below(10) {
+                let _ = r.send(random_send(&mut g));
+            }
+            r.route(Some(&RUNNING), Some(adopted), None, start);
+            if start == 0 {
+                for &(slot, inc, lead) in RUNNING.live {
+                    let w = win_of(slot, inc, lead, 0, 64);
+                    let _ = r.params(&w, 64);
+                    r.rx.take_events(&w, 0, 0, 64, &mut r.d, |_| {});
+                }
+                r.end(64);
+            }
+        }
+        let stored = r.rx.stored();
+        assert_eq!((r.rx.used_len(), r.rx.live as usize), (stored, stored));
+        let before = r.d.params_dropped_gone + r.d.events_dropped_gone;
+        if by_capacity {
+            r.rx.adopt_by_capacity(adopted, 100, 96, &mut r.d);
+        } else {
+            r.rx.adopt(adopted, 100, 96, &mut r.d);
+        }
+        let dropped = r.d.params_dropped_gone + r.d.events_dropped_gone - before;
+        let stored = r.rx.stored();
+        assert_eq!((r.rx.used_len(), r.rx.live as usize), (stored, stored));
+        let mut delivered = Vec::new();
+        for &(slot, inc, lead) in adopted.live {
+            let w = win_of(slot, inc, lead, 96, 1 << 20);
+            for p in r.params(&w, 64) {
+                delivered.push((
+                    slot,
+                    inc,
+                    p.frame,
+                    p.change.target().to_bits(),
+                    p.late,
+                    p.deferred,
+                ));
+            }
+            let mut events = Vec::new();
+            r.rx.take_events(&w, 0, 0, 64, &mut r.d, |e| events.push(e));
+            for e in events {
+                let Incoming::Event(v) = e.kind else {
+                    continue;
+                };
+                delivered.push((
+                    slot,
+                    inc,
+                    e.frame,
+                    (1_u64 << 63) | u64::from(v),
+                    e.late,
+                    e.deferred,
+                ));
+            }
+        }
+        r.end(1 << 20);
+        let left = r.rx.drop_all(&r.credits, &r.seeks);
+        let d = &r.d;
+        let counts = [
+            d.params_dropped_gone,
+            d.events_dropped_gone,
+            d.params_late,
+            d.events_late,
+            d.params_deferred,
+            d.events_deferred,
+        ];
+        let outcome = Outcome {
+            delivered,
+            counts,
+            left,
+            credits: r.credits.available(),
+        };
+        (outcome, dropped)
+    }
+
+    #[test]
+    fn the_live_walk_matches_the_walk_over_the_capacity() {
+        let mut dropped = 0;
+        for seed in 0..400 {
+            let (live, n) = session(seed, false);
+            let (capacity, _) = session(seed, true);
+            assert_eq!(live, capacity, "seed {seed}");
+            dropped += n;
+        }
+        assert!(dropped > 0, "some adoptions dropped gone entries");
+    }
+
+    #[test]
+    fn an_adoption_with_nothing_in_use_does_no_work() {
+        let mut r = rig(8, 8);
+        r.rx.adopt(&ADOPTED[3], 100, 96, &mut r.d);
+        assert_eq!(r.rx.visits, 0);
+        assert_eq!((r.d.params_dropped_gone, r.d.events_dropped_gone), (0, 0));
+    }
+
+    #[test]
+    fn an_adoption_drops_every_gone_entry_of_a_full_table() {
+        let mut r = rig(8, 4);
+        for f in [10, 20, 30, 40] {
+            assert_eq!(r.send(param(2, Time::Processing(f), f as f64)), Ok(()));
+        }
+        let more = r.send(param(2, Time::Processing(50), 5.0));
+        assert_eq!(more, Err(SendError::RoomFull), "the table is full");
+        r.route(Some(&RUNNING), None, None, 0);
+        assert_eq!(r.rx.stored(), 4);
+        r.rx.adopt(&ADOPTED[1], 100, 96, &mut r.d);
+        assert_eq!(r.rx.visits, 4, "each live entry, once");
+        assert_eq!(r.d.params_dropped_gone, 4, "slot 2 is gone");
+        assert_eq!((r.rx.stored(), r.rx.used_len(), r.rx.live), (0, 0, 0));
+        r.end(128);
+        assert_eq!(r.credits.available(), 4);
+    }
+
+    #[test]
+    fn a_release_during_the_walk_keeps_it_going() {
+        let mut r = rig(8, 8);
+        for (slot, f) in [(1, 30), (2, 31), (1, 10), (2, 11), (1, 20), (2, 21)] {
+            assert_eq!(r.send(param(slot, Time::Processing(f), f as f64)), Ok(()));
+        }
+        r.route(Some(&RUNNING), None, None, 0);
+        r.rx.adopt(&ADOPTED[1], 100, 96, &mut r.d);
+        assert_eq!(r.rx.visits, 6);
+        assert_eq!(r.d.params_dropped_gone, 3, "slot 2, between live ones");
+        assert_eq!((r.rx.stored(), r.rx.used_len(), r.rx.live), (3, 3, 3));
+        let got = r.params(&win(1, 4, 96, 160), 8);
+        let f = |v| (0, v, true, false);
+        assert_eq!(frames(&got), vec![f(10.0), f(20.0), f(30.0)]);
+        r.end(160);
+        assert_eq!(r.credits.available(), 8);
+    }
+
+    #[test]
+    fn entries_fixed_at_adoption_keep_arrival_order_at_equal_frames() {
+        // Three changes for an instance only the adopted plan runs: Now,
+        // processing frame 100, then NowPlus(2). Adopted at 100 in the chunk
+        // from 96, all three fall at 100, in arrival order, whatever the walk.
+        for by_capacity in [false, true] {
+            let mut r = rig(8, 8);
+            let to = |at, value| {
+                Msg::Send(Timed {
+                    slot: 3,
+                    inc: 2,
+                    plan: 2,
+                    at,
+                    body: Body::Param {
+                        index: 0,
+                        change: Change::Step(value),
+                    },
+                })
+            };
+            assert_eq!(r.send(to(Time::Now, 1.0)), Ok(()));
+            assert_eq!(r.send(to(Time::Processing(100), 2.0)), Ok(()));
+            assert_eq!(r.send(to(Time::NowPlus(2), 3.0)), Ok(()));
+            r.route(Some(&RUNNING), Some(&ADOPTED[2]), None, 64);
+            if by_capacity {
+                r.rx.adopt_by_capacity(&ADOPTED[2], 100, 96, &mut r.d);
+            } else {
+                r.rx.adopt(&ADOPTED[2], 100, 96, &mut r.d);
+            }
+            let got = r.params(&win_of(3, 2, 0, 96, 160), 8);
+            let f = |v| (4, v, false, false);
+            assert_eq!(
+                frames(&got),
+                vec![f(1.0), f(2.0), f(3.0)],
+                "by capacity: {by_capacity}"
+            );
+        }
     }
 }
