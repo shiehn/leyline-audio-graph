@@ -240,8 +240,7 @@ const MUTANT_BUSY_REFUSE_UNCHECKED: bool = cfg!(leyline_mutant = "busy_refuse_un
 /// a fresh slot, as under `Settle`.
 const MUTANT_BUSY_RETAP_SPLITS: bool = cfg!(leyline_mutant = "busy_retap_splits");
 /// Mutant: the retire capacity is not checked for inheriting replacements.
-const MUTANT_INHERIT_CAPACITY_UNCHECKED: bool =
-    cfg!(leyline_mutant = "inherit_capacity_unchecked");
+const MUTANT_INHERIT_CAPACITY_UNCHECKED: bool = cfg!(leyline_mutant = "inherit_capacity_unchecked");
 /// Mutant: an inheriting replacement's connections and event connections
 /// do not continue: they fade as if it were a plain replacement.
 const MUTANT_INHERIT_FADES_NOT_SUPPRESSED: bool =
@@ -2111,8 +2110,7 @@ impl<N: Node> Book<N> {
         // 10a. The retire capacity, shared by the ghosts and the inheriting
         // replacements: each releases one older state to control.
         let inheriting = inherits.len();
-        if !MUTANT_INHERIT_CAPACITY_UNCHECKED
-            && ghosts + inheriting > cfg.max_fading_nodes as usize
+        if !MUTANT_INHERIT_CAPACITY_UNCHECKED && ghosts + inheriting > cfg.max_fading_nodes as usize
         {
             return Err(CompileError::InheritCapacity {
                 inheriting: inheriting as u32,
@@ -2262,7 +2260,10 @@ impl<N: Node> Book<N> {
                 let port = p as u16;
                 let keys: Vec<LineKey> = (0..channels)
                     .map(|channel| LineKey {
-                        src: LineSrc::Node { slot: x.key_slot(), port },
+                        src: LineSrc::Node {
+                            slot: x.key_slot(),
+                            port,
+                        },
                         channel,
                     })
                     .collect();

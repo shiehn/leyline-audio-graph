@@ -978,7 +978,10 @@ fn inheriting_replacements_never_allocate_or_free() {
             When::AtFrame(control.status().frame + 37)
         };
         let info = control.publish(inheriting(frames), when).expect("compiles");
-        assert_eq!(info.fading_nodes, 0, "nothing fades for an inheriting replacement");
+        assert_eq!(
+            info.fading_nodes, 0,
+            "nothing fades for an inheriting replacement"
+        );
         inherited += info.inherited_states;
         run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
     }

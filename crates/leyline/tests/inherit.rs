@@ -119,9 +119,12 @@ impl Node for Dl {
     fn compatible_with(&self, older: &Self) -> bool {
         match (self, older) {
             (Dl::Ramp, Dl::Ramp) => true,
-            (Dl::Delay { len, delay, .. }, Dl::Delay { len: l, delay: d, .. }) => {
-                len == l && delay == d
-            }
+            (
+                Dl::Delay { len, delay, .. },
+                Dl::Delay {
+                    len: l, delay: d, ..
+                },
+            ) => len == l && delay == d,
             _ => false,
         }
     }
@@ -233,7 +236,10 @@ fn run(audio: &mut Audio<Dl>, sizes: &[usize]) -> Vec<f32> {
         let mut out = vec![f32::NAN; n];
         let inputs: [&[f32]; 0] = [];
         let mut outs: [&mut [f32]; 1] = [&mut out];
-        assert_eq!(audio.process(Io::new(n, &inputs, &mut outs)), Processed::Rendered);
+        assert_eq!(
+            audio.process(Io::new(n, &inputs, &mut outs)),
+            Processed::Rendered
+        );
         all.extend(out);
     }
     all
@@ -257,7 +263,9 @@ fn a_growing_delay_line_is_continuous() {
         control.publish(graph(small), When::Asap).expect("compiles");
         let mut grown = run(&mut audio, &[BLOCK]);
         let big = delay(256, 16, true, &Seen::new());
-        let info = control.publish(graph(big), When::AtFrame(at)).expect("compiles");
+        let info = control
+            .publish(graph(big), When::AtFrame(at))
+            .expect("compiles");
         let counts = (info.inherited_states, info.fresh_states, info.fading_nodes);
         assert_eq!(counts, (1, 1, 0), "at {at}");
         grown.extend(run(&mut audio, &[BLOCK; 7]));
@@ -289,7 +297,9 @@ fn a_longer_delay_reads_inherited_history() {
         let mut out = run(&mut audio, &[BLOCK]);
         // 48 frames back from the adoption lie in the 64 inherited.
         let longer = delay(256, 48, true, &Seen::new());
-        let info = control.publish(graph(longer), When::AtFrame(at)).expect("compiles");
+        let info = control
+            .publish(graph(longer), When::AtFrame(at))
+            .expect("compiles");
         assert_eq!(info.inherited_states, 1);
         out.extend(run(&mut audio, &[BLOCK; 7]));
         let want = delayed(8 * BLOCK, at, 16, 48);
@@ -307,18 +317,34 @@ fn the_hook_runs_once_at_the_adoption_frame() {
             .expect("compiles");
         run(&mut audio, &[BLOCK]);
         let next = || graph(delay(256, 16, true, &new));
-        let info = control.publish(next(), When::AtFrame(at)).expect("compiles");
+        let info = control
+            .publish(next(), When::AtFrame(at))
+            .expect("compiles");
         assert_eq!(info.inherited_states, 1);
         if again {
             // Repeated before any adoption: the first plan is displaced.
-            control.publish(next(), When::AtFrame(at)).expect("compiles");
+            control
+                .publish(next(), When::AtFrame(at))
+                .expect("compiles");
         }
         run(&mut audio, &[BLOCK; 3]);
         let what = format!("at {at}, again {again}");
         assert_eq!((new.hooks(), old.hooks()), (1, 0), "{what}");
-        assert_eq!(old.end.load(SEQ), at, "the older instance ran up to it: {what}");
-        assert_eq!(new.hook_saw.load(SEQ), at, "the hook came after that: {what}");
-        assert_eq!(new.first.load(SEQ), at, "the new instance runs from it: {what}");
+        assert_eq!(
+            old.end.load(SEQ),
+            at,
+            "the older instance ran up to it: {what}"
+        );
+        assert_eq!(
+            new.hook_saw.load(SEQ),
+            at,
+            "the hook came after that: {what}"
+        );
+        assert_eq!(
+            new.first.load(SEQ),
+            at,
+            "the new instance runs from it: {what}"
+        );
         // A later plan keeps the new instance and calls nothing.
         control.publish(next(), When::Asap).expect("compiles");
         run(&mut audio, &[BLOCK; 2]);
@@ -331,9 +357,13 @@ fn the_hook_is_not_called_otherwise() {
     // Compatible: the state is kept.
     let (a, b) = (Seen::new(), Seen::new());
     let (mut control, mut audio) = engine();
-    control.publish(graph(delay(64, 16, true, &a)), When::Asap).expect("compiles");
+    control
+        .publish(graph(delay(64, 16, true, &a)), When::Asap)
+        .expect("compiles");
     run(&mut audio, &[BLOCK]);
-    let info = control.publish(graph(delay(64, 16, true, &b)), When::Asap).expect("compiles");
+    let info = control
+        .publish(graph(delay(64, 16, true, &b)), When::Asap)
+        .expect("compiles");
     assert_eq!((info.kept_states, info.inherited_states), (2, 0));
     run(&mut audio, &[BLOCK; 2]);
     assert_eq!((a.hooks(), b.hooks(), b.made()), (0, 0, 0), "kept");
@@ -341,9 +371,13 @@ fn the_hook_is_not_called_otherwise() {
     // `adopts_from` false: a crossfade through a ghost, as before.
     let (a, b) = (Seen::new(), Seen::new());
     let (mut control, mut audio) = engine();
-    control.publish(graph(delay(64, 16, false, &a)), When::Asap).expect("compiles");
+    control
+        .publish(graph(delay(64, 16, false, &a)), When::Asap)
+        .expect("compiles");
     run(&mut audio, &[BLOCK]);
-    let info = control.publish(graph(delay(256, 16, false, &b)), When::Asap).expect("compiles");
+    let info = control
+        .publish(graph(delay(256, 16, false, &b)), When::Asap)
+        .expect("compiles");
     assert_eq!((info.inherited_states, info.fading_nodes), (0, 1));
     run(&mut audio, &[BLOCK; 2]);
     assert_eq!((a.hooks(), b.hooks()), (0, 0), "a plain replacement");
@@ -351,7 +385,9 @@ fn the_hook_is_not_called_otherwise() {
     // A new identity.
     let (a, b) = (Seen::new(), Seen::new());
     let (mut control, mut audio) = engine();
-    control.publish(graph(delay(64, 16, false, &a)), When::Asap).expect("compiles");
+    control
+        .publish(graph(delay(64, 16, false, &a)), When::Asap)
+        .expect("compiles");
     run(&mut audio, &[BLOCK]);
     let other = NodeId(9);
     let mut d = Description::new();
@@ -367,10 +403,14 @@ fn the_hook_is_not_called_otherwise() {
     // Superseded before its adoption: its fresh state goes back to control.
     let (a, b, c) = (Seen::new(), Seen::new(), Seen::new());
     let (mut control, mut audio) = engine();
-    control.publish(graph(delay(64, 16, false, &a)), When::Asap).expect("compiles");
+    control
+        .publish(graph(delay(64, 16, false, &a)), When::Asap)
+        .expect("compiles");
     run(&mut audio, &[BLOCK]);
     let far = When::AtFrame(1 << 40);
-    let info = control.publish(graph(delay(256, 16, true, &b)), far).expect("compiles");
+    let info = control
+        .publish(graph(delay(256, 16, true, &b)), far)
+        .expect("compiles");
     assert_eq!(info.inherited_states, 1);
     run(&mut audio, &[BLOCK]);
     let back = || graph(delay(64, 16, false, &c));
@@ -380,7 +420,11 @@ fn the_hook_is_not_called_otherwise() {
     run(&mut audio, &[BLOCK; 2]);
     control.collect();
     assert_eq!(b.hooks(), 0, "a superseded plan");
-    assert_eq!((b.made(), b.dropped()), (1, 1), "its fresh state, dropped on control");
+    assert_eq!(
+        (b.made(), b.dropped()),
+        (1, 1),
+        "its fresh state, dropped on control"
+    );
 }
 
 #[test]
@@ -392,7 +436,10 @@ fn an_inheriting_replacement_does_not_fade() {
         .expect("compiles");
     let mut out = run(&mut audio, &[BLOCK]);
     let info = control
-        .publish(graph(delay(256, 16, true, &Seen::new())), When::AtFrame(100))
+        .publish(
+            graph(delay(256, 16, true, &Seen::new())),
+            When::AtFrame(100),
+        )
         .expect("compiles");
     let fading = (info.fading_nodes, info.fading_connections);
     assert_eq!((fading, info.inherited_states), ((0, 0), 1));
@@ -445,7 +492,9 @@ fn capacity_is_refused_above_the_reserve() {
     c.max_fading_nodes = 2;
     let seen = Seen::new();
     let (mut control, mut audio) = leyline::new::<Dl>(c).expect("a valid config");
-    control.publish(three([64; 3], &seen), When::Asap).expect("compiles");
+    control
+        .publish(three([64; 3], &seen), When::Asap)
+        .expect("compiles");
     run(&mut audio, &[BLOCK]);
     let err = control
         .publish(three([256; 3], &seen), When::Asap)
@@ -519,7 +568,9 @@ impl Live {
     fn finish(self) {
         drop(self.requests);
         let audio = self.player.join().expect("the audio thread panicked");
-        self.control.shutdown().expect("the audio thread has stopped");
+        self.control
+            .shutdown()
+            .expect("the audio thread has stopped");
         drop(audio);
     }
 }
@@ -530,7 +581,9 @@ impl Drive for Live {
     }
 
     fn call(&mut self, frames: usize) -> Vec<f32> {
-        self.requests.send(frames).expect("the audio thread is alive");
+        self.requests
+            .send(frames)
+            .expect("the audio thread is alive");
         self.replies.recv().expect("the audio thread replied")
     }
 }
@@ -550,17 +603,26 @@ fn session<D: Drive>(d: &mut D) -> Vec<f32> {
     let mut out = Vec::new();
     let at = |len: usize, ahead: u64| When::AtFrame(len as u64 + ahead);
     let first = graph(delay(64, 16, false, &Seen::new()));
-    d.control().publish(first, When::AtFrame(0)).expect("compiles");
+    d.control()
+        .publish(first, When::AtFrame(0))
+        .expect("compiles");
     calls(d, 4, &mut out);
     let grow = graph(delay(256, 16, true, &Seen::new()));
-    d.control().publish(grow, at(out.len(), 37)).expect("compiles");
+    d.control()
+        .publish(grow, at(out.len(), 37))
+        .expect("compiles");
     calls(d, 6, &mut out);
     let seen = Seen::new();
     let longer = || graph(delay(1_024, 200, true, &seen));
-    let info = d.control().publish(longer(), at(out.len(), 50)).expect("compiles");
+    let info = d
+        .control()
+        .publish(longer(), at(out.len(), 50))
+        .expect("compiles");
     assert_eq!(info.inherited_states, 1);
     calls(d, 8, &mut out);
-    d.control().publish(longer(), at(out.len(), 3)).expect("compiles");
+    d.control()
+        .publish(longer(), at(out.len(), 3))
+        .expect("compiles");
     calls(d, 4, &mut out);
     out
 }
@@ -574,6 +636,9 @@ fn offline_equals_live_with_inheriting_replacements() {
     let mut off = Off(Offline::new(cfg()).expect("a valid config"));
     let off_out = session(&mut off);
     assert_eq!(off.0.control.status().late_adoptions, 0);
-    assert!(off_out.iter().any(|&s| s != 0.0), "the output carries signal");
+    assert!(
+        off_out.iter().any(|&s| s != 0.0),
+        "the output carries signal"
+    );
     assert_bits(&off_out, &live_out, "offline against live");
 }

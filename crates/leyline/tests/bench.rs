@@ -271,7 +271,13 @@ fn rep_chain(k: usize, variant: u32) -> Description<Rep> {
     for i in 0..N {
         let picked = k > 0 && i > 0 && (i - 1) % step == 0 && (i - 1) / step < k;
         let tag = if picked { variant } else { 0 };
-        d.add(node(i), Rep { source: i == 0, tag });
+        d.add(
+            node(i),
+            Rep {
+                source: i == 0,
+                tag,
+            },
+        );
     }
     for i in 1..N {
         d.connect(node(i - 1).port(0), node(i).port(0));
@@ -342,11 +348,17 @@ fn adoption_with_inheriting_replacements() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2_000);
-    println!("budget: each inheriting replacement adds < 0.5 µs to the adopting block; {rounds} rounds");
+    println!(
+        "budget: each inheriting replacement adds < 0.5 µs to the adopting block; {rounds} rounds"
+    );
     for k in [0_usize, 1, 64] {
         let (kept50, kept99, _) = adoption_case(k, false, rounds);
         let (inh50, inh99, n) = adoption_case(k, true, rounds);
-        let per = if k > 0 { (inh50 - kept50) / k as f64 } else { 0.0 };
+        let per = if k > 0 {
+            (inh50 - kept50) / k as f64
+        } else {
+            0.0
+        };
         println!(
             "inheriting {k:>3} (plan: {n:>3}) | kept: excess p50 {kept50:>8.2} µs, p99 {kept99:>8.2} µs \
              | inheriting: p50 {inh50:>8.2} µs, p99 {inh99:>8.2} µs | per replacement {per:>6.3} µs"
