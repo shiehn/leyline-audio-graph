@@ -1338,7 +1338,7 @@ impl<N: Node> Runner<N> {
             let at_adopt = self.current.is_some() && frame == self.adopt_frame;
             let mut decide = match period {
                 None => !MUTANT_GATE_DECIDES_PER_BLOCK || (off == 0 && pos == 0),
-                Some(p) => frame % u64::from(p) == 0 || at_adopt,
+                Some(p) => frame.is_multiple_of(u64::from(p)) || at_adopt,
             };
             if MUTANT_SPLIT_RUN_NOT_REDECIDED && at_adopt && pos > 0 {
                 decide = false;
@@ -1870,7 +1870,6 @@ mod tests {
             Incoming::Reset(ResetCause::Leaving) => LEAVING,
             Incoming::Reset(ResetCause::Seek) => SEEK,
             Incoming::Reset(ResetCause::Suspended) => SUSPENDED,
-            Incoming::Reset(_) => 0,
         }
     }
 

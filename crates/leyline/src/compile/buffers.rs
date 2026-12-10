@@ -22,6 +22,9 @@
 //! - two values defined at one tick never share a buffer;
 //! - a node's outputs never alias anything it reads.
 //!
+//! Which of the free buffers a value takes is not part of the rule: the
+//! free list is a stack, so the buffer freed last is reused first.
+//!
 //! **Optimality.** The intervals form an interval graph. Greedy assignment in
 //! order of start uses exactly as many buffers as the largest number of
 //! intervals alive at one tick, which is the minimum [Golumbic 1980].
@@ -215,12 +218,14 @@ mod tests {
     }
 
     /// Two chains `a -> b` and `c -> d`, all four nodes on levels 0 and 1, run
-    /// as `a, b, c, d` (b and its group run before c). Over positions, `a`'s
-    /// output dies at `b` and can be reused by `c`'s, which level liveness
-    /// cannot do; the assignment stays sound.
+    /// as `a, b, c, d` (b and its group run before c). Over positions, the
+    /// outputs of `a` and `b` both die at `b`'s tick and `c`'s output reuses
+    /// one of them, which level liveness cannot do; the assignment stays
+    /// sound.
     #[test]
     fn run_positions_reuse_across_one_level() {
         let pos = positions(&[0, 1, 2, 3], 4);
+        assert_eq!(pos, vec![1, 2, 3, 4]);
         let ivs = [
             iv(pos[0], pos[1]),
             iv(pos[1], pos[1]),
@@ -229,7 +234,14 @@ mod tests {
         ];
         let (bufs, count) = assign(&ivs, 1);
         assert_eq!(count, 3);
-        assert_eq!(bufs[0], bufs[2], "a's buffer is free when c runs");
+        // a takes 1 and b takes 2. At c's tick 3 both died at tick 2: the
+        // heap frees (2, 1) then (2, 2), so the stack hands c buffer 2, and
+        // d, at tick 4 with c alive, buffer 1.
+        assert_eq!(bufs, vec![1, 2, 2, 1]);
+        assert!(
+            bufs[2] == bufs[0] || bufs[2] == bufs[1],
+            "c reuses a buffer freed at tick 2"
+        );
         let by_level = [iv(1, 2), iv(2, 2), iv(1, 2), iv(2, 2)];
         assert_eq!(assign(&by_level, 1).1, 5);
     }

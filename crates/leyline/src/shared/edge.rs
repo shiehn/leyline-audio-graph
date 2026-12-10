@@ -253,6 +253,12 @@ fn lower(e: &mut u32, t: u32) {
     }
 }
 
+/// The smaller of `a`, if any, and `b`.
+#[inline]
+fn min_opt(a: Option<u32>, b: u32) -> Option<u32> {
+    Some(a.map_or(b, |x| x.min(b)))
+}
+
 /// The fade and tap state of one connection.
 ///
 /// It lives in the edge table, so it survives plan changes. Only the runner
@@ -451,6 +457,22 @@ impl EdgeSlot {
         };
         let tc = self.cross.map_or(0, |c| fl.saturating_sub(c.pos));
         Some(tl.max(tc))
+    }
+
+    /// Frames until the nearest end of a running countdown, level ramp or
+    /// crossfade, at least 1, or `None` if none runs.
+    fn ramp_left(&self, fl: u32) -> Option<u32> {
+        let mut t: Option<u32> = None;
+        if self.pending.is_some() {
+            t = min_opt(t, self.delay);
+        }
+        if matches!(self.fade.kind, FadeKind::In | FadeKind::Out) {
+            t = min_opt(t, fl.saturating_sub(self.fade.pos));
+        }
+        if let Some(c) = self.cross {
+            t = min_opt(t, fl.saturating_sub(c.pos));
+        }
+        t.map(|x| x.max(1))
     }
 
     // ----- taps -----
@@ -719,7 +741,7 @@ impl EdgeSlot {
             FadeKind::Steady => None,
             FadeKind::In => Some((Dir::In, v.pos)),
             FadeKind::Out => Some((Dir::Out, v.pos)),
-            FadeKind::Gone | FadeKind::Retap => return None,
+            FadeKind::Gone => return None,
         };
         let gain = match (level, cross) {
             (None, None) => Gain::Unity,
@@ -842,11 +864,16 @@ impl EdgeSlot {
 
     /// Advances the slot to engine frame `to` while its reader was asleep.
     ///
-    /// It takes at most four steps, each a full [`plan_run`](Self::plan_run)
-    /// of the remaining span, stopping early once the edge is settled or
-    /// waiting. Fades therefore end no later than control's bounds, which
-    /// count rendered frames. Then `caught_up = to`. A slot whose catch-up
-    /// frame is unset is only given `to`.
+    /// It takes at most four steps. Each is a [`plan_run`](Self::plan_run)
+    /// that ends at the nearest end of a running countdown, level ramp or
+    /// crossfade, or at `to` if none runs (design §1.2, rule 4). So a retap
+    /// that waits for a fade to end starts at the next step's start. It
+    /// stops early once the edge is settled or waiting. Each step sees the
+    /// line's `written` count as of its own end: `written` is the count at
+    /// `to`, less the frames left after the step. Fades therefore end no
+    /// later than control's bounds, which count rendered frames. Then
+    /// `caught_up = to`. A slot whose catch-up frame is unset is only given
+    /// `to`.
     pub(crate) fn catch_up<L: Fn(u32) -> usize>(
         &mut self,
         to: u64,
@@ -861,10 +888,17 @@ impl EdgeSlot {
                 if left == 0 || self.settled() {
                     break;
                 }
-                let n = u32::try_from(left).unwrap_or(u32::MAX);
+                let span = u32::try_from(left).unwrap_or(u32::MAX);
+                let n = self.ramp_left(fl).map_or(span, |r| r.min(span));
+                let after = left - u64::from(n);
+                let at = if written == u64::MAX {
+                    written
+                } else {
+                    written.saturating_sub(after)
+                };
                 let cx = RunCtx {
                     n,
-                    written,
+                    written: at,
                     line_len: &line_len,
                     block,
                     fl,
@@ -874,7 +908,7 @@ impl EdgeSlot {
                 if segs.turn == Turn::Gone || (was_waiting && self.waiting) {
                     break;
                 }
-                left -= u64::from(n);
+                left = after;
             }
         }
         if self.caught_up == UNSET || to > self.caught_up {
@@ -1243,8 +1277,18 @@ mod tests {
                 .applied
         );
         e.catch_up(52, 0, |_| 64, BLOCK, F);
-        assert_eq!(e.fade, Fade::STEADY, "the fade-in ended while unheard");
+        assert_eq!(
+            e.fade,
+            Fade {
+                kind: FadeKind::In,
+                pos: 2
+            },
+            "the fade-in counts from 50: 2 of its 4 frames have passed"
+        );
+        // 52 -> 60: a 2-frame step ends the fade, then a 6-frame step starts
+        // the retap at its start, and the 4-frame crossfade ends inside it.
         e.catch_up(60, 0, |_| 64, BLOCK, F);
+        assert_eq!(e.fade, Fade::STEADY, "the fade-in ended while unheard");
         assert_eq!((e.tap, e.cross, e.queued), (8, None, None));
         assert_eq!(e.caught_up, 60);
     }

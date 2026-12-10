@@ -1821,6 +1821,10 @@ mod tests {
         let mut p = grouped();
         p.refs.groups = Box::new([]);
         assert_eq!(p.validate(), Err("group references"));
+
+        // A second group on slot 5 that copies group 0's segment but has no
+        // members: its member count (0) matches, and op 1 is then neither a
+        // member of it nor absorbed into it.
         let mut p = grouped();
         let mut second = p.groups[0];
         second.slot = 5;
@@ -1830,12 +1834,29 @@ mod tests {
         p.refs.groups = vec![4, 5].into();
         assert_eq!(
             p.validate(),
-            Err("an op carries a group it is not a member of")
+            Err("a segment op is neither member nor absorbed")
         );
         p.groups[1].segment = Span::new(3, 0);
         assert_eq!(p.validate(), Ok(()), "an empty group");
         p.groups[1].gate_op = 1;
         assert_eq!(p.validate(), Err("a gate that is a ghost or a member"));
+
+        // Two segments, each consistent on its own, that overlap: group 0
+        // covers ops 1..3 (member 1, absorbed ghost 2) and group 1 covers op
+        // 2 (the same absorbed ghost). Only the overlap check refuses them.
+        let mut p = grouped();
+        p.ops[2].ghost = true;
+        p.group_lists.ops = vec![2].into();
+        p.groups[0].segment = Span::new(1, 2);
+        p.groups[0].absorbed = Span::new(0, 1);
+        let mut second = p.groups[0];
+        second.slot = 5;
+        second.segment = Span::new(2, 1);
+        second.members = Span::EMPTY;
+        second.boundary_bufs = Span::EMPTY;
+        p.groups = vec![p.groups[0], second].into();
+        p.refs.groups = vec![4, 5].into();
+        assert_eq!(p.validate(), Err("group segments overlap"));
     }
 
     #[test]

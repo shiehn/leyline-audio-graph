@@ -187,11 +187,10 @@ pub(crate) fn add_into(dst: &mut [f32], src: &[f32]) {
     }
 }
 
-/// The kind of fade an edge is in.
+/// The kind of level fade an edge is in.
 ///
-/// An edge slot keeps two of these: its level fade (`Steady`, `In`, `Out`,
-/// `Gone`) and its crossfade between taps (`Steady` when idle, `Retap` while
-/// crossing).
+/// An edge slot keeps one of these for its level fade. Its crossfade
+/// between taps is a separate part of the slot (`shared::edge::Cross`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FadeKind {
     /// Full gain.
@@ -202,13 +201,10 @@ pub(crate) enum FadeKind {
     Out,
     /// Finished fading out: gain 0 for good.
     Gone,
-    /// Crossfading from the old tap (ramping down) to the new tap (ramping
-    /// up).
-    Retap,
 }
 
-/// The fade state of one edge. It lives in the edge slot, so it survives
-/// plan changes.
+/// The level fade state of one edge. It lives in the edge slot, so it
+/// survives plan changes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Fade {
     pub(crate) kind: FadeKind,
@@ -259,17 +255,14 @@ impl Fade {
                 kind: FadeKind::In,
                 pos: 0,
             },
-            FadeKind::Steady | FadeKind::In | FadeKind::Retap => self,
+            FadeKind::Steady | FadeKind::In => self,
         }
     }
 
     /// Starts a fade-out from the current gain.
     ///
-    /// - An edge that is fading in turns round at the position with the same
-    ///   gain.
-    /// - An edge in a retap drops its old tap and fades the new one out from
-    ///   full gain. This is rare: a connection removed in the middle of a
-    ///   latency change.
+    /// An edge that is fading in turns round at the position with the same
+    /// gain.
     pub(crate) fn fade_out(self, frames: u32) -> Fade {
         if frames == 0 {
             return Fade::GONE;
@@ -279,7 +272,7 @@ impl Fade {
                 kind: FadeKind::Out,
                 pos: frames - 1 - self.pos.min(frames - 1),
             },
-            FadeKind::Steady | FadeKind::Retap => Fade {
+            FadeKind::Steady => Fade {
                 kind: FadeKind::Out,
                 pos: 0,
             },
@@ -287,27 +280,11 @@ impl Fade {
         }
     }
 
-    /// Starts a crossfade between two taps.
-    ///
-    /// It returns `None` unless the edge is steady. The caller then keeps the
-    /// request pending, and tries again later. A tap change is never cut into
-    /// a running fade.
-    pub(crate) fn retap(self, frames: u32) -> Option<Fade> {
-        match self.kind {
-            FadeKind::Steady if frames == 0 => Some(Fade::STEADY),
-            FadeKind::Steady => Some(Fade {
-                kind: FadeKind::Retap,
-                pos: 0,
-            }),
-            _ => None,
-        }
-    }
-
     /// Advances by `n` rendered frames of a fade `frames` long.
     #[inline]
     pub(crate) fn advance(&mut self, n: u32, frames: u32) {
         match self.kind {
-            FadeKind::In | FadeKind::Out | FadeKind::Retap => {
+            FadeKind::In | FadeKind::Out => {
                 self.pos = self.pos.saturating_add(n);
                 if self.pos >= frames {
                     self.kind = match self.kind {
@@ -325,7 +302,7 @@ impl Fade {
     #[inline]
     #[cfg(test)]
     pub(crate) fn is_active(self) -> bool {
-        matches!(self.kind, FadeKind::In | FadeKind::Out | FadeKind::Retap)
+        matches!(self.kind, FadeKind::In | FadeKind::Out)
     }
 }
 
@@ -402,9 +379,8 @@ mod tests {
         assert!(f.is_active());
         f.advance(1, 10);
         assert_eq!(f, Fade::STEADY);
-        assert_eq!(f.retap(10).map(|r| r.kind), Some(FadeKind::Retap));
         let mut o = f.fade_out(10);
-        assert_eq!(o.retap(10), None, "no retap during a fade");
+        assert!(o.is_active());
         o.advance(25, 10);
         assert_eq!(o.kind, FadeKind::Gone);
         assert_eq!(Fade::fresh(true, 0), Fade::STEADY);

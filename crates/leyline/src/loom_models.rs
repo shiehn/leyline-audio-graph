@@ -1675,6 +1675,22 @@ fn asleep_ghost_release() {
 /// plan refers to L. While the audio thread renders, control collects them
 /// and frees L under R2.
 ///
+/// **The race.** Plan 2 is published before the spawn but not taken. The
+/// audio thread then renders two blocks while control publishes plan 3
+/// (empty, `Asap`) and collects. Every order is explored:
+/// - plan 3 lands before block 1: plan 2 is displaced in the mailbox and
+///   never taken, and its growth ring comes back with it;
+/// - plan 3 lands between the blocks: block 1 takes plan 2 and starts the
+///   growth step on L, and block 2 retires plan 2 and plan 1 and adopts
+///   plan 3;
+/// - plan 3 lands after block 2: plan 2 is taken and stepped, and is
+///   retired by the block after the join.
+///
+/// Control's collect races the returns, and frees L under R2 when the last
+/// plan referring to it comes back. After the join, one more block and a
+/// collect make the end state certain: plan 3 is current, and every line is
+/// freed.
+///
 /// **Against the mutants**
 /// - `growth_steps_retired_plan`: the runner keeps stepping L after plan 2
 ///   went back, unordered with control's free.
@@ -1690,19 +1706,10 @@ fn growth_from_scheduled_retired() {
         gx_block(&mut audio);
         control.collect();
         assert!(control.status().delay_bytes > 0, "plan 1 has its line");
+        // Published, not taken: the player's first block may take it.
         control
             .publish(chain(8), When::AtFrame(1 << 40))
             .expect("plan 2 compiles");
-        // Takes plan 2 and starts its growth.
-        gx_block(&mut audio);
-        gx_block(&mut audio);
-        control.collect();
-        let p3 = control
-            .publish(Description::new(), When::Asap)
-            .expect("plan 3 compiles");
-        // Retires plan 2, adopts plan 3 and retires plan 1.
-        gx_block(&mut audio);
-        assert_eq!(control.status().current, Some(p3.id));
 
         let player = thread::spawn(move || {
             for i in 0..2 {
@@ -1710,6 +1717,9 @@ fn growth_from_scheduled_retired() {
                     // The time between two callbacks.
                     thread::yield_now();
                 }
+                // Block 1 takes plan 2 and starts its growth, or takes plan
+                // 3 if it displaced plan 2. Block 2 takes plan 3, retiring
+                // plan 2.
                 gx_block(&mut audio);
             }
             audio
@@ -1717,9 +1727,15 @@ fn growth_from_scheduled_retired() {
         if yield_after {
             thread::yield_now();
         }
+        let p3 = control
+            .publish(Description::new(), When::Asap)
+            .expect("plan 3 compiles");
         control.collect();
-        let audio = player.join().expect("the audio thread panicked");
+        let mut audio = player.join().expect("the audio thread panicked");
+        // Plan 3 is adopted by now at the latest.
+        gx_block(&mut audio);
         control.collect();
+        assert_eq!(control.status().current, Some(p3.id));
         assert_eq!(control.status().delay_bytes, 0, "every line was freed");
         drop(control);
         drop(audio);
@@ -1731,9 +1747,22 @@ fn growth_from_scheduled_retired() {
 ///
 /// Under `FreshLine::Prefill`, plan 2, scheduled far ahead, delays source 1
 /// by 8 on a fresh line L, prefilled from source 1 in the running plan 1.
-/// Plan 3 (empty, also far ahead) displaces it when the runner takes it.
-/// L is referred to by plan 2 alone. While the audio thread renders,
-/// control collects plan 2 and frees L.
+/// L is referred to by plan 2 alone. Plan 2 is published before the spawn
+/// but not taken.
+///
+/// **The race.** The audio thread renders two blocks while control
+/// publishes plan 3 (empty, also far ahead) and collects. Every order is
+/// explored:
+/// - plan 3 lands before block 1: plan 2 is displaced in the mailbox and
+///   never taken, so L is never written;
+/// - plan 3 lands between the blocks: block 1 takes plan 2 and prefills L,
+///   and block 2 takes plan 3, which retires plan 2;
+/// - plan 3 lands after block 2: plan 2 is taken and L written in both
+///   blocks, and plan 2 is retired by the block after the join.
+///
+/// Control's collect races the return of plan 2, and frees L under R2 when
+/// it comes back. After the join, one more block and a collect make the end
+/// state certain: the fresh line is freed.
 ///
 /// **Against the mutants**
 /// - `prefill_writes_retired_plan`: the runner keeps writing L after plan 2
@@ -1749,19 +1778,11 @@ fn prefill_scheduled_retired() {
             .expect("plan 1 compiles");
         gx_block(&mut audio);
         control.collect();
+        // Published, not taken: the player's first block may take it.
         let p2 = control
             .publish(chain(8), When::AtFrame(1 << 40))
             .expect("plan 2 compiles");
         assert_eq!(p2.prefilled_lines, 1, "the fresh line is prefilled");
-        // Takes plan 2 and writes its line from source 1.
-        gx_block(&mut audio);
-        gx_block(&mut audio);
-        control.collect();
-        control
-            .publish(Description::new(), When::AtFrame(1 << 40))
-            .expect("plan 3 compiles");
-        // Takes plan 3, which retires plan 2.
-        gx_block(&mut audio);
 
         let player = thread::spawn(move || {
             for i in 0..2 {
@@ -1769,6 +1790,9 @@ fn prefill_scheduled_retired() {
                     // The time between two callbacks.
                     thread::yield_now();
                 }
+                // Block 1 takes plan 2 and writes its line from source 1,
+                // or takes plan 3 if it displaced plan 2. Block 2 takes
+                // plan 3, retiring plan 2.
                 gx_block(&mut audio);
             }
             audio
@@ -1776,8 +1800,13 @@ fn prefill_scheduled_retired() {
         if yield_after {
             thread::yield_now();
         }
+        control
+            .publish(Description::new(), When::AtFrame(1 << 40))
+            .expect("plan 3 compiles");
         control.collect();
-        let audio = player.join().expect("the audio thread panicked");
+        let mut audio = player.join().expect("the audio thread panicked");
+        // Plan 3 is taken by now at the latest, and plan 2 retired.
+        gx_block(&mut audio);
         control.collect();
         assert_eq!(control.status().delay_bytes, 0, "the fresh line was freed");
         drop(control);

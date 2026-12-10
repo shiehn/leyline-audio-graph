@@ -556,15 +556,19 @@ mod tests {
             copy: 8,
         };
         assert!(!line.growth_done(1), "not started");
+        // The growth starts at pos 7, at a chunk start: as the protocol
+        // requires, the chunk's step comes before the chunk writes.
         assert!(line.start_growth(&mut req).is_none());
         assert!(!line.growth_done(1), "in progress");
+        // Step 1 copies frames -1..3: new ring values 0, 1, 1, 1.
+        assert!(line.step(4).is_none(), "8 frames take two steps of 4");
+        assert!(!line.growth_done(1), "still in progress");
         line.write(&[2.0; 4]);
         assert_eq!(line.written(), 11);
-        let mut steps = 0;
-        while line.step(4).is_none() {
-            steps += 1;
-            assert!(steps < 4);
-        }
+        // Step 2 copies frames 3..7 from old indices 3..6, still intact
+        // (1, 0, 0, 0), and installs the ring.
+        let grown = line.step(4).expect("installed by the second step");
+        assert_eq!((grown.generation, grown.len, grown.old.len()), (1, 32, 8));
         assert!(line.growth_done(1));
         assert_eq!(line.written(), 11, "growth carries the count across");
         let expect = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0];

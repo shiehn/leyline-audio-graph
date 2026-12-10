@@ -44,8 +44,12 @@
 //!    - Otherwise, the edge is fresh. With `Config::fade_first_plan` false, a
 //!      plan compiled against no base, or a base with no audio edges, fades
 //!      no fresh edge in.
-//!    - A delay change on an edge that is still fading gets a fresh slot,
-//!      and the old slot fades out beside it.
+//!    - Under `TapCrossing::Settle`, a delay change on an edge that is still
+//!      fading in gets a fresh slot, and the old slot fades out beside it.
+//!      Under `TapCrossing::AtAdoption` it is a retap of the same slot: the
+//!      runner defers it to the end of the running fade, or `check_when`
+//!      refuses it under `BusyRetap::Refuse`. A delay change on an edge that
+//!      is fading out gets a fresh slot under both.
 //! 6. **Ghost edges.** Base edges that do not continue are kept when both of
 //!    their ends are still in the combined graph, and they are not known to
 //!    be finished.
@@ -948,15 +952,20 @@ fn fresh_read(mode: FreshLine, fades_in: bool) -> FreshRead {
     match mode {
         FreshLine::Silence | FreshLine::Prefill => FreshRead::Silence,
         FreshLine::DirectUntilFilled => FreshRead::Fill,
-        FreshLine::DirectUnlessFadingIn => {
-            if fades_in && !MUTANT_FRESH_FADING_IN_DIRECT {
-                FreshRead::Silence
-            } else if !fades_in && MUTANT_FRESH_UNFADED_SILENT {
-                FreshRead::Silence
-            } else {
-                FreshRead::Fill
+            FreshLine::DirectUnlessFadingIn => {
+                // An edge that fades in reads the zeroed ring; any other one
+                // has a direct section. Each mutant flips one of the two cases.
+                let silent = if fades_in {
+                    !MUTANT_FRESH_FADING_IN_DIRECT
+                } else {
+                    MUTANT_FRESH_UNFADED_SILENT
+                };
+                if silent {
+                    FreshRead::Silence
+                } else {
+                    FreshRead::Fill
+                }
             }
-        }
     }
 }
 
@@ -1704,10 +1713,17 @@ impl<N: Node> Book<N> {
                 edge.old_tap = tap;
             }
             let settled = e.settled(now);
+            // A tap change on an edge still fading in: under
+            // `TapCrossing::AtAdoption` the slot continues as a retap
+            // (design §1.3.3). The runner defers it to the fade's end under
+            // `BusyRetap::Defer`, and `check_when` refuses it under
+            // `BusyRetap::Refuse`. Under `Settle`, as in version 0.2, it gets
+            // a fresh slot and the old one fades out beside it.
+            let retap_busy = cfg.tap_crossing == TapCrossing::AtAdoption;
             let split = if e.last == Last::Out {
                 tap != e.tap
             } else {
-                tap != e.tap && e.last == Last::In && !settled
+                tap != e.tap && e.last == Last::In && !settled && !retap_busy
             };
             if split {
                 if e.last == Last::Out || e.fade {

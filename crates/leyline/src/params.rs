@@ -695,7 +695,9 @@ impl<E: Copy> Pipeline<E> {
     }
 
     /// Places every newly collected message for the chunk `c`, as if no
-    /// instance were asleep.
+    /// instance were asleep. The runner always routes with
+    /// [`route_with`](Self::route_with); this is for the tests.
+    #[cfg(test)]
     pub(crate) fn route(&mut self, c: &Chunk<'_>, d: &mut DeliveryStats) {
         self.route_with(c, &|_| false, d);
     }
@@ -1968,7 +1970,9 @@ mod tests {
         assert_eq!(r.d.events_dropped_suspended, 1);
         assert_eq!(r.rx.stored(), 2, "due at or after the chunk start stays");
         r.end(164);
-        assert_eq!(r.credits.available(), 7);
+        // 8 credits, 3 taken by the sends, 1 back for the dropped event:
+        // the 2 stored entries still hold theirs.
+        assert_eq!(r.credits.available(), 6);
     }
 
     #[test]

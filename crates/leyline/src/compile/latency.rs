@@ -85,17 +85,6 @@ pub(crate) struct LatEdge {
 }
 
 impl LatEdge {
-    /// An aligned audio edge.
-    pub(crate) const fn aligned(from: Option<u32>, to: Option<u32>) -> LatEdge {
-        LatEdge {
-            from,
-            to,
-            aligned: true,
-            by_node: false,
-            event: false,
-        }
-    }
-
     /// Whether the edge raises its destination's arrival time.
     fn raises(&self) -> bool {
         self.aligned
@@ -343,7 +332,13 @@ mod tests {
 
     /// An aligned audio edge.
     fn e(from: Option<u32>, to: Option<u32>) -> LatEdge {
-        LatEdge::aligned(from, to)
+        LatEdge {
+            from,
+            to,
+            aligned: true,
+            by_node: false,
+            event: false,
+        }
     }
 
     /// An audio edge unaligned by its own option.

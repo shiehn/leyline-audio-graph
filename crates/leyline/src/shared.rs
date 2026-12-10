@@ -68,7 +68,7 @@
 mod edge;
 
 pub(crate) use self::edge::{
-    Applied, Cross, EdgeSlot, FillArm, Queued, Read, RunCtx, Segment, Segments, Turn, UNSET,
+    Cross, EdgeSlot, FillArm, Queued, Read, RunCtx, Segment, Segments, Turn, UNSET,
 };
 
 use crate::config::{Config, Env};
@@ -1078,7 +1078,10 @@ fn zeros(n: usize) -> Box<[AtomicU64]> {
 }
 
 impl Stats {
-    /// All zero, with no plan current and no group counters.
+    /// All zero, with no plan current and no group counters. For the unit
+    /// tests and the loom models; the engine uses
+    /// [`with_groups`](Self::with_groups).
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::with_groups(0)
     }

@@ -651,12 +651,14 @@ pub(super) unsafe fn adopt_groups<N: Node>(
                 .groups
                 .binary_search_by_key(&og.slot, |x| x.slot)
                 .is_err();
-            // SAFETY: R1: the runner still holds `old`, which refers to the
-            // slot. The closure touches only this slot.
-            if vanished
-                && unsafe { gt.with_group(og.slot, |s| s.suspended) }
-                && !MUTANT_EDIT_WAKE_UNCOUNTED
-            {
+            let vanished_suspended = if vanished {
+                // SAFETY: R1: the runner still holds `old`, which refers to
+                // the slot. The closure touches only this slot.
+                unsafe { gt.with_group(og.slot, |s| s.suspended) }
+            } else {
+                false
+            };
+            if vanished_suspended && !MUTANT_EDIT_WAKE_UNCOUNTED {
                 stats.add_group_wake(None);
             }
             for m in list(&o.group_lists.members, og.members) {
