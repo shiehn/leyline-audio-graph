@@ -229,3 +229,127 @@ fn speed() {
     measure("fan-in", fan_in, blocks);
     measure("random DAG", random_dag, blocks);
 }
+
+// ===== adoption cost of inheriting replacements (version 0.4) =====
+
+/// A node that does no work. A replacement under another tag inherits,
+/// with a hook that does nothing.
+struct Rep {
+    source: bool,
+    tag: u32,
+}
+
+impl Node for Rep {
+    type State = ();
+    type Event = ();
+
+    fn ports(&self) -> Ports<'_> {
+        if self.source {
+            Ports::new(&[], &[1])
+        } else {
+            Ports::new(&[1], &[1])
+        }
+    }
+
+    fn compatible_with(&self, older: &Self) -> bool {
+        self.tag == older.tag && self.source == older.source
+    }
+
+    fn adopts_from(&self, older: &Self) -> bool {
+        self.source == older.source
+    }
+
+    fn make_state(&self, _env: &Env) {}
+
+    fn process(&self, _state: &mut (), _cx: &mut Process<'_>) {}
+}
+
+/// A chain of `N` nodes, `k` of which, spread along it, carry `variant`.
+fn rep_chain(k: usize, variant: u32) -> Description<Rep> {
+    let step = (N - 1) / k.max(1);
+    let mut d = Description::with_capacity(N, N);
+    for i in 0..N {
+        let picked = k > 0 && i > 0 && (i - 1) % step == 0 && (i - 1) / step < k;
+        let tag = if picked { variant } else { 0 };
+        d.add(node(i), Rep { source: i == 0, tag });
+    }
+    for i in 1..N {
+        d.connect(node(i - 1).port(0), node(i).port(0));
+    }
+    d.connect_output(node(N - 1).port(0), 0);
+    d
+}
+
+/// The adopting block's excess over the steady block, in µs: the median
+/// and the 99th percentile over `rounds` adoptions, and the count of
+/// inheriting replacements of the last plan. With `inherit`, each round
+/// changes the tag of the `k` picked nodes; otherwise every state is kept.
+fn adoption_case(k: usize, inherit: bool, rounds: usize) -> (f64, f64, u32) {
+    let cfg = Config::new(48_000, BLOCK as u32);
+    let (mut control, mut audio) = leyline::new::<Rep>(cfg).expect("a valid config");
+    let mut left = vec![0.0_f32; BLOCK];
+    let mut right = vec![0.0_f32; BLOCK];
+    let mut run = |audio: &mut Audio<Rep>| {
+        let inputs: [&[f32]; 0] = [];
+        let mut outputs: [&mut [f32]; 2] = [left.as_mut_slice(), right.as_mut_slice()];
+        let t = Instant::now();
+        audio.process(Io::new(BLOCK, &inputs, &mut outputs));
+        t.elapsed().as_secs_f64() * 1e6
+    };
+    control
+        .publish(rep_chain(k, 0), When::Asap)
+        .expect("compiles");
+    for _ in 0..1_000 {
+        run(&mut audio);
+    }
+    control.collect();
+    let mut excess: Vec<f64> = Vec::with_capacity(rounds);
+    let (mut inherited, mut variant) = (0, 0);
+    for _ in 0..rounds {
+        if inherit {
+            variant ^= 1;
+        }
+        let info = control
+            .publish(rep_chain(k, variant), When::Asap)
+            .expect("compiles");
+        inherited = info.inherited_states;
+        let adopting = run(&mut audio);
+        let mut steady = [0.0_f64; 5];
+        for s in &mut steady {
+            *s = run(&mut audio);
+        }
+        steady.sort_unstable_by(f64::total_cmp);
+        excess.push(adopting - steady[2]);
+        control.collect();
+    }
+    excess.sort_unstable_by(f64::total_cmp);
+    let at = |per_mille: usize| excess[(excess.len() * per_mille / 1_000).min(excess.len() - 1)];
+    let result = (at(500), at(990), inherited);
+    control.shutdown().expect("no callback is running");
+    result
+}
+
+/// Adoption cost on the audio thread for 1,000 nodes with 0, 1 and 64
+/// inheriting replacements, against the same plans with kept states.
+///
+/// **Budget:** with no node inheriting, adoption cost is unchanged within
+/// noise; each inheriting replacement adds under 0.5 µs beyond its hook's
+/// own work (the hook here does nothing).
+#[test]
+#[ignore = "benchmark: cargo test --release --test bench -- --ignored --nocapture"]
+fn adoption_with_inheriting_replacements() {
+    let rounds = std::env::var("LEYLINE_BENCH_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2_000);
+    println!("budget: each inheriting replacement adds < 0.5 µs to the adopting block; {rounds} rounds");
+    for k in [0_usize, 1, 64] {
+        let (kept50, kept99, _) = adoption_case(k, false, rounds);
+        let (inh50, inh99, n) = adoption_case(k, true, rounds);
+        let per = if k > 0 { (inh50 - kept50) / k as f64 } else { 0.0 };
+        println!(
+            "inheriting {k:>3} (plan: {n:>3}) | kept: excess p50 {kept50:>8.2} µs, p99 {kept99:>8.2} µs \
+             | inheriting: p50 {inh50:>8.2} µs, p99 {inh99:>8.2} µs | per replacement {per:>6.3} µs"
+        );
+    }
+}

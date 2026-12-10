@@ -39,6 +39,11 @@ use crate::node::Node;
 /// Deferred retaps, fill crossfades, `ParamVisibility::FromRunStart`,
 /// `FadePlacement::AtSource` and `gate_period: Some(p)` add no condition:
 /// each depends only on frames.
+///
+/// Inheriting replacements ([`Node::adopts_from`]) add none either: this is
+/// the same runner, so [`Node::adopt_from`] runs at the same adoption frame,
+/// in-block adoptions included, and the older state is dropped by
+/// [`render`](Self::render)'s collection, on this thread.
 pub struct Offline<N: Node> {
     /// The control half: publish, set parameters, collect.
     pub control: Control<N>,

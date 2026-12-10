@@ -222,3 +222,32 @@ counting on, through every new audio path:
 The only allocation on an audio path is under the mutant
 `suspended_state_reset` (`make_state` on the audio thread), which the
 allocation test is not run against.
+
+## 6. Version 0.4: inheriting replacements
+
+The runner calls `Node::adopt_from` in `adopt_inherits` (`runner.rs`),
+after the edge requests of the adoption and before the plan it replaces
+is retired. The older instance is released with `GhostDone`, like a ghost:
+the return ring's room of one entry per state slot already covers it.
+Every mutant is in `check-cfg` and in `scripts/mutants.sh`.
+
+| Mutant | File | Rule | Test or model that must fail |
+|---|---|---|---|
+| `inherit_capacity_unchecked` | `compile/mod.rs` | The retire capacity is not checked | `inherit::capacity_is_refused_above_the_reserve` |
+| `inherit_fades_not_suppressed` | `compile/mod.rs` | An inheriting node's connections do not continue, and fade | `inherit::an_inheriting_replacement_does_not_fade`, `inherit::a_growing_delay_line_is_continuous` |
+| `inherit_hook_skipped` | `runner.rs` | `adopt_from` is not called | `inherit::a_growing_delay_line_is_continuous`, `inherit::the_hook_runs_once_at_the_adoption_frame` |
+| `inherit_hook_twice` | `runner.rs` | `adopt_from` is called twice | `inherit::the_hook_runs_once_at_the_adoption_frame` |
+| `inherit_hook_early` | `runner.rs` | For an in-block adoption, the hook runs at the chunk start, before the older instance's last frames | `inherit::the_hook_runs_once_at_the_adoption_frame`, `inherit::a_longer_delay_reads_inherited_history` |
+| `inherit_state_dropped_on_audio` | `runner.rs` | The older state is dropped on the audio thread | `inherit::the_older_state_is_dropped_on_control`, `alloc::inheriting_replacements_never_allocate_or_free` |
+| `inherit_done_early` | `runner.rs` | `GhostDone` before the hook's access to the older state | loom `inherited_state_release` |
+
+**Assumptions about the compiler.** The tests assume, as stage 1 built it,
+that an inheriting replacement keeps its connections' slots (so nothing
+fades and `fading_connections` is 0), and that `Book::on_ghost_done`
+accepts the `GhostDone` of an inheritance source and returns `true`.
+`inherit::the_older_state_is_dropped_on_control` also passes if the state
+is instead dropped when the last plan holding it returns: either way on
+control.
+
+Like `suspended_state_reset`, `inherit_state_dropped_on_audio` frees on an
+audio path, on purpose: the allocation test catches it.

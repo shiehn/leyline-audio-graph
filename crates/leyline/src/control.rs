@@ -38,6 +38,8 @@
 //! - **R3**: control may touch the state cell of a ghost whose `GhostDone`
 //!   it has popped. An asleep ghost, or one absorbed into a group that
 //!   suspended, reaches control the same way.
+//!   So does the older instance of an inheriting replacement, which the
+//!   runner releases at the adoption frame, after `Node::adopt_from`.
 //!
 //! **Group slots** carry nothing to free. Control initialises a fresh one
 //! under R2 (running, not forced) and zeroes its counters; the book frees it

@@ -937,3 +937,54 @@ fn delay_line_paths_never_allocate_or_free() {
     write_zero_turns();
     assert_no_audio_heap_traffic();
 }
+
+// ===== inheriting replacements (version 0.4) =====
+
+/// Ramp `1` into delay `2` (`frames` frames, inheriting) into gain `3`, to
+/// output 0.
+fn inheriting(frames: u32) -> Description<TestNode> {
+    let (a, dl, g) = (id(1), id(2), id(3));
+    let mut d = Description::new();
+    d.add(a, TestNode::ramp())
+        .add(dl, TestNode::delay(frames).with_inherit())
+        .add(g, TestNode::gain(1))
+        .connect(a.port(0), dl.port(0))
+        .connect(dl.port(0), g.port(0))
+        .connect_output(g.port(0), 0);
+    d
+}
+
+/// Inheriting replacements adopted at a block start and inside a block:
+/// `Node::adopt_from` copies history into memory both states own, and the
+/// older states go back to control.
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri")]
+fn inheriting_replacements_never_allocate_or_free() {
+    let mut cfg = config(64);
+    cfg.fade_frames = 32;
+    let (mut control, mut audio) = leyline::new::<TestNode>(cfg).expect("a valid config");
+    let mut buffers = Buffers::new();
+    let mut k = 0;
+    let sizes = &NEW_SIZES;
+    control
+        .publish(inheriting(10), When::Asap)
+        .expect("compiles");
+    run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 4);
+    let mut inherited = 0;
+    for (i, &frames) in [40_u32, 160, 40, 10].iter().enumerate() {
+        let when = if i % 2 == 0 {
+            When::Asap
+        } else {
+            When::AtFrame(control.status().frame + 37)
+        };
+        let info = control.publish(inheriting(frames), when).expect("compiles");
+        assert_eq!(info.fading_nodes, 0, "nothing fades for an inheriting replacement");
+        inherited += info.inherited_states;
+        run_calls(&mut control, &mut audio, &mut buffers, &mut k, sizes, 6);
+    }
+    assert_eq!(inherited, 4);
+    let s = control.status();
+    assert_eq!((s.return_overflow, s.late_adoptions), (0, 0));
+    assert_no_audio_heap_traffic();
+    control.shutdown().expect("no callback is running");
+}

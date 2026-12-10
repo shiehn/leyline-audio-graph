@@ -42,6 +42,10 @@
 //! - carries the groups across (`groups.rs`): wakes on membership changes,
 //!   resumes, and catch-up of edges into asleep readers before their
 //!   requests apply.
+//! - starts each inheriting replacement from the older instance that the
+//!   plan it replaces runs (`Node::adopt_from`), once, and releases that
+//!   instance to control with the ghost message: the runner never touches
+//!   its state again, and never drops it.
 //!
 //! The event half lives in `events.rs`, the groups in `groups.rs`, and the
 //! segmented mixing and prefill writes in `mix.rs`.
@@ -135,6 +139,21 @@ const MUTANT_PREFILL_SHORT_UNCOUNTED: bool = cfg!(leyline_mutant = "prefill_shor
 /// lines keep being written after it went back to control.
 const MUTANT_PREFILL_WRITES_RETIRED_PLAN: bool =
     cfg!(leyline_mutant = "prefill_writes_retired_plan");
+/// Mutant: `Node::adopt_from` is not called; an inheriting replacement
+/// starts from its fresh state.
+const MUTANT_INHERIT_HOOK_SKIPPED: bool = cfg!(leyline_mutant = "inherit_hook_skipped");
+/// Mutant: `Node::adopt_from` is called twice per inheriting replacement.
+const MUTANT_INHERIT_HOOK_TWICE: bool = cfg!(leyline_mutant = "inherit_hook_twice");
+/// Mutant: for an adoption inside a block, `Node::adopt_from` runs at the
+/// chunk start, before the older instance's last frames.
+const MUTANT_INHERIT_HOOK_EARLY: bool = cfg!(leyline_mutant = "inherit_hook_early");
+/// Mutant: the older state of an inheriting replacement is dropped on the
+/// audio thread.
+const MUTANT_INHERIT_STATE_DROPPED_ON_AUDIO: bool =
+    cfg!(leyline_mutant = "inherit_state_dropped_on_audio");
+/// Mutant: the older instance is reported released before the hook's last
+/// access to its state.
+const MUTANT_INHERIT_DONE_EARLY: bool = cfg!(leyline_mutant = "inherit_done_early");
 
 #[cfg(test)]
 thread_local! {
@@ -593,6 +612,97 @@ unsafe fn ghost_released<N: Node>(
         }
     }
     quiet
+}
+
+// ===== inheritance =====
+
+/// Starts each inheriting replacement of `next` from its older instance,
+/// at the adoption frame, and releases that instance to control.
+///
+/// For each entry of `Plan::inherits`:
+/// - if the new instance already runs as a live op of `cur`, it inherited
+///   when an earlier plan carrying it was adopted, and nothing is done;
+/// - otherwise the first source that runs as a live op of `cur` is taken:
+///   `Node::adopt_from` is called once, then the source is released like a
+///   ghost whose fade ended, through its released flag and `GhostDone`;
+/// - if no source runs there, the new state starts as made.
+///
+/// Nothing here allocates or frees, and no state is dropped.
+///
+/// # Safety
+///
+/// The caller holds the runner role and holds `cur` and `next` (R1 for every
+/// slot either refers to). `cur` has rendered every frame before the
+/// adoption frame and never runs again, and `next` runs no source.
+unsafe fn adopt_inherits<N: Node>(
+    cx: &Ctx<'_, N>,
+    cur: Option<&Plan<N>>,
+    next: &Plan<N>,
+    reporter: &mut Reporter<N>,
+) {
+    let Some(cur) = cur else {
+        return;
+    };
+    let t = cx.t;
+    let stats = &cx.core.stats;
+    let live = |slot: u32, inc: u32| op_of(cur, slot, inc).is_some_and(|op| !op.ghost);
+    let calls = if MUTANT_INHERIT_HOOK_SKIPPED {
+        0
+    } else if MUTANT_INHERIT_HOOK_TWICE {
+        2
+    } else {
+        1
+    };
+    for h in next.inherits.iter() {
+        if live(h.slot, h.inc) {
+            continue;
+        }
+        let sources = next.inherit_sources.get(h.sources.range()).unwrap_or(&[]);
+        let Some(src) = sources.iter().find(|s| live(s.slot, s.inc)) else {
+            continue;
+        };
+        let Some(op) = next.ops.get(h.op as usize) else {
+            continue;
+        };
+        let node = &next.tables[op.table as usize][op.node as usize];
+        let older = &next.tables[src.table as usize][src.node as usize];
+        let (slot, old_slot) = (h.slot, src.slot);
+        if MUTANT_INHERIT_DONE_EARLY {
+            reporter.send(Report::GhostDone { slot: old_slot }, stats);
+        }
+        for _ in 0..calls {
+            let hook = |d: &mut SlotData<N::State>| {
+                let Some(state) = d.split().0 else {
+                    return;
+                };
+                let take = |o: &mut SlotData<N::State>| {
+                    if let Some(older_state) = o.split().0 {
+                        node.adopt_from(state, older, older_state);
+                    }
+                };
+                // SAFETY: R1: `cur` runs `old_slot` as a live instance, so
+                // its released flag is clear. It is not `slot`, so this does
+                // not re-enter the cell being accessed, and `take` does not
+                // touch the tables.
+                unsafe { t.with_state(old_slot, take) };
+            };
+            // SAFETY: R1: `next` refers to `slot`, a fresh live instance.
+            // `hook` touches no other cell than `old_slot`'s state.
+            unsafe { t.with_state(slot, hook) };
+        }
+        if MUTANT_INHERIT_STATE_DROPPED_ON_AUDIO {
+            // SAFETY: none. This mutant drops the older state on the audio
+            // thread on purpose.
+            drop(unsafe { t.take_state(old_slot) });
+        }
+        // SAFETY: R1: `cur` refers to `old_slot`. The flag is set before
+        // `GhostDone` is pushed, and the runner never touches the state cell
+        // again: `cur` is retired at this adoption and `next` runs no source.
+        unsafe { t.set_released(old_slot) };
+        if !MUTANT_INHERIT_DONE_EARLY {
+            reporter.send(Report::GhostDone { slot: old_slot }, stats);
+        }
+    }
 }
 
 // ===== one node =====
@@ -1283,6 +1393,14 @@ impl<N: Node> Runner<N> {
         }
 
         let mid = split.map(|(k, _)| k as usize).filter(|&k| k > 0 && k < len);
+        if MUTANT_INHERIT_HOOK_EARLY
+            && mid.is_some()
+            && let Some(next) = self.scheduled.as_deref()
+        {
+            // SAFETY: R1: the runner holds both plans. This mutant breaks the
+            // rule that the hook runs after the older instance's last frame.
+            unsafe { adopt_inherits(&cx, self.current.as_deref(), next, &mut self.reporter) };
+        }
         {
             let t = cx.t;
             let asleep = |slot: u32| -> bool {
@@ -1415,7 +1533,8 @@ impl<N: Node> Runner<N> {
     /// short prefills, discards what dropped event connections carry, records
     /// the edit resets, applies its event ring requests and taps, settles the
     /// timed sends, carries the groups across, applies its edge requests,
-    /// reports the adoption and retires the previous plan.
+    /// starts its inheriting replacements from their older instances (see
+    /// `adopt_inherits`), reports the adoption and retires the previous plan.
     ///
     /// # Safety
     ///
@@ -1549,6 +1668,12 @@ impl<N: Node> Runner<N> {
             deferred += u64::from(a.deferred);
         }
         stats.add_retaps_deferred(deferred);
+        if !(MUTANT_INHERIT_HOOK_EARLY && frame != start) {
+            // SAFETY: R1: the runner holds both plans. The plan it runs has
+            // rendered every frame before `frame` and is retired below, and
+            // `plan` runs no source of its inheritances.
+            unsafe { adopt_inherits(cx, self.current.as_deref(), &plan, &mut self.reporter) };
+        }
         let id = plan.id;
         let old = self.current.replace(plan);
         self.adopt_frame = frame;

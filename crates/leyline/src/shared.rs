@@ -58,6 +58,13 @@
 //! - control zeroes a group slot's counters when it initialises the slot
 //!   under R2. The counters are Relaxed atomics; R4 publishes the zeroing.
 //!
+//! **New use in version 0.4.** At the adoption of a plan with inheriting
+//! replacements, the runner calls `Node::adopt_from` on the new state and
+//! the older one, both under R1: the plan it replaces runs the older
+//! instance. It then releases the older instance under R1 → R3 exactly like
+//! a ghost: the released flag, then `GhostDone`. The state is dropped on
+//! control.
+//!
 //! **Event rings** move only by ownership: into a fresh slot under R2, into a
 //! continuing slot inside an attach request of a plan, and back to control
 //! through the return ring. The audio thread never allocates or frees one.
@@ -850,8 +857,9 @@ impl<S> Tables<S> {
 /// A message from the audio thread to control, through the return ring.
 ///
 /// Every message that carries memory hands it to control, which frees it.
-/// Audio never frees anything. Version 0.3 adds no kind: groups use
-/// `GhostDone` for their early releases.
+/// Audio never frees anything. Versions 0.3 and 0.4 add no kind: groups use
+/// `GhostDone` for their early releases, and an inheriting replacement for
+/// the older instance it starts from.
 pub(crate) enum Report<N: Node> {
     /// Plan `id` took over at engine frame `frame`, `late` frames after its
     /// requested frame.
@@ -912,8 +920,9 @@ impl<N: Node> Reporter<N> {
 ///   ring hand-backs and event rings.
 /// - One more entry per state slot covers ghost reports. A slot reports
 ///   `GhostDone` at most once per incarnation, whether its fade ended, it
-///   fell silent, it was asleep or it was absorbed into a group that
-///   suspended. It is reused only after control has processed the retirement
+///   fell silent, it was asleep, it was absorbed into a group that
+///   suspended, or it was the older instance of an inheriting replacement.
+///   It is reused only after control has processed the retirement
 ///   of every plan that referred to it, and that retirement comes after the
 ///   report in the ring. So each slot has at most one unread `GhostDone` at a
 ///   time.

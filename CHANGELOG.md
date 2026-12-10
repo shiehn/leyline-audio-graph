@@ -25,7 +25,16 @@ that does not opt in: an application that compiled against 0.3.1 compiles unchan
 - **Plan information.** `PlanInfo::inherited_states`. Inheriting replacements are also counted in `fresh_states`.
 - **Errors.** `CompileError::InheritCapacity { inheriting, ghosts, cap }`. A plan whose ghosts and inheriting
   replacements together exceed `Config::max_fading_nodes` is refused at publish, never cut on the audio thread.
-- **Mutants**, listed in `check-cfg`: `inherit_capacity_unchecked`.
+- **Mutants**, listed in `check-cfg`: `inherit_capacity_unchecked`, `inherit_hook_skipped`, `inherit_hook_twice`,
+  `inherit_hook_early`, `inherit_state_dropped_on_audio`, `inherit_done_early` and `inherit_fades_not_suppressed`,
+  each caught by a test or a loom model listed in `scripts/mutants.sh`.
+- **Tests.** `tests/inherit.rs`: a delay line whose buffer grows fourfold continues bit for bit, at a block start
+  and inside a block, also when the new delay is longer; the hook runs once, at the adoption frame; it is not
+  called for a kept state, a plain replacement, a new identity or a superseded plan; nothing fades; the older
+  state is dropped on control; the capacity refusal; offline equals live. The allocation test and the loom model
+  `inherited_state_release` cover the new audio path.
+- **Benchmark.** `tests/bench.rs`, `adoption_with_inheriting_replacements`: the adopting block's excess over the
+  steady block, for 1,000 nodes with 0, 1 and 64 inheriting replacements, against kept states.
 
 ### Changed
 

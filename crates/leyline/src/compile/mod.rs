@@ -242,6 +242,10 @@ const MUTANT_BUSY_RETAP_SPLITS: bool = cfg!(leyline_mutant = "busy_retap_splits"
 /// Mutant: the retire capacity is not checked for inheriting replacements.
 const MUTANT_INHERIT_CAPACITY_UNCHECKED: bool =
     cfg!(leyline_mutant = "inherit_capacity_unchecked");
+/// Mutant: an inheriting replacement's connections and event connections
+/// do not continue: they fade as if it were a plain replacement.
+const MUTANT_INHERIT_FADES_NOT_SUPPRESSED: bool =
+    cfg!(leyline_mutant = "inherit_fades_not_suppressed");
 
 // ===== keys =====
 
@@ -781,7 +785,7 @@ impl CNode {
     /// A fresh instance whose connections cannot continue: fresh and not
     /// inheriting.
     fn keyless(&self) -> bool {
-        self.fresh && self.inherit_from == NONE
+        self.fresh && (self.inherit_from == NONE || MUTANT_INHERIT_FADES_NOT_SUPPRESSED)
     }
 
     /// Whether this node wants its new connections faded in.

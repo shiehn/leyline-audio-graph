@@ -243,6 +243,9 @@ pub struct TestNode {
     pub fade: bool,
     /// The answer to `fade_on_replace`, or `None` for the default.
     pub replace_fade: Option<bool>,
+    /// For a delay: a replacement by another delay of as many channels,
+    /// under the same identity, inherits its history (`Node::adopts_from`).
+    pub inherit: bool,
     /// Where to record what it does, if anywhere.
     pub probe: Option<Arc<Probe>>,
     /// Records each run: `[frame, frames, adopted_at, param(0) bits]`.
@@ -271,6 +274,7 @@ impl TestNode {
             compat: 0,
             fade: true,
             replace_fade: None,
+            inherit: false,
             probe: None,
             runs: None,
             decisions: None,
@@ -366,6 +370,14 @@ impl TestNode {
     #[must_use]
     pub fn with_replace_fade(mut self, fade: bool) -> Self {
         self.replace_fade = Some(fade);
+        self
+    }
+
+    /// Lets a replacement of this delay under the same identity start from
+    /// the older delay's history (see the field `inherit`).
+    #[must_use]
+    pub fn with_inherit(mut self) -> Self {
+        self.inherit = true;
         self
     }
 
@@ -473,6 +485,30 @@ impl Node for TestNode {
 
     fn fade_on_replace(&self) -> bool {
         self.replace_fade.unwrap_or(self.fade)
+    }
+
+    fn adopts_from(&self, older: &Self) -> bool {
+        self.inherit
+            && self.channels == older.channels
+            && matches!(
+                (&self.kind, &older.kind),
+                (Kind::Delay { .. }, Kind::Delay { .. })
+            )
+    }
+
+    fn adopt_from(&self, state: &mut TestState, _older: &Self, older_state: &mut TestState) {
+        // The newest samples of the older ring go, oldest first, to the end
+        // of the new ring, which is read from its start: the delayed signal
+        // continues where the older delay left off.
+        let from = older_state.pos;
+        for (new, old) in state.rings.iter_mut().zip(&older_state.rings) {
+            let (l, n) = (new.len(), old.len());
+            let m = l.min(n);
+            for (k, s) in new[l - m..].iter_mut().enumerate() {
+                *s = old[(from + n - m + k) % n];
+            }
+        }
+        state.pos = 0;
     }
 
     fn make_state(&self, _env: &Env) -> TestState {

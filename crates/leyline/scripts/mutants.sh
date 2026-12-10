@@ -65,6 +65,8 @@ MUTANTS=(
   "asleep_ghost_done_early:$M::asleep_ghost_release"
   "growth_steps_retired_plan:$M::growth_from_scheduled_retired"
   "prefill_writes_retired_plan:$M::prefill_scheduled_retired"
+  # ----- new in 0.4 -----
+  "inherit_done_early:$M::inherited_state_release"
 )
 
 LOOM_MODELS=(
@@ -75,6 +77,7 @@ LOOM_MODELS=(
   "$M::event_slot_reuse" "$M::ring_attach_and_detach"
   "$M::group_slot_reuse" "$M::asleep_ghost_release"
   "$M::growth_from_scheduled_retired" "$M::prefill_scheduled_retired"
+  "$M::inherited_state_release"
 )
 
 # ===== behaviour =====
@@ -203,6 +206,14 @@ BEHAVIOUR=(
   "silent_turn_gone_takes_turn:silent_turn::gone_edge_takes_no_turn"
   "edit_events_return_before_clear:lib::runner::tests::a_plan_without_event_inputs_still_cuts_the_dropped_rings,lib::runner::tests::the_early_return_of_edit_events_changes_nothing"
   "adopt_walk_skips_last:$PRM::the_live_walk_matches_the_walk_over_the_capacity,$PRM::an_adoption_drops_every_gone_entry_of_a_full_table,$PRM::a_release_during_the_walk_keeps_it_going"
+
+  # ----- 0.4, inheriting replacements -----
+  "inherit_capacity_unchecked:inherit::capacity_is_refused_above_the_reserve"
+  "inherit_hook_skipped:inherit::a_growing_delay_line_is_continuous,inherit::the_hook_runs_once_at_the_adoption_frame"
+  "inherit_hook_twice:inherit::the_hook_runs_once_at_the_adoption_frame"
+  "inherit_hook_early:inherit::the_hook_runs_once_at_the_adoption_frame,inherit::a_longer_delay_reads_inherited_history"
+  "inherit_state_dropped_on_audio:inherit::the_older_state_is_dropped_on_control,alloc::inheriting_replacements_never_allocate_or_free"
+  "inherit_fades_not_suppressed:inherit::an_inheriting_replacement_does_not_fade,inherit::a_growing_delay_line_is_continuous"
 )
 
 selected=("$@")

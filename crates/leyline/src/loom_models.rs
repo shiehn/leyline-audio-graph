@@ -1833,3 +1833,135 @@ fn prefill_scheduled_retired() {
         drop(audio);
     });
 }
+
+// ===== inheritance (version 0.4) =====
+
+/// A mono source. Two values are compatible only under the same
+/// generation; a value of another generation inherits the run count.
+struct Ih {
+    generation: u32,
+    probe: StdArc<Probe>,
+}
+
+struct IhState {
+    runs: u64,
+    probe: StdArc<Probe>,
+}
+
+impl Drop for IhState {
+    fn drop(&mut self) {
+        self.probe.dropped.fetch_add(1, StdOrdering::SeqCst);
+    }
+}
+
+impl Node for Ih {
+    type State = IhState;
+    type Event = ();
+
+    fn ports(&self) -> Ports<'_> {
+        Ports::new(&[], &[1])
+    }
+
+    fn compatible_with(&self, older: &Self) -> bool {
+        self.generation == older.generation
+    }
+
+    fn adopts_from(&self, _older: &Self) -> bool {
+        true
+    }
+
+    fn adopt_from(&self, state: &mut IhState, _older: &Self, older_state: &mut IhState) {
+        state.runs = older_state.runs;
+    }
+
+    fn make_state(&self, _env: &Env) -> IhState {
+        self.probe.made.fetch_add(1, StdOrdering::SeqCst);
+        IhState {
+            runs: 0,
+            probe: self.probe.clone(),
+        }
+    }
+
+    fn process(&self, state: &mut IhState, cx: &mut Process<'_>) {
+        state.runs += 1;
+        cx.outputs().port(0).fill(0.5);
+    }
+}
+
+/// Node 1 of generation `generation`, connected to output channel 0.
+fn ih_single(generation: u32, probe: &StdArc<Probe>) -> Description<Ih> {
+    let mut d = Description::new();
+    let node = Ih {
+        generation,
+        probe: probe.clone(),
+    };
+    d.add(NodeId(1), node).connect_output(NodeId(1).port(0), 0);
+    d
+}
+
+/// Renders one 4-frame call of an inheriting engine.
+fn ih_block(audio: &mut Audio<Ih>) -> Processed {
+    let mut out = [9.0_f32; 4];
+    let inputs: [&[f32]; 0] = [];
+    let mut outputs: [&mut [f32]; 1] = [&mut out];
+    audio.process(Io::new(4, &inputs, &mut outputs))
+}
+
+/// R1 → R3 for the older instance of an inheriting replacement.
+///
+/// Plan 1 has node 1 of generation 0. While the audio thread renders two
+/// blocks, control publishes plan 2, where node 1 is of generation 1 and
+/// inherits. The block that adopts plan 2 calls `adopt_from` on both
+/// states, then releases the older instance with `GhostDone`, and control
+/// drops the older state when it pops the report, concurrently with the
+/// next block.
+///
+/// **Against the mutants**
+/// - `inherit_done_early`: the runner reads the older state in the hook
+///   after the report that hands it to control.
+#[test]
+fn inherited_state_release() {
+    explore("inherited state release", 5, Some(2), |yield_after| {
+        let (old, new) = (Probe::new(), Probe::new());
+        let (mut control, mut audio) = crate::new::<Ih>(tiny(0)).expect("valid config");
+        control
+            .publish(ih_single(0, &old), When::Asap)
+            .expect("plan 1 compiles");
+        ih_block(&mut audio);
+        control.collect();
+
+        let player = thread::spawn(move || {
+            for i in 0..2 {
+                if i > 0 {
+                    // The time between two callbacks.
+                    thread::yield_now();
+                }
+                ih_block(&mut audio);
+            }
+            audio
+        });
+        if yield_after {
+            thread::yield_now();
+        }
+        let info = control
+            .publish(ih_single(1, &new), When::Asap)
+            .expect("plan 2 compiles");
+        assert_eq!((info.inherited_states, info.fading_nodes), (1, 0));
+        // A block may adopt plan 2 before control collects.
+        thread::yield_now();
+        control.collect();
+        // A block may run after a collect that dropped the older state.
+        thread::yield_now();
+        control.collect();
+        let mut audio = player.join().expect("the audio thread panicked");
+        // Plan 2 is adopted by now at the latest.
+        ih_block(&mut audio);
+        control.collect();
+        assert!(old.dropped() <= 1, "never dropped twice");
+        assert_eq!(new.dropped(), 0, "the new instance runs on");
+        drop(control);
+        assert_eq!((old.made(), old.dropped()), (1, 1), "the older state");
+        assert_eq!((new.made(), new.dropped()), (1, 1), "the new state");
+        drop(audio);
+    });
+}
