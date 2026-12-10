@@ -1670,10 +1670,9 @@ fn asleep_ghost_release() {
 ///
 /// Under `TapCrossing::AtAdoption`, plan 1 delays source 1 by 2 on line L.
 /// Plan 2, scheduled far ahead, grows L to delay by 8; the runner starts
-/// the growth when it takes plan 2. Plan 3 (empty, `Asap`) displaces plan 2
-/// and is adopted at once, so plans 1 and 2 both come back, and no held
-/// plan refers to L. While the audio thread renders, control collects them
-/// and frees L under R2.
+/// the growth if it takes plan 2. Plan 3 (empty, `Asap`) displaces plan 2,
+/// so plans 1 and 2 both come back, and no held plan refers to L; control
+/// collects them and frees L under R2.
 ///
 /// **The race.** Plan 2 is published before the spawn but not taken. The
 /// audio thread then renders two blocks while control publishes plan 3
