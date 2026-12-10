@@ -952,20 +952,20 @@ fn fresh_read(mode: FreshLine, fades_in: bool) -> FreshRead {
     match mode {
         FreshLine::Silence | FreshLine::Prefill => FreshRead::Silence,
         FreshLine::DirectUntilFilled => FreshRead::Fill,
-            FreshLine::DirectUnlessFadingIn => {
-                // An edge that fades in reads the zeroed ring; any other one
-                // has a direct section. Each mutant flips one of the two cases.
-                let silent = if fades_in {
-                    !MUTANT_FRESH_FADING_IN_DIRECT
-                } else {
-                    MUTANT_FRESH_UNFADED_SILENT
-                };
-                if silent {
-                    FreshRead::Silence
-                } else {
-                    FreshRead::Fill
-                }
+        FreshLine::DirectUnlessFadingIn => {
+            // An edge that fades in reads the zeroed ring; any other one
+            // has a direct section. Each mutant flips one of the two cases.
+            let silent = if fades_in {
+                !MUTANT_FRESH_FADING_IN_DIRECT
+            } else {
+                MUTANT_FRESH_UNFADED_SILENT
+            };
+            if silent {
+                FreshRead::Silence
+            } else {
+                FreshRead::Fill
             }
+        }
     }
 }
 
