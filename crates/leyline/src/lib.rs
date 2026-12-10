@@ -7,6 +7,8 @@
 //! - handing new plans to the audio thread without locks;
 //! - timed delivery of parameter changes and of application-defined events
 //!   between nodes;
+//! - parameter values set from the audio thread for the next call, and
+//!   values a plan carries for its nodes;
 //! - groups of nodes that a gate node may suspend.
 //!
 //! It ships no DSP, no node kinds, no audio device, no files and no clock. It
@@ -27,7 +29,8 @@
 //!   - States are created and dropped only here.
 //! - **Audio** runs in the realtime callback. [`Audio::process`]:
 //!   - adopts new plans at a block start or at an exact frame;
-//!   - applies parameter changes;
+//!   - applies parameter changes, from control and from
+//!     [`Audio::queue_param`];
 //!   - asks gates whether their groups run;
 //!   - runs the nodes and writes the outputs.
 //!
@@ -107,6 +110,9 @@
 //!   [`Config::fade_frames`] and then released. It is released at once if it
 //!   cannot be heard, if it is asleep in a suspended group, or as soon as
 //!   [`Node::is_silent`] says so.
+//! - A plan may carry parameter values ([`Description::set_param`]). A node
+//!   with one takes it at the adoption frame, whether its state is kept,
+//!   inheriting or fresh.
 //!
 //! **Connections**
 //! - Added audio connections fade in, and removed ones fade out.
@@ -157,12 +163,33 @@
 //! - [`Config::param_visibility`] chooses whether a change at a run's first
 //!   frame is visible through [`Process::param`] in that run.
 //!
+//! ### From the audio thread
+//!
+//! Some hosts drain their own command ring on the audio thread at the start
+//! of each call, and only then know where a value lands. Between calls they
+//! queue what they find with [`Audio::queue_param`], from the next call's
+//! first frame, or [`Audio::queue_param_in_run`], at an offset into it:
+//! - A value names the plan whose table it changes. It reaches that plan if
+//!   it runs at the call's first frame, or if the call adopts it, from the
+//!   adoption frame and after the plan's carried values. A value for any
+//!   other plan, an unknown node or an unknown index is discarded and
+//!   counted.
+//! - A run-start value is visible through [`Process::param`] from the
+//!   call's first frame, whatever [`Config::param_visibility`] says.
+//! - A later value for the same parameter supersedes values queued at its
+//!   offset or later. Applied values hold in later calls.
+//! - The queue holds [`Config::audio_param_capacity`] values, allocated at
+//!   creation, and empties at every call. A value past it is refused with
+//!   [`QueueFull`] and counted. Queueing never blocks or allocates.
+//!
 //! ## Offline rendering, and bit-exactness
 //!
 //! [`Offline`] drives the same plan and the same node code from your own loop.
 //! Offline and live output are equal, bit for bit, when all of these hold:
 //! - the descriptions are the same, with [`When::AtFrame`] adoption frames;
 //! - the same messages are drained in the same blocks;
+//! - the same values are queued from the audio thread before the same calls,
+//!   or before the same offline renders;
 //! - the sequence of block lengths is the same, unless your nodes do not
 //!   depend on it;
 //! - with groups and [`Config::gate_period`] `None`, the sequence of call
@@ -243,7 +270,7 @@ pub use crate::control::{
 pub use crate::desc::{
     Align, ConnectOptions, Description, EventConnectOptions, GroupId, NodeOptions,
 };
-pub use crate::error::{CompileError, ConfigError, PublishError, SendError, TakeError};
+pub use crate::error::{CompileError, ConfigError, PublishError, QueueFull, SendError, TakeError};
 pub use crate::event::{
     EventIn, EventInputs, EventOutput, EventOutputs, Incoming, PushError, ResetCause,
 };

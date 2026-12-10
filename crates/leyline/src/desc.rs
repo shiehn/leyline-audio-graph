@@ -1,5 +1,6 @@
 //! The description an application builds: nodes, audio and event
-//! connections, control feeds, initial parameter values and groups.
+//! connections, control feeds, initial and carried parameter values, and
+//! groups.
 
 use core::fmt;
 
@@ -282,7 +283,8 @@ pub(crate) struct NodeEntry<N> {
     pub(crate) options: NodeOptions,
 }
 
-/// An initial parameter value, applied only to a fresh state.
+/// A parameter value named in a description: an initial value, applied only
+/// to a fresh state, or a carried value, applied to the instance at adoption.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct InitParam {
     pub(crate) id: NodeId,
@@ -342,6 +344,9 @@ pub struct Description<N: Node> {
     pub(crate) conns: Vec<Conn>,
     pub(crate) events: Vec<EventConn>,
     pub(crate) params: Vec<InitParam>,
+    /// Values the plan carries for its instances (`set_param`), in call
+    /// order.
+    pub(crate) carried: Vec<InitParam>,
     pub(crate) groups: Vec<GroupEntry>,
 }
 
@@ -354,6 +359,7 @@ impl<N: Node> Description<N> {
             conns: Vec::new(),
             events: Vec::new(),
             params: Vec::new(),
+            carried: Vec::new(),
             groups: Vec::new(),
         }
     }
@@ -367,6 +373,7 @@ impl<N: Node> Description<N> {
             conns: Vec::with_capacity(connections),
             events: Vec::new(),
             params: Vec::new(),
+            carried: Vec::new(),
             groups: Vec::new(),
         }
     }
@@ -389,9 +396,34 @@ impl<N: Node> Description<N> {
     /// is made for it.
     ///
     /// A kept state keeps its current values. Use
-    /// [`Control::set_param`](crate::Control::set_param) to change those.
+    /// [`Control::set_param`](crate::Control::set_param) to change those, or
+    /// carry a value in the plan with [`set_param`](Self::set_param).
     pub fn set_initial_param(&mut self, id: NodeId, index: ParamIndex, value: f64) -> &mut Self {
         self.params.push(InitParam { id, index, value });
+        self
+    }
+
+    /// A value this plan carries for parameter `index` of node `id`.
+    ///
+    /// When the plan is adopted, the node's instance takes it at the
+    /// adoption frame, whether its state is kept, inheriting or fresh. A
+    /// fresh state also starts with it, as with
+    /// [`set_initial_param`](Self::set_initial_param), which it overrides.
+    /// A node without a carried value keeps today's behaviour: a kept state
+    /// keeps its values.
+    ///
+    /// - At the adoption frame, carried values apply first: before
+    ///   control's timed changes due at that frame, and before values queued
+    ///   on the audio thread for the adopted plan (see
+    ///   [`Audio::queue_param`](crate::Audio::queue_param)), which override
+    ///   them.
+    /// - Several values for one node and index apply in call order, so the
+    ///   last one stays.
+    /// - A node or index not in the description is refused when the
+    ///   description is compiled, as with `set_initial_param`.
+    /// - Ghosts take no carried value.
+    pub fn set_param(&mut self, id: NodeId, index: ParamIndex, value: f64) -> &mut Self {
+        self.carried.push(InitParam { id, index, value });
         self
     }
 
@@ -566,9 +598,9 @@ impl<N: Node> Description<N> {
     }
 
     /// Removes node `id` and everything that touches it: audio and event
-    /// connections, control feeds, initial parameters, its group membership,
-    /// and any group it gates. Returns the node, or `None` if it was not
-    /// there.
+    /// connections, control feeds, initial and carried parameters, its group
+    /// membership, and any group it gates. Returns the node, or `None` if it
+    /// was not there.
     ///
     /// The other nodes keep their order. This takes time linear in the size
     /// of the description.
@@ -578,6 +610,7 @@ impl<N: Node> Description<N> {
         self.conns.retain(|c| !c.touches(id));
         self.events.retain(|c| !c.touches(id));
         self.params.retain(|p| p.id != id);
+        self.carried.retain(|p| p.id != id);
         self.groups.retain(|g| g.gate != id);
         for g in &mut self.groups {
             g.members.retain(|&m| m != id);
@@ -636,6 +669,7 @@ impl<N: Node> Description<N> {
         self.conns.clear();
         self.events.clear();
         self.params.clear();
+        self.carried.clear();
         self.groups.clear();
     }
 }
@@ -653,6 +687,7 @@ impl<N: Node + Clone> Clone for Description<N> {
             conns: self.conns.clone(),
             events: self.events.clone(),
             params: self.params.clone(),
+            carried: self.carried.clone(),
             groups: self.groups.clone(),
         }
     }
@@ -665,6 +700,7 @@ impl<N: Node> fmt::Debug for Description<N> {
             .field("connections", &self.conns.len())
             .field("event_connections", &self.events.len())
             .field("initial_params", &self.params.len())
+            .field("carried_params", &self.carried.len())
             .field("groups", &self.groups.len())
             .finish()
     }
@@ -719,14 +755,19 @@ mod tests {
             .connect(NodeId(1).port(0), NodeId(2).port(0))
             .connect(NodeId(2).port(0), NodeId(3).port(0))
             .connect_input(0, NodeId(3).port(0))
-            .set_initial_param(NodeId(2), 0, 1.0);
+            .set_initial_param(NodeId(2), 0, 1.0)
+            .set_param(NodeId(2), 0, 2.0)
+            .set_param(NodeId(3), 0, 3.0);
         assert_eq!(d.remove(NodeId(2)).map(|n| n.0), Some(2));
         assert_eq!(d.node_count(), 2);
         assert_eq!(d.connection_count(), 1);
         assert!(d.params.is_empty());
+        assert_eq!(d.carried.len(), 1);
+        assert_eq!(d.carried[0].id, NodeId(3));
         assert!(d.remove(NodeId(2)).is_none());
         d.clear();
         assert_eq!(d.node_count(), 0);
+        assert!(d.carried.is_empty());
     }
 
     #[test]

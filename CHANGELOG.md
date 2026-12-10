@@ -2,6 +2,61 @@
 
 Both crates of this workspace, `leyline` and `leyline-notes`, share one version.
 
+## 0.5.0
+
+Parameters a host sets from its audio thread, and parameter values a plan carries. Nothing changes for a host that
+uses neither: an application that compiled against 0.4.0 compiles unchanged and renders the same samples.
+
+### Added
+
+- **Plan-carried values.** `Description::set_param`. When the plan is adopted, each node with a carried value takes
+  it at the adoption frame, whether its state is kept, inheriting or fresh; a fresh state also starts with it, as
+  with `set_initial_param`. A node or index not in the description is refused at publish. A node without a carried
+  value behaves as before.
+- **The audio-side parameter queue.** `Audio::queue_param` and `Audio::queue_param_in_run`, called on the audio
+  thread between `process` calls, for hosts that drain their own command ring there. At the next call:
+  - a value names the plan whose table it changes. For the plan running at the call's first frame it applies from
+    frame 0, or at its offset. For the plan the call adopts at frame `k` it applies to that plan's nodes from `k`,
+    after the plan's carried values: at its offset if that is `k` or later, at `k` otherwise;
+  - a value for any other plan, for a node not in the plan or for an index past the node's parameters is discarded
+    and counted, and never held for a later call. Ghosts and silent instances receive nothing;
+  - at one frame, values apply in this order: the adopted plan's carried values, control's timed changes,
+    run-start values, then in-run values at that offset, each in queue order;
+  - a later value for one (plan, node, index) removes those queued earlier in the same call at its offset or later;
+  - a run-start value is visible through `Process::param` and `GateContext::param` from the call's first frame,
+    whatever `ParamVisibility` says. An applied value holds in later calls;
+  - the queue empties at every call;
+  - the offline renderer applies the same rules, so offline and live agree bit for bit.
+- **Capacity.** `Config::audio_param_capacity`: 256 values a call by default, `0` to disable the queue. The queue
+  is allocated at creation.
+- **Errors.** `QueueFull`, returned when the queue is full. Nothing is queued and the refusal is counted: a value is
+  never dropped silently.
+- **Counters.** `Status::params_discarded` and `Status::params_queue_full`, monotonic.
+- **Mutants**, listed in `check-cfg`: `audio_param_one_run_late`, `carried_param_skipped`,
+  `audio_param_offset_at_start`, `audio_param_held_for_plan`, `audio_param_full_silent`,
+  `audio_param_before_carried`, `audio_param_no_supersede`, `audio_param_unknown_applied` and
+  `audio_param_to_ghost`, each caught by a test listed in `scripts/mutants.sh`.
+- **Tests.** `tests/audio_params.rs`: a value lands in the call it is queued for, under every `ParamVisibility`
+  and at every offset; a host draining its own ring matches a reference bit for bit over random block sizes and
+  command timings; the plan rules, with adoption at frame 0 and inside a call; carried values on kept,
+  inheriting and fresh nodes; ordering at one frame; supersession; values holding; unknown nodes and indices;
+  ghosts; capacity; offline equals live. The allocation tests cover queueing and applying.
+- **Benchmark.** `tests/bench.rs`, `audio_param_queue`: at 1,000 nodes, the excess over the steady call of a call
+  with 0, 16 and 256 queued values, and of an adopting call with a full carried table, against the same calls
+  without a queue.
+
+### Kept
+
+- `Control::set_param`, its timeline, and `ParamVisibility`'s meaning for it are unchanged.
+- `set_initial_param` still sets a fresh state's value only.
+- The audio thread never allocates, frees, locks, waits or makes a system call. Queueing a value is O(1), and
+  applying the queue costs O(values queued).
+- `leyline` gains no dependency.
+
+### Migrating from 0.4
+
+Nothing is required. `Config` is `#[non_exhaustive]`, and its new field takes its default from `Config::new`.
+
 ## 0.4.0
 
 A replacement can start from the state of the instance it replaces. Every existing behaviour is unchanged for a node

@@ -3,6 +3,8 @@
 use core::fmt;
 
 use crate::config::Config;
+use crate::error::QueueFull;
+use crate::ids::{NodeId, ParamIndex, PlanId};
 use crate::node::Node;
 use crate::runner::Engine;
 use crate::sync::Arc;
@@ -78,8 +80,32 @@ pub enum Processed {
     SilentNoPlan,
 }
 
+/// One value queued from the audio thread for the next call.
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[allow(dead_code, reason = "applied by the runner")]
+pub(crate) struct QueuedParam {
+    /// The plan whose table it changes.
+    pub(crate) plan: PlanId,
+    /// The node, in that plan.
+    pub(crate) id: NodeId,
+    /// The parameter.
+    pub(crate) index: ParamIndex,
+    /// The value.
+    pub(crate) value: f64,
+    /// Frames into the call; 0 for a run-start value.
+    pub(crate) offset: u32,
+    /// Whether it was queued with `queue_param`, as a run-start value.
+    pub(crate) start: bool,
+}
+
 /// The audio half of an engine. Call [`process`](Audio::process) from your
 /// device callback or render loop.
+///
+/// **Parameters from the audio thread.** A host that drains its own command
+/// ring on the audio thread queues what it finds with
+/// [`queue_param`](Audio::queue_param) and
+/// [`queue_param_in_run`](Audio::queue_param_in_run) between calls; the
+/// values land in the next call.
 ///
 /// **Dropping it.** Normally [`Control`](crate::Control) is dropped or shut
 /// down first, and frees everything on its own thread, so dropping `Audio`
@@ -88,11 +114,21 @@ pub enum Processed {
 /// realtime-safe.
 pub struct Audio<N: Node> {
     engine: Arc<Engine<N>>,
+    /// The values queued for the next call, in queue order. Allocated at
+    /// creation with room for `capacity` values, and never grown.
+    queued: Vec<QueuedParam>,
+    /// `Config::audio_param_capacity`.
+    capacity: usize,
 }
 
 impl<N: Node> Audio<N> {
     pub(crate) fn new(engine: Arc<Engine<N>>) -> Self {
-        Audio { engine }
+        let capacity = engine.core.config.audio_param_capacity as usize;
+        Audio {
+            engine,
+            queued: Vec::with_capacity(capacity),
+            capacity,
+        }
     }
 
     /// Renders one call into `io`, overwriting every output frame.
@@ -115,8 +151,117 @@ impl<N: Node> Audio<N> {
     ///   control.
     /// - If control has taken ownership, it writes silence and returns
     ///   [`Processed::SilentControlOwns`].
+    ///
+    /// **The audio parameter queue** empties at every call: the values
+    /// queued since the previous call (see [`queue_param`](Audio::queue_param))
+    /// apply in this one or are discarded and counted. None is kept for a
+    /// later call.
     pub fn process(&mut self, io: Io<'_, '_>) -> Processed {
-        self.engine.callback(io)
+        let done = self.engine.callback(io);
+        self.queued.clear();
+        done
+    }
+
+    /// Queues a value for parameter `index` of node `id` in plan `plan`, to
+    /// take effect in the next [`process`](Audio::process) call from that
+    /// call's first frame. It is visible through
+    /// [`Process::param`](crate::Process::param) and
+    /// [`GateContext::param`](crate::GateContext::param) in that call,
+    /// whatever [`ParamVisibility`](crate::ParamVisibility) says.
+    ///
+    /// Call it on the audio thread, between `process` calls. It takes O(1)
+    /// and never allocates, locks, waits or makes a system call.
+    ///
+    /// **Which plan a value reaches**, at the next call:
+    /// - The plan running at the call's first frame: the value applies to it
+    ///   from frame 0.
+    /// - The plan the call adopts, at frame `k` (0 included): the value
+    ///   applies to that plan's nodes from `k`, after the plan's carried
+    ///   values (see [`Description::set_param`](crate::Description::set_param)),
+    ///   which it overrides. A node kept across the adoption takes it at `k`.
+    ///   Before `k`, the running plan's nodes see only values for the running
+    ///   plan.
+    /// - Any other plan, older or published but not adopted in the call: the
+    ///   value is discarded and counted. It is never held for a later call.
+    ///
+    /// **Other rules**
+    /// - A node not in `plan`, or an index past its parameter count: the
+    ///   value is discarded and counted.
+    /// - Ghosts and silent instances never receive a queued value; a
+    ///   fading-out instance keeps what it had.
+    /// - At one frame, values apply in this order: the adopted plan's
+    ///   carried values, control's timed changes due at that frame, run-start
+    ///   values in queue order, then in-run values at that offset in queue
+    ///   order.
+    /// - A later value supersedes: queuing a value for one (plan, node,
+    ///   index) at offset `o` removes the values queued earlier in the same
+    ///   call for it at offset `o` or later. A run-start value is offset 0,
+    ///   so it removes all of them. Earlier offsets stay.
+    /// - A value holds: it stays the parameter's value in later calls, until
+    ///   something changes it.
+    /// - The queue empties at every call. Discards and refusals are counted
+    ///   in [`Status`](crate::Status), readable from control.
+    ///
+    /// # Errors
+    ///
+    /// [`QueueFull`] if [`Config::audio_param_capacity`] values are already
+    /// queued for the next call, or the capacity is 0. Nothing is queued and
+    /// the refusal is counted. It never blocks and never drops a value
+    /// silently.
+    pub fn queue_param(
+        &mut self,
+        plan: PlanId,
+        id: NodeId,
+        index: ParamIndex,
+        value: f64,
+    ) -> Result<(), QueueFull> {
+        self.push(QueuedParam {
+            plan,
+            id,
+            index,
+            value,
+            offset: 0,
+            start: true,
+        })
+    }
+
+    /// As [`queue_param`](Audio::queue_param), at `offset` frames into the
+    /// next [`process`](Audio::process) call.
+    ///
+    /// `offset` must be below that call's length: a later offset is
+    /// discarded and counted at the call. For the plan the call adopts at
+    /// frame `k`, a value at an offset before `k` applies at `k`. Every rule
+    /// of `queue_param` holds, with the value's offset in place of frame 0.
+    ///
+    /// # Errors
+    ///
+    /// As [`queue_param`](Audio::queue_param).
+    pub fn queue_param_in_run(
+        &mut self,
+        plan: PlanId,
+        id: NodeId,
+        index: ParamIndex,
+        value: f64,
+        offset: u32,
+    ) -> Result<(), QueueFull> {
+        self.push(QueuedParam {
+            plan,
+            id,
+            index,
+            value,
+            offset,
+            start: false,
+        })
+    }
+
+    /// Appends `param` if there is room. It never allocates: the room was
+    /// reserved at creation and the queue is never grown.
+    fn push(&mut self, param: QueuedParam) -> Result<(), QueueFull> {
+        if self.queued.len() >= self.capacity {
+            return Err(QueueFull);
+        }
+        self.queued.push(param);
+        Ok(())
     }
 
     /// The engine frame at the end of the last call: the total frames
@@ -138,5 +283,58 @@ impl<N: Node> fmt::Debug for Audio<N> {
         f.debug_struct("Audio")
             .field("frame", &self.frame())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use crate::config::Env;
+    use crate::node::Ports;
+    use crate::process::Process;
+
+    struct Quiet;
+
+    impl Node for Quiet {
+        type State = ();
+        type Event = ();
+        fn ports(&self) -> Ports<'_> {
+            Ports::NONE
+        }
+        fn compatible_with(&self, _older: &Self) -> bool {
+            true
+        }
+        fn make_state(&self, _env: &Env) {}
+        fn process(&self, _state: &mut (), _cx: &mut Process<'_>) {}
+    }
+
+    fn config(capacity: u32) -> Config {
+        let mut config = Config::new(48_000, 64);
+        config.audio_param_capacity = capacity;
+        config
+    }
+
+    #[test]
+    fn the_queue_refuses_past_its_capacity_and_empties_at_each_call() {
+        let (_control, mut audio) = crate::new::<Quiet>(config(2)).expect("a valid config");
+        let plan = PlanId::new(1);
+        assert_eq!(audio.queue_param(plan, NodeId(1), 0, 0.5), Ok(()));
+        assert_eq!(audio.queue_param_in_run(plan, NodeId(1), 0, 0.25, 3), Ok(()));
+        assert_eq!(audio.queue_param(plan, NodeId(1), 0, 1.0), Err(QueueFull));
+        assert_eq!(audio.queued.len(), 2);
+        assert!(!audio.queued[1].start);
+        let inputs: [&[f32]; 0] = [];
+        let mut outputs: [&mut [f32]; 0] = [];
+        audio.process(Io::new(0, &inputs, &mut outputs));
+        assert!(audio.queued.is_empty());
+        assert_eq!(audio.queue_param(plan, NodeId(1), 0, 1.0), Ok(()));
+    }
+
+    #[test]
+    fn a_capacity_of_zero_refuses_every_value() {
+        let (_control, mut audio) = crate::new::<Quiet>(config(0)).expect("a valid config");
+        let plan = PlanId::new(1);
+        assert_eq!(audio.queue_param(plan, NodeId(1), 0, 0.5), Err(QueueFull));
+        assert_eq!(audio.queue_param_in_run(plan, NodeId(1), 0, 0.5, 0), Err(QueueFull));
     }
 }

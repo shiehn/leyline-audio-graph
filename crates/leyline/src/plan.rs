@@ -43,6 +43,11 @@
 //! op with a fresh state slot, listed in `Plan::inherits` with the older
 //! instances it may start from. The plan holds those in `Refs::inherited`,
 //! so control drops no state the runner may still read.
+//!
+//! **Carried values** (version 0.5). `Plan::carried` lists the parameter
+//! values the plan carries (`Description::set_param`), resolved to its live
+//! ops. At adoption the runner applies them to those instances at the
+//! adoption frame, before anything else due at that frame.
 
 use core::mem::MaybeUninit;
 use core::ops::Range;
@@ -467,6 +472,24 @@ pub(crate) struct InheritSource {
     pub(crate) node: u32,
 }
 
+/// A parameter value the plan carries for one of its live ops
+/// (`Description::set_param`), applied to the op's instance at the adoption
+/// frame, kept, inheriting or fresh.
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[allow(dead_code, reason = "read by the runner")]
+pub(crate) struct CarriedParam {
+    /// The op, in `Plan::ops`. Never a ghost.
+    pub(crate) op: u32,
+    /// Its state slot.
+    pub(crate) slot: u32,
+    /// Its incarnation.
+    pub(crate) inc: u32,
+    /// The parameter, below the op's `params`.
+    pub(crate) index: u16,
+    /// The value.
+    pub(crate) value: f64,
+}
+
 /// One application input channel, copied into a buffer at the start of each
 /// run.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -762,6 +785,9 @@ pub(crate) struct Plan<N: Node> {
     pub(crate) inherits: Box<[Inherit]>,
     /// The sources the inheriting replacements list.
     pub(crate) inherit_sources: Box<[InheritSource]>,
+    /// The values the plan carries, in description call order. Empty
+    /// without any.
+    pub(crate) carried: Box<[CarriedParam]>,
     /// The event regions. Only initialised prefixes are ever read.
     pub(crate) event_arena: Box<[MaybeUninit<EventIn<N::Event>>]>,
     /// The buffer that is always zero and never written.
@@ -929,7 +955,8 @@ impl<N: Node> Plan<N> {
     ///
     /// **Events:** see `validate_events`. **Groups:** see
     /// `validate_groups`. **Inheritance:** see `validate_inherits`.
-    /// **Requests, watches and prefill:** see `validate_requests`.
+    /// **Carried values:** see `validate_carried`. **Requests, watches and
+    /// prefill:** see `validate_requests`.
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         let count = self.buffer_count as usize;
         if self.stride == 0 {
@@ -1046,6 +1073,7 @@ impl<N: Node> Plan<N> {
         self.validate_events()?;
         self.validate_groups()?;
         self.validate_inherits()?;
+        self.validate_carried()?;
         self.validate_requests()
     }
 
@@ -1478,6 +1506,24 @@ impl<N: Node> Plan<N> {
         Ok(())
     }
 
+    /// Checks the carried values: each names a live op of the plan, holding
+    /// its instance, and an index below the op's parameter count.
+    fn validate_carried(&self) -> Result<(), &'static str> {
+        for c in self.carried.iter() {
+            let op = self
+                .ops
+                .get(c.op as usize)
+                .ok_or("a carried value's op out of range")?;
+            if op.ghost || op.slot != c.slot || !self.refs.contains(c.slot, c.inc) {
+                return Err("a carried value's instance");
+            }
+            if c.index >= op.params {
+                return Err("a carried value's index");
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the edge requests, the watches and the prefill table:
     /// - every request names an edge slot of the plan, a destination slot of
     ///   the plan or `NONE`, and a wait line of the plan or `NONE`;
@@ -1728,6 +1774,7 @@ mod tests {
             prefill: Box::new([]),
             inherits: Box::new([]),
             inherit_sources: Box::new([]),
+            carried: Box::new([]),
             event_arena: Box::new([]),
             silent_buf: 0,
             buffer_count: 3,
@@ -2100,5 +2147,29 @@ mod tests {
         p.inherit_sources = vec![source].into();
         p.refs.inherited = vec![SlotRef { slot: 5, inc: 3 }, SlotRef { slot: 6, inc: 1 }].into();
         assert_eq!(p.validate(), Err("a held instance is no source"));
+    }
+
+    #[test]
+    fn carried_values_name_live_ops_and_their_params() {
+        let mut p = plan(1, 2);
+        p.ops[0].params = 2;
+        let carried = CarriedParam {
+            op: 0,
+            slot: 0,
+            inc: 1,
+            index: 1,
+            value: 0.5,
+        };
+        p.carried = vec![carried].into();
+        assert_eq!(p.validate(), Ok(()));
+        p.carried = vec![CarriedParam { index: 2, ..carried }].into();
+        assert_eq!(p.validate(), Err("a carried value's index"));
+        p.carried = vec![CarriedParam { inc: 2, ..carried }].into();
+        assert_eq!(p.validate(), Err("a carried value's instance"));
+        p.carried = vec![CarriedParam { op: 1, ..carried }].into();
+        assert_eq!(p.validate(), Err("a carried value's op out of range"));
+        p.ops[0].ghost = true;
+        p.carried = vec![carried].into();
+        assert_eq!(p.validate(), Err("a carried value's instance"));
     }
 }

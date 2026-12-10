@@ -44,8 +44,8 @@ impl std::error::Error for ConfigError {}
 pub enum CompileError {
     /// Two nodes share an identity.
     DuplicateNode(NodeId),
-    /// A connection, feed, initial parameter or group names a node that is
-    /// not in the description.
+    /// A connection, feed, initial or carried parameter, or group names a
+    /// node that is not in the description.
     UnknownNode(NodeId),
     /// A connection or feed names a port the node does not have. Event ports
     /// are reported as `EventInput`, `EventOutput` or `SendFeed`.
@@ -87,7 +87,7 @@ pub enum CompileError {
     TooManyChannels(Endpoint),
     /// A node has more parameters than `max_params_per_node`.
     TooManyParams(NodeId),
-    /// An initial parameter is out of the node's range.
+    /// An initial or carried parameter is out of the node's range.
     NoSuchParam {
         /// The node.
         node: NodeId,
@@ -503,6 +503,22 @@ impl fmt::Display for TakeError {
 
 impl std::error::Error for TakeError {}
 
+/// [`Audio::queue_param`](crate::Audio::queue_param) or
+/// [`Audio::queue_param_in_run`](crate::Audio::queue_param_in_run) found the
+/// queue full: [`Config::audio_param_capacity`](crate::Config::audio_param_capacity)
+/// values are already queued for the next call, or the capacity is 0.
+/// Nothing was queued. Counted in [`Status`](crate::Status).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct QueueFull;
+
+impl fmt::Display for QueueFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the audio parameter queue is full")
+    }
+}
+
+impl std::error::Error for QueueFull {}
+
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
@@ -542,5 +558,10 @@ mod tests {
         };
         let s = e.to_string();
         assert!(s.contains("3 inheriting") && s.contains("2 ghosts") && s.contains("4"));
+    }
+
+    #[test]
+    fn queue_full_displays() {
+        assert!(QueueFull.to_string().contains("full"));
     }
 }

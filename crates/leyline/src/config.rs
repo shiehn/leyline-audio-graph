@@ -363,6 +363,17 @@ pub struct Config {
     /// How a silent connection takes part in summing an input. See
     /// [`SilentTurn`].
     pub silent_turn: SilentTurn,
+
+    // ----- new in version 0.5 -----
+    /// The most parameter values the audio thread may queue for one
+    /// [`Audio::process`](crate::Audio::process) call, with
+    /// [`Audio::queue_param`](crate::Audio::queue_param) and
+    /// [`Audio::queue_param_in_run`](crate::Audio::queue_param_in_run).
+    ///
+    /// The queue is allocated at creation and emptied at every call. A value
+    /// past it is refused with [`QueueFull`](crate::QueueFull) and counted.
+    /// `0` disables the queue: every value is refused. Default 256.
+    pub audio_param_capacity: u32,
 }
 
 impl Config {
@@ -398,6 +409,7 @@ impl Config {
     /// | fresh line | silence |
     /// | parameter visibility | after the run |
     /// | silent turn | skip |
+    /// | audio parameter queue | 256 values a call |
     #[must_use]
     pub fn new(sample_rate: u32, max_block: u32) -> Self {
         Config {
@@ -440,6 +452,7 @@ impl Config {
             fresh_line: FreshLine::Silence,
             param_visibility: ParamVisibility::AfterRun,
             silent_turn: SilentTurn::Skip,
+            audio_param_capacity: 256,
         }
     }
 
@@ -573,6 +586,12 @@ impl Config {
         if self.gate_period == Some(0) {
             return Err(ConfigError::Zero("gate_period"));
         }
+        bounded(
+            self.audio_param_capacity,
+            0,
+            MAX_QUEUE_LIMIT,
+            "audio_param_capacity",
+        )?;
         if !(MIN_PLAN_DEPTH..=MAX_PLAN_DEPTH).contains(&self.plan_depth) {
             return Err(ConfigError::PlanDepth(self.plan_depth));
         }
@@ -845,6 +864,19 @@ mod tests {
         assert_eq!(c.param_visibility, ParamVisibility::AfterRun);
         assert_eq!(c.silent_turn, SilentTurn::Skip);
         assert_eq!(c.max_group_members, c.max_nodes);
+    }
+
+    #[test]
+    fn the_audio_parameter_queue_defaults_to_256() {
+        let mut c = Config::new(48_000, 128);
+        assert_eq!(c.audio_param_capacity, 256);
+        c.audio_param_capacity = 0;
+        assert_eq!(c.validate(), Ok(()), "a disabled queue is valid");
+        c.audio_param_capacity = (1 << 20) + 1;
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::TooLarge("audio_param_capacity"))
+        );
     }
 
     #[test]
