@@ -143,8 +143,7 @@ fn warming_never_changes_the_output() {
     if let Some(i) = on.iter().zip(&off).position(|(a, b)| a != b) {
         panic!(
             "frame {i} differs: {:#010x} with warming, {:#010x} without",
-            on[i],
-            off[i]
+            on[i], off[i]
         );
     }
     assert!(warmed_on > 0, "the plans scheduled ahead were warmed");
