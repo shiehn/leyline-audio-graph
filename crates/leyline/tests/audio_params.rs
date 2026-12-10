@@ -224,7 +224,7 @@ impl Session for Live {
 
 impl Session for Offline<TestNode> {
     fn control_half(&mut self) -> &mut Control<TestNode> {
-        self.control()
+        &mut self.control
     }
 
     fn queue_command(&mut self, c: Command) -> Result<(), QueueFull> {
