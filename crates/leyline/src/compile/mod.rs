@@ -214,6 +214,9 @@ const MUTANT_FRESH_UNFADED_SILENT: bool = cfg!(leyline_mutant = "fresh_unfaded_s
 const MUTANT_GROWTH_SHORTFALL: bool = cfg!(leyline_mutant = "growth_shortfall_not_refused");
 /// Mutant: `BusyRetap::Refuse` refuses nothing.
 const MUTANT_BUSY_REFUSE_UNCHECKED: bool = cfg!(leyline_mutant = "busy_refuse_unchecked");
+/// Mutant: under `AtAdoption`, a tap change on an edge still fading in gets
+/// a fresh slot, as under `Settle`.
+const MUTANT_BUSY_RETAP_SPLITS: bool = cfg!(leyline_mutant = "busy_retap_splits");
 
 // ===== keys =====
 
@@ -1719,7 +1722,8 @@ impl<N: Node> Book<N> {
             // `BusyRetap::Defer`, and `check_when` refuses it under
             // `BusyRetap::Refuse`. Under `Settle`, as in version 0.2, it gets
             // a fresh slot and the old one fades out beside it.
-            let retap_busy = cfg.tap_crossing == TapCrossing::AtAdoption;
+            let retap_busy =
+                cfg.tap_crossing == TapCrossing::AtAdoption && !MUTANT_BUSY_RETAP_SPLITS;
             let split = if e.last == Last::Out {
                 tap != e.tap
             } else {

@@ -152,6 +152,7 @@ BEHAVIOUR=(
   "fresh_unfaded_silent:$CMP::fresh_reads_are_chosen_per_edge,fresh_line::direct_unless_fading_in_per_edge"
   "growth_shortfall_not_refused:$CMP::a_certain_growth_shortfall_is_refused_under_at_adoption,tap_crossing::growth_too_slow_is_refused"
   "busy_refuse_unchecked:$CMP::a_busy_retap_is_refused_only_when_asked,tap_crossing::busy_refuse_refuses"
+  "busy_retap_splits:tap_crossing::deferred_retap_at_exact_frame,tap_crossing::busy_refuse_refuses,alloc::delay_line_paths_never_allocate_or_free"
 
   # ----- 0.3, runtime (stage 2) -----
   "gate_decides_per_block:groups::decisions_at_every_run_start,groups::decisions_on_the_grid"
