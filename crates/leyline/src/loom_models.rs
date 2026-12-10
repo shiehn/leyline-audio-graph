@@ -1670,29 +1670,33 @@ fn asleep_ghost_release() {
 ///
 /// Under `TapCrossing::AtAdoption`, plan 1 delays source 1 by 2 on line L.
 /// Plan 2, scheduled far ahead, grows L to delay by 8; the runner starts
-/// the growth if it takes plan 2. Plan 3 (empty, `Asap`) displaces plan 2,
+/// the growth when it takes plan 2. Plan 3 (empty, `Asap`) displaces plan 2,
 /// so plans 1 and 2 both come back, and no held plan refers to L; control
-/// collects them and frees L under R2.
+/// collects them and frees L under R2 with `take_line`, a write of L's
+/// cell, which loom tracks.
 ///
 /// **The race.** Plan 2 is published before the spawn but not taken. The
-/// audio thread then renders two blocks while control publishes plan 3
-/// (empty, `Asap`) and collects. Every order is explored:
-/// - plan 3 lands before block 1: plan 2 is displaced in the mailbox and
-///   never taken, and its growth ring comes back with it;
-/// - plan 3 lands between the blocks: block 1 takes plan 2 and starts the
-///   growth step on L, and block 2 retires plan 2 and plan 1 and adopts
-///   plan 3;
-/// - plan 3 lands after block 2: plan 2 is taken and stepped, and is
-///   retired by the block after the join.
+/// audio thread renders three blocks and yields between them. Control
+/// publishes plan 3, yields, collects, yields and collects again. A thread
+/// parked in a yield is never inserted into the other's run, so control's
+/// yields are what let a block fall between its publish and its collects.
+/// Loom explores, among others, this order:
+/// 1. block 1 takes plan 2, starts L's growth, steps it and runs plan 1;
+/// 2. control publishes plan 3;
+/// 3. block 2 takes plan 3, which retires plan 2, then adopts plan 3 at its
+///    first frame, which retires plan 1;
+/// 4. control's collect pops both retirements and frees L;
+/// 5. block 3 runs plan 3, which refers to no line.
 ///
-/// Control's collect races the returns, and frees L under R2 when the last
-/// plan referring to it comes back. After the join, one more block and a
-/// collect make the end state certain: plan 3 is current, and every line is
-/// freed.
+/// It also explores plan 3 displacing plan 2 in the mailbox, and each
+/// collect landing before, between or after the returns. After the join,
+/// one more block and a collect make the end state certain: plan 3 is
+/// current, and every line is freed.
 ///
 /// **Against the mutants**
-/// - `growth_steps_retired_plan`: the runner keeps stepping L after plan 2
-///   went back, unordered with control's free.
+/// - `growth_steps_retired_plan`: block 2 records L as a line of the plan
+///   it retired. Block 3's `step_held` then steps L after control's
+///   `take_line` freed it, with nothing ordering the two.
 #[test]
 fn growth_from_scheduled_retired() {
     explore("growth from scheduled retired", 5, Some(2), |yield_after| {
@@ -1711,14 +1715,15 @@ fn growth_from_scheduled_retired() {
             .expect("plan 2 compiles");
 
         let player = thread::spawn(move || {
-            for i in 0..2 {
+            for i in 0..3 {
                 if i > 0 {
                     // The time between two callbacks.
                     thread::yield_now();
                 }
                 // Block 1 takes plan 2 and starts its growth, or takes plan
-                // 3 if it displaced plan 2. Block 2 takes plan 3, retiring
-                // plan 2.
+                // 3 if it displaced plan 2. The block that takes plan 3
+                // retires plan 2, adopts plan 3 and retires plan 1. A later
+                // block runs plan 3 alone.
                 gx_block(&mut audio);
             }
             audio
@@ -1729,6 +1734,11 @@ fn growth_from_scheduled_retired() {
         let p3 = control
             .publish(Description::new(), When::Asap)
             .expect("plan 3 compiles");
+        // A block may take plan 3 before control collects.
+        thread::yield_now();
+        control.collect();
+        // A block may run after a collect that freed L.
+        thread::yield_now();
         control.collect();
         let mut audio = player.join().expect("the audio thread panicked");
         // Plan 3 is adopted by now at the latest.
@@ -1746,26 +1756,32 @@ fn growth_from_scheduled_retired() {
 ///
 /// Under `FreshLine::Prefill`, plan 2, scheduled far ahead, delays source 1
 /// by 8 on a fresh line L, prefilled from source 1 in the running plan 1.
-/// L is referred to by plan 2 alone. Plan 2 is published before the spawn
-/// but not taken.
+/// L is referred to by plan 2 alone, so control frees it with `take_line`,
+/// a write of L's cell, which loom tracks, as soon as it pops plan 2's
+/// retirement.
 ///
-/// **The race.** The audio thread renders two blocks while control
-/// publishes plan 3 (empty, also far ahead) and collects. Every order is
-/// explored:
-/// - plan 3 lands before block 1: plan 2 is displaced in the mailbox and
-///   never taken, so L is never written;
-/// - plan 3 lands between the blocks: block 1 takes plan 2 and prefills L,
-///   and block 2 takes plan 3, which retires plan 2;
-/// - plan 3 lands after block 2: plan 2 is taken and L written in both
-///   blocks, and plan 2 is retired by the block after the join.
+/// **The race.** Plan 2 is published before the spawn but not taken. The
+/// audio thread renders three blocks and yields between them. Control
+/// publishes plan 3 (empty, also far ahead, so never adopted), yields,
+/// collects, yields and collects again. Control's yields let a block fall
+/// between its publish and its collects. Loom explores, among others, this
+/// order:
+/// 1. block 1 takes plan 2, maps its prefill onto plan 1, and writes L
+///    after source 1 runs;
+/// 2. control publishes plan 3;
+/// 3. block 2 takes plan 3, which drops the prefill map and then retires
+///    plan 2, and runs plan 1 without touching L;
+/// 4. control's collect pops plan 2 and frees L.
 ///
-/// Control's collect races the return of plan 2, and frees L under R2 when
-/// it comes back. After the join, one more block and a collect make the end
-/// state certain: the fresh line is freed.
+/// It also explores plan 3 displacing plan 2 in the mailbox (L is freed at
+/// publish, never written), and each collect landing before or after the
+/// return. After the join, one more block and a collect make the end state
+/// certain: the fresh line is freed.
 ///
 /// **Against the mutants**
-/// - `prefill_writes_retired_plan`: the runner keeps writing L after plan 2
-///   went back, unordered with control's free.
+/// - `prefill_writes_retired_plan`: block 2 keeps the prefill map and writes
+///   L after it pushed plan 2's retirement. Control's `take_line` after the
+///   pop is unordered with that write, whichever comes first.
 #[test]
 fn prefill_scheduled_retired() {
     explore("prefill scheduled retired", 5, Some(2), |yield_after| {
@@ -1784,14 +1800,14 @@ fn prefill_scheduled_retired() {
         assert_eq!(p2.prefilled_lines, 1, "the fresh line is prefilled");
 
         let player = thread::spawn(move || {
-            for i in 0..2 {
+            for i in 0..3 {
                 if i > 0 {
                     // The time between two callbacks.
                     thread::yield_now();
                 }
                 // Block 1 takes plan 2 and writes its line from source 1,
-                // or takes plan 3 if it displaced plan 2. Block 2 takes
-                // plan 3, retiring plan 2.
+                // or takes plan 3 if it displaced plan 2. The block that
+                // takes plan 3 retires plan 2.
                 gx_block(&mut audio);
             }
             audio
@@ -1802,6 +1818,11 @@ fn prefill_scheduled_retired() {
         control
             .publish(Description::new(), When::AtFrame(1 << 40))
             .expect("plan 3 compiles");
+        // A block may take plan 3 before control collects.
+        thread::yield_now();
+        control.collect();
+        // A block may run after a collect that freed L.
+        thread::yield_now();
         control.collect();
         let mut audio = player.join().expect("the audio thread panicked");
         // Plan 3 is taken by now at the latest, and plan 2 retired.
