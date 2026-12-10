@@ -2,6 +2,46 @@
 
 Both crates of this workspace, `leyline` and `leyline-notes`, share one version.
 
+## 0.4.0
+
+A replacement can start from the state of the instance it replaces. Every existing behaviour is unchanged for a node
+that does not opt in: an application that compiled against 0.3.1 compiles unchanged and renders the same samples.
+
+### Added
+
+- **Inheriting replacements.**
+  - The provided methods `Node::adopts_from` and `Node::adopt_from`. When a node keeps its identity and
+    `compatible_with` is false, `adopts_from` true makes an *inheriting replacement*: the new state is made on
+    control as usual, and at the adoption frame, in-block adoption included, the runner calls `adopt_from` once,
+    after the older instance's last frame and before the new instance's first. The older instance does not run from
+    that frame on.
+  - Nothing fades because of an inheriting replacement, whatever `fade_on_replace` says: no ghost for the older
+    instance and no fade-in of the new one. Its connections, the delay lines of its outputs and its event
+    connections continue from the older instance's. Connections it gains or loses fade as today.
+  - The older state goes back to control by the path ghost states take, and is dropped there.
+  - A plan replaced before it is adopted never calls the hook. A later plan repeats an inheritance that no adoption
+    has confirmed, and the runner starts the new state from whichever older instance runs at the adoption frame.
+  - The offline renderer applies the same rule at the same frame.
+- **Plan information.** `PlanInfo::inherited_states`. Inheriting replacements are also counted in `fresh_states`.
+- **Errors.** `CompileError::InheritCapacity { inheriting, ghosts, cap }`. A plan whose ghosts and inheriting
+  replacements together exceed `Config::max_fading_nodes` is refused at publish, never cut on the audio thread.
+- **Mutants**, listed in `check-cfg`: `inherit_capacity_unchecked`.
+
+### Changed
+
+- `Config::max_fading_nodes` also bounds a plan's inheriting replacements, counted with its ghosts. A plan without
+  any is checked as before.
+
+### Kept
+
+- `compatible_with`, kept states, fades of replacements that do not inherit, and plan timing are unchanged.
+- The audio thread never allocates, frees, locks, waits or makes a system call, and never drops a state.
+- `leyline` gains no dependency.
+
+### Migrating from 0.3
+
+Nothing is required. A `match` on `CompileError` already needs a wildcard arm, because it is `#[non_exhaustive]`.
+
 ## 0.3.1
 
 Cheaper adoption of a plan on the audio thread. The rendered samples and the interface are unchanged: an application

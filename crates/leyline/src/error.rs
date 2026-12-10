@@ -236,6 +236,23 @@ pub enum CompileError {
         /// The destination of the connection.
         to: Endpoint,
     },
+
+    // ----- new in version 0.4 -----
+    /// The plan's ghosts and inheriting replacements together exceed the
+    /// retire capacity, [`Config::max_fading_nodes`](crate::Config::max_fading_nodes).
+    /// Each inheriting replacement (see
+    /// [`Node::adopts_from`](crate::Node::adopts_from)) takes one place,
+    /// counted with the ghosts. Publish again after the current fades finish
+    /// and [`collect`](crate::Control::collect) has run, or spread the
+    /// replacements over several plans.
+    InheritCapacity {
+        /// Inheriting replacements this plan carries.
+        inheriting: u32,
+        /// Ghosts this plan carries.
+        ghosts: u32,
+        /// The cap: `max_fading_nodes`.
+        cap: u32,
+    },
 }
 
 impl fmt::Display for CompileError {
@@ -367,6 +384,14 @@ impl fmt::Display for CompileError {
                     "a delay change into {to} would land while it is still fading"
                 )
             }
+            CompileError::InheritCapacity {
+                inheriting,
+                ghosts,
+                cap,
+            } => write!(
+                f,
+                "{inheriting} inheriting replacements and {ghosts} ghosts exceed the cap of {cap}"
+            ),
         }
     }
 }
@@ -506,5 +531,16 @@ mod tests {
             to: Endpoint::NodeInput(NodeId(1).port(0)),
         };
         assert!(order.to_string().contains("description order"));
+    }
+
+    #[test]
+    fn inherit_capacity_displays_its_counts() {
+        let e = CompileError::InheritCapacity {
+            inheriting: 3,
+            ghosts: 2,
+            cap: 4,
+        };
+        let s = e.to_string();
+        assert!(s.contains("3 inheriting") && s.contains("2 ghosts") && s.contains("4"));
     }
 }

@@ -30,6 +30,10 @@
 //! 4. **Matching against the base.**
 //!    - A node whose identity stays and whose new value is compatible keeps
 //!      its slot, and with it its state.
+//!    - Otherwise, a node whose new value `Node::adopts_from` the old one,
+//!      and every older instance a pending inheritance of it stands for,
+//!      *inherits*: a fresh slot and state, but no fades and no ghost. See
+//!      "Inheritance" below.
 //!    - A fresh node whose identity is live in the base *replaces* it, and
 //!      its connections fade by `Node::fade_on_replace`; any other fresh
 //!      node by `Node::fade_on_insert`.
@@ -66,7 +70,9 @@
 //!    Every cut is reported in
 //!    [`PlanInfo::cut_edges`](crate::PlanInfo::cut_edges).
 //! 9. **Fading capacity and free slots** ([`CompileError::FadeCapacity`]),
-//!    then group slots ([`CompileError::GroupSlotsBusy`]).
+//!    then the retire capacity, ghosts and inheriting replacements together
+//!    ([`CompileError::InheritCapacity`]), then group slots
+//!    ([`CompileError::GroupSlotsBusy`]).
 //! 10. **Levels and run order.** Longest path over the combined graph, event
 //!     connections included.
 //!     - Without groups, under `RunOrder::Levels`: by level, then index, as
@@ -108,6 +114,22 @@
 //! [`Build::make_states`] then runs the app's `make_state` for the fresh
 //! slots, still without changing the book, and [`Book::commit`] records the
 //! result.
+//!
+//! # Inheritance
+//!
+//! An inheriting node (see [`Node::adopts_from`]) gets a fresh slot, but it
+//! *stands for* the old slot while its connections, delay lines and event
+//! connections are keyed: they continue as if the node were kept, so
+//! nothing fades because of the replacement, and connections it gains or
+//! loses fade as usual. The keys the next base records name its own slot.
+//!
+//! The plan carries the inheritance (`Plan::inherits`) and holds the old
+//! instance in `Refs::inherited`, so its state is dropped on control only
+//! after the runner is done with it. Until an adoption confirms it, the
+//! book keeps the inheritance pending: a later plan that keeps the node
+//! repeats it, and a later plan in which the node inherits again lists
+//! every instance it may stand for, newest first. The runner takes the one
+//! that is running at the adoption frame.
 //!
 //! # Knowing when a fade has ended
 //!
@@ -164,9 +186,9 @@ use crate::ids::{Endpoint, NodeId, PlanId, PortRef};
 use crate::node::Node;
 use crate::plan::{
     AppFeed, Edge, EdgeStart, EventEdge, EventFeed, EventInKind, EventInPort, EventOutPort,
-    EventRingReq, FreshRead, GroupLists, GroupMember, InKind, InPort, LineGrow, NONE, Op, OpIndex,
-    OutPort, Plan, PlanGroup, PlanInfo, Prefill, PrefillSource, Refs, RingKind, SlotRef, Span,
-    StartKind, Watch, When,
+    EventRingReq, FreshRead, GroupLists, GroupMember, InKind, InPort, Inherit, InheritSource,
+    LineGrow, NONE, Op, OpIndex, OutPort, Plan, PlanGroup, PlanInfo, Prefill, PrefillSource, Refs,
+    RingKind, SlotRef, Span, StartKind, Watch, When,
 };
 pub(crate) use crate::plan::{FreshEdge, FreshEventSlot, FreshGroup, FreshRing, FreshState, Init};
 use crate::shared::EventRing;
@@ -217,6 +239,9 @@ const MUTANT_BUSY_REFUSE_UNCHECKED: bool = cfg!(leyline_mutant = "busy_refuse_un
 /// Mutant: under `AtAdoption`, a tap change on an edge still fading in gets
 /// a fresh slot, as under `Settle`.
 const MUTANT_BUSY_RETAP_SPLITS: bool = cfg!(leyline_mutant = "busy_retap_splits");
+/// Mutant: the retire capacity is not checked for inheriting replacements.
+const MUTANT_INHERIT_CAPACITY_UNCHECKED: bool =
+    cfg!(leyline_mutant = "inherit_capacity_unchecked");
 
 // ===== keys =====
 
@@ -272,6 +297,75 @@ struct LineKey {
 }
 
 type DupMap = HashMap<(SrcKey, SinkKey, u16), u32>;
+
+/// The slots inheriting nodes stand for, each mapped to the node's own slot.
+/// Keys recorded in the base are rewritten with it, so that the next plan
+/// finds them under the slot the node now has.
+type Rekey = HashMap<u32, u32>;
+
+/// `slot`, or the slot of the inheriting node that stands for it.
+fn rekey(map: &Rekey, slot: u32) -> u32 {
+    map.get(&slot).copied().unwrap_or(slot)
+}
+
+impl SrcKey {
+    fn rekey(self, map: &Rekey) -> SrcKey {
+        match self {
+            SrcKey::Node { slot, port } => SrcKey::Node {
+                slot: rekey(map, slot),
+                port,
+            },
+            app @ SrcKey::App { .. } => app,
+        }
+    }
+}
+
+impl SinkKey {
+    fn rekey(self, map: &Rekey) -> SinkKey {
+        match self {
+            SinkKey::Node { slot, port } => SinkKey::Node {
+                slot: rekey(map, slot),
+                port,
+            },
+            app @ SinkKey::App { .. } => app,
+        }
+    }
+}
+
+impl EdgeKey {
+    fn rekey(self, map: &Rekey) -> EdgeKey {
+        EdgeKey {
+            from: self.from.rekey(map),
+            to: self.to.rekey(map),
+            ..self
+        }
+    }
+}
+
+impl EventKey {
+    fn rekey(self, map: &Rekey) -> EventKey {
+        EventKey {
+            from_slot: rekey(map, self.from_slot),
+            to_slot: rekey(map, self.to_slot),
+            ..self
+        }
+    }
+}
+
+impl LineKey {
+    fn rekey(self, map: &Rekey) -> LineKey {
+        match self.src {
+            LineSrc::Node { slot, port } => LineKey {
+                src: LineSrc::Node {
+                    slot: rekey(map, slot),
+                    port,
+                },
+                ..self
+            },
+            LineSrc::App => self,
+        }
+    }
+}
 
 // ===== the book's records =====
 
@@ -439,6 +533,61 @@ struct BaseEdge {
     key: Option<EdgeKey>,
 }
 
+/// An older instance a pending inheritance may start from, with its node
+/// value.
+struct HeldSource<N: Node> {
+    slot: u32,
+    inc: u32,
+    table: Arc<[N]>,
+    node: u32,
+}
+
+impl<N: Node> HeldSource<N> {
+    /// The older instance's node value.
+    fn value(&self) -> &N {
+        &self.table[self.node as usize]
+    }
+}
+
+/// An inheritance of the latest published plan that no adoption has
+/// confirmed yet, filed under the new instance's slot.
+struct PendingInherit<N: Node> {
+    /// The new instance's incarnation.
+    inc: u32,
+    /// The older instances it may start from, newest first.
+    sources: Vec<HeldSource<N>>,
+}
+
+/// Where the node value of an inheritance source is found while compiling.
+#[derive(Copy, Clone, Debug)]
+enum SrcOrigin {
+    /// In the base's tables.
+    Base { table: u32, node: u32 },
+    /// In the book's pending inheritance filed under slot `entry`, at
+    /// `index`.
+    Held { entry: u32, index: u32 },
+}
+
+/// An older instance an inheritance of the plan being compiled may start
+/// from.
+#[derive(Copy, Clone, Debug)]
+struct SrcRef {
+    slot: u32,
+    inc: u32,
+    origin: SrcOrigin,
+}
+
+/// An inheritance the plan being compiled carries.
+#[derive(Clone, Debug)]
+struct PInherit {
+    /// The new instance: its description index.
+    cn: u32,
+    /// The older instances it may start from, newest first.
+    sources: Vec<SrcRef>,
+    /// Decided by this plan, rather than repeated for a kept node.
+    new: bool,
+}
+
 /// A snapshot of the latest published plan.
 struct Base<N: Node> {
     id: PlanId,
@@ -491,6 +640,8 @@ pub(crate) struct Record {
     pub(crate) id: PlanId,
     edges: Vec<PendingRef>,
     events: Vec<EventRef>,
+    /// The inheriting instances it carries, as (slot, incarnation).
+    inherits: Vec<(u32, u32)>,
 }
 
 /// Slots whose last plan has returned.
@@ -517,6 +668,8 @@ struct Commit<N: Node> {
     fresh_events: usize,
     event_bytes: u64,
     fresh_groups: usize,
+    /// The book's pending inheritances after this plan.
+    inherits: HashMap<u32, PendingInherit<N>>,
 }
 
 /// A compiled plan with everything needed to publish it. Hand it to
@@ -566,6 +719,9 @@ struct CNode {
     /// Fresh, and its identity is live in the base: an incompatible
     /// replacement.
     replacing: bool,
+    /// For an inheriting node, the slot of the old instance it stands for
+    /// in every key; `NONE` otherwise.
+    inherit_from: u32,
     fade_on_insert: bool,
     fade_on_replace: bool,
     /// `NodeOptions::align_inputs`. Unused for ghosts.
@@ -592,6 +748,7 @@ impl CNode {
             inc: 0,
             fresh: true,
             replacing: false,
+            inherit_from: NONE,
             fade_on_insert: node.fade_on_insert(),
             fade_on_replace: node.fade_on_replace(),
             align_inputs: true,
@@ -609,6 +766,22 @@ impl CNode {
 
     fn is_ghost(&self) -> bool {
         matches!(self.kind, CKind::Ghost(_))
+    }
+
+    /// The slot that names this node in keys: the old instance's slot for
+    /// an inheriting node, its own slot otherwise.
+    fn key_slot(&self) -> u32 {
+        if self.inherit_from == NONE {
+            self.slot
+        } else {
+            self.inherit_from
+        }
+    }
+
+    /// A fresh instance whose connections cannot continue: fresh and not
+    /// inheriting.
+    fn keyless(&self) -> bool {
+        self.fresh && self.inherit_from == NONE
     }
 
     /// Whether this node wants its new connections faded in.
@@ -842,6 +1015,8 @@ pub(crate) struct Prepared {
     prefill: Vec<(usize, PrefillSource, u32)>,
     retaps: Vec<RetapCheck>,
     unaligned: u32,
+    /// The inheritances this plan carries.
+    inherits: Vec<PInherit>,
 }
 
 // ===== small helpers =====
@@ -849,7 +1024,7 @@ pub(crate) struct Prepared {
 fn src_key(nodes: &[CNode], from: CFrom) -> SrcKey {
     match from {
         CFrom::Node { n, port } => SrcKey::Node {
-            slot: nodes[n as usize].slot,
+            slot: nodes[n as usize].key_slot(),
             port,
         },
         CFrom::App { channel } => SrcKey::App { channel },
@@ -859,7 +1034,7 @@ fn src_key(nodes: &[CNode], from: CFrom) -> SrcKey {
 fn sink_key(nodes: &[CNode], to: CTo) -> SinkKey {
     match to {
         CTo::Node { n, port } => SinkKey::Node {
-            slot: nodes[n as usize].slot,
+            slot: nodes[n as usize].key_slot(),
             port,
         },
         CTo::App { channel } => SinkKey::App { channel },
@@ -893,17 +1068,21 @@ fn ends(from: CFrom, to: CTo) -> [Option<usize>; 2] {
     [a, b]
 }
 
+/// Whether an end of the edge is a fresh instance that does not inherit, so
+/// that the edge cannot continue.
 fn touches_fresh(nodes: &[CNode], from: CFrom, to: CTo) -> bool {
-    ends(from, to).iter().flatten().any(|&n| nodes[n].fresh)
+    ends(from, to).iter().flatten().any(|&n| nodes[n].keyless())
 }
 
 /// Whether every fresh end of the edge wants its new connections faded in:
 /// by `fade_on_replace` for a replacement, by `fade_on_insert` otherwise.
+/// An inheriting end does not decide: a connection it gains fades as any
+/// change of connections does.
 fn insert_fade(nodes: &[CNode], from: CFrom, to: CTo) -> bool {
     ends(from, to)
         .iter()
         .flatten()
-        .all(|&n| !nodes[n].fresh || nodes[n].wants_fade_in())
+        .all(|&n| !nodes[n].keyless() || nodes[n].wants_fade_in())
 }
 
 /// The state slot of an edge's destination node, or `NONE`.
@@ -1013,6 +1192,32 @@ fn growth_blocks(copy: u32, max_block: u32) -> u32 {
 
 fn zeros(len: u32) -> Box<[f32]> {
     vec![0.0_f32; len as usize].into_boxed_slice()
+}
+
+/// Whether `node` may inherit from `old`, and from every older instance a
+/// pending inheritance of `old` may still stand for.
+fn adopts<N: Node>(node: &N, old: &N, held: Option<&PendingInherit<N>>) -> bool {
+    if !node.adopts_from(old) {
+        return false;
+    }
+    held.is_none_or(|p| p.sources.iter().all(|s| node.adopts_from(s.value())))
+}
+
+/// The sources of the pending inheritance filed under slot `entry`, as
+/// references into the book.
+fn held_refs<N: Node>(entry: u32, p: &PendingInherit<N>) -> Vec<SrcRef> {
+    p.sources
+        .iter()
+        .enumerate()
+        .map(|(k, s)| SrcRef {
+            slot: s.slot,
+            inc: s.inc,
+            origin: SrcOrigin::Held {
+                entry,
+                index: k as u32,
+            },
+        })
+        .collect()
 }
 
 /// What a plan does with a continuing event connection. See version 0.2.
@@ -1267,6 +1472,9 @@ pub(crate) struct Book<N: Node> {
     groups: Vec<GroupBook>,
     free_groups: Vec<u32>,
     base: Option<Base<N>>,
+    /// Inheritances of the latest published plan not yet confirmed by an
+    /// adoption, by the new instance's slot.
+    inherits: HashMap<u32, PendingInherit<N>>,
     next_id: u64,
 }
 
@@ -1301,6 +1509,7 @@ impl<N: Node> Book<N> {
             groups: vec![GroupBook::default(); groups],
             free_groups: (0..groups as u32).rev().collect(),
             base: None,
+            inherits: HashMap::new(),
             next_id: 1,
         }
     }
@@ -1615,6 +1824,7 @@ impl<N: Node> Book<N> {
         let base_edges = base.map_or(0, |b| b.edges.len());
         let mut kept_base = vec![false; base_nodes];
         let mut kept = 0_u32;
+        let mut inherits: Vec<PInherit> = Vec::new();
         if let Some(b) = base {
             for (i, entry) in desc.nodes.iter().enumerate() {
                 let Some(&bi) = b.by_id.get(&entry.id) else {
@@ -1622,6 +1832,7 @@ impl<N: Node> Book<N> {
                 };
                 let bn = &b.nodes[bi as usize];
                 let old = &b.tables[bn.table as usize][bn.node as usize];
+                let held = self.inherits.get(&bn.slot).filter(|p| p.inc == bn.inc);
                 let x = &mut nodes[i];
                 if entry.node.compatible_with(old) {
                     x.slot = bn.slot;
@@ -1629,6 +1840,34 @@ impl<N: Node> Book<N> {
                     x.fresh = false;
                     kept_base[bi as usize] = true;
                     kept += 1;
+                    if let Some(p) = held {
+                        inherits.push(PInherit {
+                            cn: i as u32,
+                            sources: held_refs(bn.slot, p),
+                            new: false,
+                        });
+                    }
+                } else if adopts(&entry.node, old, held) {
+                    // An inheriting replacement: a fresh slot that stands
+                    // for the old one, which is no ghost.
+                    x.inherit_from = bn.slot;
+                    kept_base[bi as usize] = true;
+                    let mut sources = vec![SrcRef {
+                        slot: bn.slot,
+                        inc: bn.inc,
+                        origin: SrcOrigin::Base {
+                            table: bn.table,
+                            node: bn.node,
+                        },
+                    }];
+                    if let Some(p) = held {
+                        sources.extend(held_refs(bn.slot, p));
+                    }
+                    inherits.push(PInherit {
+                        cn: i as u32,
+                        sources,
+                        new: true,
+                    });
                 } else {
                     x.replacing = true;
                 }
@@ -1638,6 +1877,8 @@ impl<N: Node> Book<N> {
         for (i, x) in nodes.iter().enumerate() {
             if !x.fresh {
                 slot_cn.insert(x.slot, i as u32);
+            } else if x.inherit_from != NONE {
+                slot_cn.insert(x.inherit_from, i as u32);
             }
         }
         if let Some(b) = base {
@@ -1863,6 +2104,19 @@ impl<N: Node> Book<N> {
             });
         }
 
+        // 10a. The retire capacity, shared by the ghosts and the inheriting
+        // replacements: each releases one older state to control.
+        let inheriting = inherits.len();
+        if !MUTANT_INHERIT_CAPACITY_UNCHECKED
+            && ghosts + inheriting > cfg.max_fading_nodes as usize
+        {
+            return Err(CompileError::InheritCapacity {
+                inheriting: inheriting as u32,
+                ghosts: ghosts as u32,
+                cap: cfg.max_fading_nodes,
+            });
+        }
+
         // 10b. Group slots, continuing under their identity.
         let mut group_slots: Vec<u32> = Vec::with_capacity(grp.list.len());
         let mut fresh_groups: Vec<(u32, GroupId)> = Vec::new();
@@ -2004,7 +2258,7 @@ impl<N: Node> Book<N> {
                 let port = p as u16;
                 let keys: Vec<LineKey> = (0..channels)
                     .map(|channel| LineKey {
-                        src: LineSrc::Node { slot: x.slot, port },
+                        src: LineSrc::Node { slot: x.key_slot(), port },
                         channel,
                     })
                     .collect();
@@ -2141,16 +2395,16 @@ impl<N: Node> Book<N> {
             let tap = timing.taps[m + j];
             let (nu, nv) = (&nodes[u as usize], &nodes[v as usize]);
             let mut key = EventKey {
-                from_slot: nu.slot,
+                from_slot: nu.key_slot(),
                 from_port,
-                to_slot: nv.slot,
+                to_slot: nv.key_slot(),
                 to_port,
                 dup: 0,
             };
             let count = ev_dups.entry(key).or_insert(0);
             key.dup = *count;
             *count += 1;
-            let old = if nu.fresh || nv.fresh {
+            let old = if nu.keyless() || nv.keyless() {
                 None
             } else {
                 event_by_key.get(&key).copied()
@@ -2489,6 +2743,7 @@ impl<N: Node> Book<N> {
             prefill,
             retaps,
             unaligned,
+            inherits,
         })
     }
 
@@ -2676,6 +2931,7 @@ impl<N: Node> Book<N> {
             prefill: prefill_src,
             retaps: _,
             unaligned,
+            inherits,
         } = p;
 
         // Fresh parameter values, before the node values move.
@@ -3009,6 +3265,81 @@ impl<N: Node> Book<N> {
             });
         }
 
+        // Inheritance: the table the runner reads, the older instances the
+        // plan holds, and the book's pending inheritances after this plan.
+        let rekeyed: Rekey = nodes[..n_new]
+            .iter()
+            .filter(|x| x.inherit_from != NONE)
+            .map(|x| (x.inherit_from, x.slot))
+            .collect();
+        let mut inherit_list: Vec<Inherit> = Vec::with_capacity(inherits.len());
+        let mut inherit_sources: Vec<InheritSource> = Vec::new();
+        let mut inherited: Vec<SlotRef> = Vec::new();
+        let mut pending_inherits: HashMap<u32, PendingInherit<N>> =
+            HashMap::with_capacity(inherits.len());
+        for pi in &inherits {
+            let x = &nodes[pi.cn as usize];
+            let first = inherit_sources.len();
+            let mut held: Vec<HeldSource<N>> = Vec::with_capacity(pi.sources.len());
+            for s in &pi.sources {
+                let (value_table, node) = match s.origin {
+                    SrcOrigin::Base { table, node } => {
+                        let b = self
+                            .base
+                            .as_ref()
+                            .expect("leyline: internal error: an inheritance without a base");
+                        (b.tables[table as usize].clone(), node)
+                    }
+                    SrcOrigin::Held { entry, index } => {
+                        let h = &self.inherits[&entry].sources[index as usize];
+                        (h.table.clone(), h.node)
+                    }
+                };
+                let table = match tables.iter().position(|t| Arc::ptr_eq(t, &value_table)) {
+                    Some(t) => t as u32,
+                    None => {
+                        tables.push(value_table.clone());
+                        (tables.len() - 1) as u32
+                    }
+                };
+                inherit_sources.push(InheritSource {
+                    slot: s.slot,
+                    inc: s.inc,
+                    table,
+                    node,
+                });
+                inherited.push(SlotRef {
+                    slot: s.slot,
+                    inc: s.inc,
+                });
+                held.push(HeldSource {
+                    slot: s.slot,
+                    inc: s.inc,
+                    table: value_table,
+                    node,
+                });
+            }
+            inherit_list.push(Inherit {
+                op: op_of[pi.cn as usize],
+                slot: x.slot,
+                inc: x.inc,
+                sources: Span::new(first, pi.sources.len()),
+            });
+            pending_inherits.insert(
+                x.slot,
+                PendingInherit {
+                    inc: x.inc,
+                    sources: held,
+                },
+            );
+        }
+        inherit_list.sort_unstable_by_key(|h| h.op);
+        inherited.sort_unstable();
+        inherited.dedup();
+        let inherited_states = inherits.iter().filter(|p| p.new).count() as u32;
+        let inherit_record: Vec<(u32, u32)> =
+            inherit_list.iter().map(|h| (h.slot, h.inc)).collect();
+
         // Group tables.
         let unit_group = |cn: usize| -> u32 { units.as_ref().map_or(NONE, |u| u.group_of(cn)) };
         let mut gl_members: Vec<GroupMember> = Vec::new();
@@ -3179,15 +3510,16 @@ impl<N: Node> Book<N> {
                     fresh: e.fresh,
                 });
             }
-            if let Some(key) = e.key {
+            let key = e.key.map(|k| k.rekey(&rekeyed));
+            if let Some(key) = key {
                 edge_by_key.insert(key, base_edges.len() as u32);
             }
             base_edges.push(BaseEdge {
                 slot: e.slot,
-                from: src_key(&nodes, e.from),
-                to: sink_key(&nodes, e.to),
+                from: src_key(&nodes, e.from).rekey(&rekeyed),
+                to: sink_key(&nodes, e.to).rekey(&rekeyed),
                 channels: e.channels,
-                key: e.key,
+                key,
             });
         }
 
@@ -3201,7 +3533,7 @@ impl<N: Node> Book<N> {
         for e in &events {
             event_refs.push(e.slot);
             event_updates.push((e.slot, e.book));
-            event_by_key.insert(e.key, e.slot);
+            event_by_key.insert(e.key.rekey(&rekeyed), e.slot);
             if e.fresh {
                 let entries = if e.through_ring { ring_entries } else { 0 };
                 fresh_event_slots.push(FreshEventSlot {
@@ -3257,7 +3589,7 @@ impl<N: Node> Book<N> {
         for l in &lines {
             line_slots.push(l.slot);
             line_updates.push((l.slot, l.book));
-            line_by_key.insert(l.key, l.slot);
+            line_by_key.insert(l.key.rekey(&rekeyed), l.slot);
             if l.fresh {
                 fresh_rings.push(FreshRing {
                     slot: l.slot,
@@ -3317,6 +3649,7 @@ impl<N: Node> Book<N> {
             delay_bytes: self.delay_bytes + new_bytes,
             kept_states: kept,
             fresh_states: fresh_slots.len() as u32,
+            inherited_states,
             fading_nodes: ghosts,
             fading_connections: ghost_edges,
             cut_connections: cut.len() as u32,
@@ -3355,6 +3688,7 @@ impl<N: Node> Book<N> {
                 edges: edge_slots.into(),
                 lines: line_slots.into(),
                 groups: group_refs.into(),
+                inherited: inherited.into(),
             },
             event_ins: ev_ins.into(),
             event_outs: ev_outs.into(),
@@ -3367,6 +3701,8 @@ impl<N: Node> Book<N> {
             groups: plan_groups.into(),
             group_lists,
             prefill: prefill.into(),
+            inherits: inherit_list.into(),
+            inherit_sources: inherit_sources.into(),
             event_arena,
             silent_buf: silent,
             buffer_count,
@@ -3395,6 +3731,7 @@ impl<N: Node> Book<N> {
                 id,
                 edges: pending,
                 events: event_records,
+                inherits: inherit_record,
             },
             commit: Commit {
                 base: Base {
@@ -3419,6 +3756,7 @@ impl<N: Node> Book<N> {
                 fresh_events: fresh_event_count,
                 event_bytes: event_ring_bytes,
                 fresh_groups: fresh_groups.len(),
+                inherits: pending_inherits,
             },
         }
     }
@@ -3491,9 +3829,13 @@ impl<N: Node> Book<N> {
         for &e in plan.event_refs.iter() {
             self.events[e as usize].refs += 1;
         }
+        for r in plan.refs.inherited.iter() {
+            self.slots[r.slot as usize].refs += 1;
+        }
         self.delay_bytes += commit.bytes;
         self.event_delay_bytes += commit.event_bytes;
         self.next_id += 1;
+        self.inherits = commit.inherits;
         self.base = Some(commit.base);
         (plan, init, record)
     }
@@ -3504,9 +3846,11 @@ impl<N: Node> Book<N> {
     /// Returns the slots that no plan refers to any more. A group slot whose
     /// count reaches 0 goes back on the free list; control zeroes it when it
     /// initialises it again.
+    /// The older instances a plan holds for inheriting replacements are
+    /// released like its state slots.
     pub(crate) fn release(&mut self, refs: &Refs, events: &[u32]) -> Released {
         let mut out = Released::default();
-        for r in refs.slots.iter() {
+        for r in refs.slots.iter().chain(refs.inherited.iter()) {
             let s = &mut self.slots[r.slot as usize];
             s.refs -= 1;
             if s.refs == 0 {
@@ -3562,6 +3906,12 @@ impl<N: Node> Book<N> {
 
     /// The plan of `record` was adopted at engine frame `frame`.
     pub(crate) fn on_adopted(&mut self, record: &Record, frame: u64) {
+        // Its inheritances took effect: later plans no longer repeat them.
+        for &(slot, inc) in &record.inherits {
+            if self.inherits.get(&slot).is_some_and(|p| p.inc == inc) {
+                self.inherits.remove(&slot);
+            }
+        }
         for r in &record.edges {
             let e = &mut self.edges[r.slot as usize];
             if let Some(pd) = e.pending

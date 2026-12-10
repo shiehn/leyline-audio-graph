@@ -38,6 +38,11 @@
 //! tables around it (`PlanGroup`, `GroupLists`) list what the runner must
 //! write at the segment's end so that the outside hears silence, and what it
 //! must catch up when the members resume.
+//!
+//! **Inheritance** (version 0.4). An inheriting replacement is an ordinary
+//! op with a fresh state slot, listed in `Plan::inherits` with the older
+//! instances it may start from. The plan holds those in `Refs::inherited`,
+//! so control drops no state the runner may still read.
 
 use core::mem::MaybeUninit;
 use core::ops::Range;
@@ -109,8 +114,13 @@ pub struct PlanInfo {
     pub delay_bytes: u64,
     /// Nodes that kept their state from the previous plan.
     pub kept_states: u32,
-    /// Nodes that got a fresh state.
+    /// Nodes that got a fresh state, counting inheriting replacements.
     pub fresh_states: u32,
+    /// Inheriting replacements this plan decided: nodes whose fresh state
+    /// starts from the older instance's state at adoption, without fades
+    /// (see [`Node::adopts_from`](crate::Node::adopts_from)). They are also
+    /// counted in `fresh_states`.
+    pub inherited_states: u32,
     /// Ghosts: nodes kept only to fade out.
     pub fading_nodes: u32,
     /// Audio connections kept only to fade out.
@@ -423,6 +433,40 @@ pub(crate) struct OpIndex {
     pub(crate) op: u32,
 }
 
+/// An inheriting replacement: an op whose fresh state starts from an older
+/// instance's state at the adoption frame (`Node::adopt_from`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Inherit {
+    /// The new instance's op, in `Plan::ops`.
+    pub(crate) op: u32,
+    /// The new instance's state slot.
+    pub(crate) slot: u32,
+    /// Its incarnation.
+    pub(crate) inc: u32,
+    /// The older instances it may start from, in `Plan::inherit_sources`,
+    /// newest first, never empty.
+    ///
+    /// At adoption, if the new instance already runs as a live op of the
+    /// plan the runner is playing, it has inherited and nothing is done.
+    /// Otherwise the runner takes the first source that runs there as a
+    /// live op. If none does, nothing is done and the state starts as made.
+    pub(crate) sources: Span,
+}
+
+/// An older instance an inheriting replacement may start from. It runs in
+/// no op of the plan.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InheritSource {
+    /// Its state slot.
+    pub(crate) slot: u32,
+    /// Its incarnation.
+    pub(crate) inc: u32,
+    /// The index into `Plan::tables` of the table holding its node value.
+    pub(crate) table: u32,
+    /// The index of its node within that table.
+    pub(crate) node: u32,
+}
+
 /// One application input channel, copied into a buffer at the start of each
 /// run.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -532,6 +576,11 @@ pub(crate) struct Refs {
     pub(crate) lines: Box<[u32]>,
     /// Group slots, sorted, one per group of the plan.
     pub(crate) groups: Box<[u32]>,
+    /// The older instances the plan's inheriting replacements may start
+    /// from, sorted, each once. Control holds one count per plan in flight
+    /// on each, as on the state slots, so their states are dropped on
+    /// control only when no plan may still read them.
+    pub(crate) inherited: Box<[SlotRef]>,
 }
 
 impl Refs {
@@ -709,6 +758,10 @@ pub(crate) struct Plan<N: Node> {
     /// The fresh lines to write from the take, under `FreshLine::Prefill`.
     /// Empty otherwise.
     pub(crate) prefill: Box<[Prefill]>,
+    /// The inheriting replacements, sorted by op. Empty without any.
+    pub(crate) inherits: Box<[Inherit]>,
+    /// The sources the inheriting replacements list.
+    pub(crate) inherit_sources: Box<[InheritSource]>,
     /// The event regions. Only initialised prefixes are ever read.
     pub(crate) event_arena: Box<[MaybeUninit<EventIn<N::Event>>]>,
     /// The buffer that is always zero and never written.
@@ -875,8 +928,8 @@ impl<N: Node> Plan<N> {
     /// run, so they are excluded from that check.
     ///
     /// **Events:** see `validate_events`. **Groups:** see
-    /// `validate_groups`. **Requests, watches and prefill:** see
-    /// `validate_requests`.
+    /// `validate_groups`. **Inheritance:** see `validate_inherits`.
+    /// **Requests, watches and prefill:** see `validate_requests`.
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         let count = self.buffer_count as usize;
         if self.stride == 0 {
@@ -992,6 +1045,7 @@ impl<N: Node> Plan<N> {
         }
         self.validate_events()?;
         self.validate_groups()?;
+        self.validate_inherits()?;
         self.validate_requests()
     }
 
@@ -1362,6 +1416,68 @@ impl<N: Node> Plan<N> {
         Ok(())
     }
 
+    /// Checks the inheriting replacements:
+    /// - each names a live op of the plan, holding its instance, and no op
+    ///   is named twice;
+    /// - each lists at least one source, in range;
+    /// - each source is held in `Refs::inherited`, runs in no op of the plan,
+    ///   and names a node value of the plan's tables;
+    /// - `Refs::inherited` is sorted, holds each instance once, and holds
+    ///   only sources.
+    fn validate_inherits(&self) -> Result<(), &'static str> {
+        let held = &self.refs.inherited;
+        if held.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("inherited references not sorted");
+        }
+        let mut used = vec![false; held.len()];
+        let mut ops: Vec<u32> = Vec::with_capacity(self.inherits.len());
+        for h in self.inherits.iter() {
+            let op = self
+                .ops
+                .get(h.op as usize)
+                .ok_or("an inheriting op out of range")?;
+            if op.ghost || op.slot != h.slot || !self.refs.contains(h.slot, h.inc) {
+                return Err("an inheriting op's instance");
+            }
+            ops.push(h.op);
+            let sources = self
+                .inherit_sources
+                .get(h.sources.range())
+                .ok_or("inherit sources")?;
+            if sources.is_empty() {
+                return Err("an inheriting op without a source");
+            }
+            for s in sources {
+                let key = SlotRef {
+                    slot: s.slot,
+                    inc: s.inc,
+                };
+                let k = held
+                    .binary_search(&key)
+                    .map_err(|_| "an inherit source is not held")?;
+                used[k] = true;
+                if self.refs.has_slot(s.slot) {
+                    return Err("an inherit source runs in the plan");
+                }
+                let table = self
+                    .tables
+                    .get(s.table as usize)
+                    .ok_or("an inherit source's table")?;
+                if s.node as usize >= table.len() {
+                    return Err("an inherit source's node");
+                }
+            }
+        }
+        ops.sort_unstable();
+        if ops.windows(2).any(|w| w[0] == w[1]) {
+            return Err("an op inherits twice");
+        }
+        if used.iter().any(|&u| !u) {
+            return Err("a held instance is no source");
+        }
+        Ok(())
+    }
+
     /// Checks the edge requests, the watches and the prefill table:
     /// - every request names an edge slot of the plan, a destination slot of
     ///   the plan or `NONE`, and a wait line of the plan or `NONE`;
@@ -1509,6 +1625,7 @@ mod tests {
             delay_bytes: 0,
             kept_states: 0,
             fresh_states: 1,
+            inherited_states: 0,
             fading_nodes: 0,
             fading_connections: 0,
             cut_connections: 0,
@@ -1591,6 +1708,7 @@ mod tests {
                 edges: Box::new([]),
                 lines: Box::new([]),
                 groups: Box::new([]),
+                inherited: Box::new([]),
             },
             event_ins: Box::new([]),
             event_outs: Box::new([]),
@@ -1608,6 +1726,8 @@ mod tests {
             groups: Box::new([]),
             group_lists: GroupLists::default(),
             prefill: Box::new([]),
+            inherits: Box::new([]),
+            inherit_sources: Box::new([]),
             event_arena: Box::new([]),
             silent_buf: 0,
             buffer_count: 3,
@@ -1950,5 +2070,35 @@ mod tests {
             ..Init::default()
         };
         assert_eq!(p.validate_init(&init), Err("a fresh group not referred to"));
+    }
+
+    #[test]
+    fn inheriting_ops_name_held_sources() {
+        let mut p = plan(1, 2);
+        p.inherits = vec![Inherit {
+            op: 0,
+            slot: 0,
+            inc: 1,
+            sources: Span::new(0, 1),
+        }]
+        .into();
+        let source = InheritSource {
+            slot: 5,
+            inc: 3,
+            table: 0,
+            node: 0,
+        };
+        p.inherit_sources = vec![source].into();
+        assert_eq!(p.validate(), Err("an inherit source is not held"));
+        p.refs.inherited = vec![SlotRef { slot: 5, inc: 3 }].into();
+        assert_eq!(p.validate(), Ok(()));
+        p.inherit_sources = vec![InheritSource { node: 1, ..source }].into();
+        assert_eq!(p.validate(), Err("an inherit source's node"));
+        p.inherit_sources = vec![InheritSource { slot: 0, ..source }].into();
+        p.refs.inherited = vec![SlotRef { slot: 0, inc: 3 }].into();
+        assert_eq!(p.validate(), Err("an inherit source runs in the plan"));
+        p.inherit_sources = vec![source].into();
+        p.refs.inherited = vec![SlotRef { slot: 5, inc: 3 }, SlotRef { slot: 6, inc: 1 }].into();
+        assert_eq!(p.validate(), Err("a held instance is no source"));
     }
 }

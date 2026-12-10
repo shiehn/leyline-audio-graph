@@ -254,6 +254,10 @@ pub struct Config {
     /// Channels in the application's output buffers.
     pub output_channels: u16,
     /// The most ghost nodes that may be fading at once, beyond `max_nodes`.
+    ///
+    /// Inheriting replacements (see
+    /// [`Node::adopts_from`](crate::Node::adopts_from)) share it: a plan's
+    /// ghosts and inheriting replacements together may not exceed it.
     pub max_fading_nodes: u32,
     /// The most audio connections that may be fading out at once, beyond
     /// `max_connections`.

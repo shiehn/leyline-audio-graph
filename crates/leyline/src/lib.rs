@@ -95,6 +95,14 @@
 //! - A new identity gets a fresh state.
 //! - An incompatible change crossfades: the old instance becomes a *ghost* and
 //!   fades out while the new one fades in.
+//! - An incompatible change whose new value [`Node::adopts_from`] the old one
+//!   *inherits* instead: the new state is made on control, and at the
+//!   adoption frame [`Node::adopt_from`] moves what it keeps from the old
+//!   state, on the audio thread. Nothing fades because of it; its
+//!   connections and the delay lines of its outputs continue; the old state
+//!   is dropped on control. Each inheriting replacement takes one place of
+//!   [`Config::max_fading_nodes`], counted with the ghosts, or the plan is
+//!   refused with [`CompileError::InheritCapacity`].
 //! - A node that leaves the graph is faded out as a ghost over
 //!   [`Config::fade_frames`] and then released. It is released at once if it
 //!   cannot be heard, if it is asleep in a suspended group, or as soon as

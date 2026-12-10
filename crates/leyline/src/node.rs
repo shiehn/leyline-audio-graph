@@ -73,15 +73,20 @@ impl EventPorts {
 /// [`fade_on_replace`](Node::fade_on_replace), [`gate`](Node::gate) and
 /// [`resume`](Node::resume). Existing implementations compile unchanged.
 ///
+/// **New in version 0.4:** the provided methods
+/// [`adopts_from`](Node::adopts_from) and [`adopt_from`](Node::adopt_from).
+/// Existing implementations compile unchanged and behave as before.
+///
 /// # Threads
 ///
 /// - The methods that describe a node run on the control thread, during
 ///   [`Control::publish`](crate::Control::publish): `ports`, `event_ports`,
 ///   `latency`, `param_count`, `param_default`, `compatible_with`,
-///   `fade_on_insert`, `fade_on_replace` and `make_state`.
+///   `adopts_from`, `fade_on_insert`, `fade_on_replace` and `make_state`.
 /// - [`process`](Node::process), [`is_silent`](Node::is_silent),
-///   [`gate`](Node::gate) and [`resume`](Node::resume) run on the audio
-///   thread. They must not allocate, free, lock, wait or make system calls.
+///   [`gate`](Node::gate), [`resume`](Node::resume) and
+///   [`adopt_from`](Node::adopt_from) run on the audio thread. They must not
+///   allocate, free, lock, wait or make system calls.
 /// - The control thread may read a node value while the audio thread
 ///   processes it, so `Self: Sync` is required.
 ///
@@ -236,17 +241,76 @@ pub trait Node: Send + Sync + 'static {
     /// new one.
     /// - If the answer is `true`, the state survives: it is the same value,
     ///   not a copy.
-    /// - If the answer is `false`, a fresh state is made, and the old instance
-    ///   fades out as a ghost while the new one fades in (see
+    /// - If the answer is `false` and [`adopts_from`](Node::adopts_from) is
+    ///   `false` too, a fresh state is made, and the old instance fades out
+    ///   as a ghost while the new one fades in (see
     ///   [`fade_on_replace`](Node::fade_on_replace)).
+    /// - If the answer is `false` and `adopts_from` is `true`, a fresh state
+    ///   is made that starts from the old one at the adoption frame (see
+    ///   [`adopt_from`](Node::adopt_from)), and nothing fades.
     ///
     /// The ports may differ between `older` and `self`. Audio connections to
     /// ports that changed fade in and out like any other change of
     /// connections. An event input whose feeds change is told with
     /// [`ResetCause::FeedChanged`](crate::ResetCause::FeedChanged). An
-    /// incompatible replacement tells the old instance's inputs
+    /// incompatible replacement that does not inherit tells the old
+    /// instance's inputs
     /// [`ResetCause::Leaving`](crate::ResetCause::Leaving).
     fn compatible_with(&self, older: &Self) -> bool;
+
+    /// May a replacement under the same identity start from the older
+    /// instance's state?
+    ///
+    /// Asked on the control thread, during
+    /// [`Control::publish`](crate::Control::publish), only when
+    /// [`compatible_with(older)`](Node::compatible_with) is `false`. If it is
+    /// `true`, the new state is made as usual ([`make_state`](Node::make_state),
+    /// on control), and at the adoption frame the runner calls
+    /// [`adopt_from`](Node::adopt_from) once, instead of fading the old
+    /// instance out and the new one in. The default is `false`: today's
+    /// behaviour.
+    ///
+    /// **An inheriting replacement**
+    /// - Nothing fades because of it, whatever
+    ///   [`fade_on_replace`](Node::fade_on_replace) says: no ghost for the old
+    ///   instance and no fade-in of the new one. Its connections, the delay
+    ///   lines of its outputs and its event connections continue from the
+    ///   old instance's. Connections it gains or loses fade as any change of
+    ///   connections does.
+    /// - The old state is dropped later, on the control thread.
+    /// - It takes one place of
+    ///   [`Config::max_fading_nodes`](crate::Config::max_fading_nodes),
+    ///   counted with the ghosts of its plan. A plan over that is refused with
+    ///   [`CompileError::InheritCapacity`](crate::CompileError::InheritCapacity).
+    /// - A plan replaced before it is adopted never calls `adopt_from`.
+    ///
+    /// **Plans not yet adopted.** If `older` was published in a plan that has
+    /// not been adopted yet, the instance running at the adoption frame may
+    /// be an older one still. The replacement inherits only if this method
+    /// is `true` for `older` and for each such instance, and `adopt_from` is
+    /// then called with whichever of them is running.
+    fn adopts_from(&self, older: &Self) -> bool {
+        let _ = older;
+        false
+    }
+
+    /// Moves what the new state keeps from the older instance's state, at
+    /// the adoption frame.
+    ///
+    /// Called on the audio thread, once, before the new instance's first
+    /// [`process`](Node::process), after the older instance has processed
+    /// every frame before the adoption frame, also when the adoption falls
+    /// inside a block. The older instance does not run at or after that
+    /// frame. It is called only when [`adopts_from`](Node::adopts_from) was
+    /// `true`.
+    ///
+    /// **Realtime rules.** It must not allocate, free, lock, wait or make a
+    /// system call: move or copy into memory both states already own.
+    /// `older_state` is dropped later, on the control thread. The default
+    /// does nothing.
+    fn adopt_from(&self, state: &mut Self::State, older: &Self, older_state: &mut Self::State) {
+        let _ = (state, older, older_state);
+    }
 
     /// Whether this node's audio connections fade in when the node is
     /// inserted under a new identity. Event connections never fade.
