@@ -88,7 +88,7 @@ use crate::mailbox::Mailbox;
 use crate::node::Node;
 use crate::owner::Owner;
 use crate::params::Credits;
-use crate::plan::{EventRingReq, FreshEdge, Plan, RingKind};
+use crate::plan::{EventRingReq, FreshEdge, Handed, RingKind};
 use crate::ring::{self, Consumer, Producer};
 use crate::sync::{AtomicU64, Ordering, UnsafeCell};
 
@@ -871,7 +871,7 @@ pub(crate) enum Report<N: Node> {
         late: u64,
     },
     /// The runner is done with this plan, for good.
-    Retired(Box<Plan<N>>),
+    Retired(Box<Handed<N>>),
     /// The ghost in `slot` is released. Its state cell is now control's (R3).
     GhostDone { slot: u32 },
     /// Line `line` completed growth `generation`. Its ring is now `len` frames
@@ -1051,6 +1051,8 @@ pub(crate) struct Stats {
     retaps_deferred: AtomicU64,
     fill_crossfades: AtomicU64,
     prefill_short: AtomicU64,
+    params_discarded: AtomicU64,
+    params_queue_full: AtomicU64,
     group_runs: Box<[AtomicU64]>,
     group_frames: Box<[AtomicU64]>,
     group_wake_counts: Box<[AtomicU64]>,
@@ -1079,6 +1081,8 @@ pub(crate) struct Counters {
     pub(crate) retaps_deferred: u64,
     pub(crate) fill_crossfades: u64,
     pub(crate) prefill_short: u64,
+    pub(crate) params_discarded: u64,
+    pub(crate) params_queue_full: u64,
     pub(crate) delivery: DeliveryStats,
 }
 
@@ -1118,6 +1122,8 @@ impl Stats {
             retaps_deferred: AtomicU64::new(0),
             fill_crossfades: AtomicU64::new(0),
             prefill_short: AtomicU64::new(0),
+            params_discarded: AtomicU64::new(0),
+            params_queue_full: AtomicU64::new(0),
             group_runs: zeros(groups),
             group_frames: zeros(groups),
             group_wake_counts: zeros(groups),
@@ -1261,6 +1267,21 @@ impl Stats {
         bump(&self.prefill_short, n);
     }
 
+    /// Counts `n` values queued on the audio thread that their call
+    /// discarded. The runner calls it before it publishes the call's frame,
+    /// so a snapshot that shows the frame shows them.
+    #[inline]
+    pub(crate) fn add_params_discarded(&self, n: u64) {
+        bump(&self.params_discarded, n);
+    }
+
+    /// Counts a value refused because the audio thread's parameter queue was
+    /// full.
+    #[inline]
+    pub(crate) fn add_params_queue_full(&self) {
+        bump(&self.params_queue_full, 1);
+    }
+
     /// Zeroes the counters of group slot `group`. Control calls it when it
     /// initialises the slot under R2.
     pub(crate) fn zero_group(&self, group: u32) {
@@ -1313,6 +1334,8 @@ impl Stats {
             retaps_deferred: get(&self.retaps_deferred),
             fill_crossfades: get(&self.fill_crossfades),
             prefill_short: get(&self.prefill_short),
+            params_discarded: get(&self.params_discarded),
+            params_queue_full: get(&self.params_queue_full),
             delivery: self.delivery.load(),
         }
     }
@@ -1326,7 +1349,7 @@ pub(crate) struct Core<N: Node> {
     pub(crate) env: Env,
     pub(crate) fades: FadeTable,
     pub(crate) owner: Owner,
-    pub(crate) mailbox: Mailbox<Plan<N>>,
+    pub(crate) mailbox: Mailbox<Handed<N>>,
     pub(crate) stats: Stats,
     /// One credit per entry of the audio-side store of timed sends.
     pub(crate) credits: Credits,

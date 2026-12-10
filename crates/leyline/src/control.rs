@@ -61,12 +61,12 @@ use core::marker::PhantomData;
 use crate::audio::{Audio, Io, Processed};
 use crate::compile::{Book, Init, Record, Released, Target};
 use crate::config::Config;
-use crate::desc::{Description, GroupId};
+use crate::desc::{Description, GroupId, InitParam};
 use crate::error::{CompileError, ConfigError, PublishError, SendError, TakeError};
 use crate::ids::{NodeId, ParamIndex, PlanId};
 use crate::node::Node;
 use crate::params::{Body, Instance, Msg, Retraction, Sender, Timed, message_channel};
-use crate::plan::{Plan, PlanInfo, When};
+use crate::plan::{CarriedParam, Handed, NodeTable, NodeTarget, Plan, PlanInfo, When};
 use crate::ring::Consumer;
 use crate::runner::{Engine, Runner};
 use crate::shared::{Core, EventRing, Report, return_channel};
@@ -273,6 +273,17 @@ pub struct Status {
     /// the take and the adoption, under
     /// [`FreshLine::Prefill`](crate::FreshLine::Prefill).
     pub prefill_short: u64,
+    /// Values queued with [`Audio::queue_param`] or
+    /// [`Audio::queue_param_in_run`] that their call discarded: for a plan it
+    /// neither ran nor adopted, or no longer ran at their frame, for an
+    /// unknown node or index, or at an offset past its end. Every value
+    /// queued for a call that found control in charge is counted too. A value
+    /// superseded by a later one is not.
+    pub params_discarded: u64,
+    /// Values refused with [`QueueFull`](crate::QueueFull), because
+    /// [`Config::audio_param_capacity`] values were already queued for the
+    /// call.
+    pub params_queue_full: u64,
 }
 
 /// What [`Control::collect`] freed since the previous call.
@@ -372,6 +383,32 @@ fn free_event_ring<N: Node>(
     drop(ring);
 }
 
+/// Checks the values `desc` carries: each names a node of the description,
+/// and one of its parameters.
+fn check_carried<N: Node>(desc: &Description<N>) -> Result<(), CompileError> {
+    if desc.carried.is_empty() {
+        return Ok(());
+    }
+    let mut counts: Vec<(u128, u16)> = desc
+        .nodes
+        .iter()
+        .map(|e| (e.id.0, e.node.param_count()))
+        .collect();
+    counts.sort_unstable_by_key(|c| c.0);
+    for p in &desc.carried {
+        let Ok(i) = counts.binary_search_by_key(&p.id.0, |c| c.0) else {
+            return Err(CompileError::UnknownNode(p.id));
+        };
+        if p.index >= counts[i].1 {
+            return Err(CompileError::NoSuchParam {
+                node: p.id,
+                index: p.index,
+            });
+        }
+    }
+    Ok(())
+}
+
 impl<N: Node> Control<N> {
     /// The engine's configuration.
     #[must_use]
@@ -401,7 +438,8 @@ impl<N: Node> Control<N> {
             return Err(CompileError::PlanPoolExhausted);
         }
         let now = self.engine.core.stats.frame();
-        self.book.prepare(desc, now).map(|_| ())
+        self.book.prepare(desc, now)?;
+        check_carried(desc)
     }
 
     /// Compiles `desc` against the latest published plan, creates fresh
@@ -435,7 +473,7 @@ impl<N: Node> Control<N> {
     #[allow(clippy::result_large_err)] // the error hands the description back, by design
     pub fn publish(
         &mut self,
-        desc: Description<N>,
+        mut desc: Description<N>,
         when: When,
     ) -> Result<PlanInfo, PublishError<N>> {
         self.drain();
@@ -455,12 +493,20 @@ impl<N: Node> Control<N> {
                 });
             }
         };
+        if let Err(error) = check_carried(&desc) {
+            return Err(PublishError {
+                error,
+                description: desc,
+            });
+        }
         if let Err(error) = self.book.check_when(&prepared, when, now) {
             return Err(PublishError {
                 error,
                 description: desc,
             });
         }
+        let ids: Vec<NodeId> = desc.nodes.iter().map(|e| e.id).collect();
+        let carried = core::mem::take(&mut desc.carried);
         let before = if MUTANT_FREE_BEFORE_POP {
             self.book.base_slots()
         } else {
@@ -473,18 +519,19 @@ impl<N: Node> Control<N> {
         let env = self.engine.core.env;
         let states = build.make_states(&env);
         let info = build.info().clone();
-        let (plan, init, record) = self.book.commit(build);
+        let (plan, mut init, record) = self.book.commit(build);
         let gone: Vec<u32> = before
             .into_iter()
             .filter(|s| plan.refs.slots.iter().all(|r| r.slot != *s))
             .collect();
+        let handed = self.hand_over(*plan, &ids, &carried, &mut init);
         self.init_slots(init, states);
         self.records.push(record);
         self.in_flight += 1;
         self.latest = Some(info.clone());
         // The Release in `publish` makes every write of `init_slots` visible
         // to the runner's Acquire take (R4).
-        let displaced = self.engine.core.mailbox.publish(plan);
+        let displaced = self.engine.core.mailbox.publish(handed);
         if let Some(old) = displaced {
             self.free_plan(old);
         }
@@ -500,6 +547,65 @@ impl<N: Node> Control<N> {
     fn event_ring_bytes(&self) -> u64 {
         let size = core::mem::size_of::<N::Event>();
         self.engine.core.config.event_ring_bytes(size)
+    }
+
+    /// Joins a committed, not yet published plan with its parameter tables:
+    /// its live nodes by identity, from `ids`, and the values it carries,
+    /// from `carried`, which `check_carried` accepted.
+    ///
+    /// The fresh states of `init` start with the values carried for them.
+    fn hand_over(
+        &self,
+        plan: Plan<N>,
+        ids: &[NodeId],
+        carried: &[InitParam],
+        init: &mut Init,
+    ) -> Box<Handed<N>> {
+        let targets: Vec<NodeTarget> = ids
+            .iter()
+            .filter_map(|&id| {
+                let t = self.book.resolve(id)?;
+                Some(NodeTarget {
+                    id,
+                    slot: t.slot,
+                    inc: t.inc,
+                    params: t.params,
+                    lead: t.lead,
+                })
+            })
+            .collect();
+        let nodes = NodeTable::new(&targets);
+        let mut fresh: Vec<(u32, usize)> = Vec::new();
+        if !carried.is_empty() {
+            fresh.extend(init.states.iter().enumerate().map(|(i, s)| (s.slot, i)));
+            fresh.sort_unstable();
+        }
+        let mut values = Vec::with_capacity(carried.len());
+        for p in carried {
+            let Some(t) = nodes.find(p.id).filter(|t| p.index < t.params) else {
+                continue;
+            };
+            if let Ok(i) = fresh.binary_search_by_key(&t.slot, |f| f.0) {
+                let params = &mut init.states[fresh[i].1].params;
+                if let Some(v) = params.get_mut(usize::from(p.index)) {
+                    *v = p.value;
+                }
+            }
+            values.push(CarriedParam {
+                slot: t.slot,
+                inc: t.inc,
+                lead: t.lead,
+                index: p.index,
+                value: p.value,
+            });
+        }
+        let handed = Box::new(Handed {
+            plan,
+            nodes,
+            carried: values.into_boxed_slice(),
+        });
+        debug_assert_eq!(handed.validate(), Ok(()));
+        handed
     }
 
     /// Initialises the fresh slots of a committed, not yet published plan.
@@ -829,6 +935,8 @@ impl<N: Node> Control<N> {
             retaps_deferred: c.retaps_deferred,
             fill_crossfades: c.fill_crossfades,
             prefill_short: c.prefill_short,
+            params_discarded: c.params_discarded,
+            params_queue_full: c.params_queue_full,
         }
     }
 
@@ -949,7 +1057,7 @@ impl<N: Node> Control<N> {
     ///
     /// The book releases its state, edge, line, event-edge and group slot
     /// counts. Group slots carry nothing to drop.
-    fn free_plan(&mut self, mut plan: Box<Plan<N>>) {
+    fn free_plan(&mut self, mut plan: Box<Handed<N>>) {
         if MUTANT_DROP_STATE_ON_RETIRE {
             for r in plan.refs.slots.iter() {
                 // SAFETY: none. This mutant breaks R2 on purpose: newer plans
@@ -1055,13 +1163,14 @@ impl<N: Node> Stopped<'_, N> {
     /// Renders one call on this thread with the same plans and states, then
     /// collects.
     ///
-    /// It is exactly what a callback would render.
+    /// It is exactly what a callback would render with nothing queued on the
+    /// audio thread.
     pub fn process(&mut self, io: Io<'_, '_>) -> Processed {
         let mut io = io;
         let render = |runner: &mut Runner<N>, core: &Core<N>| {
             // SAFETY: control holds the runner role for `core` (the guard
             // exists), and an engine holds the only runner for its core.
-            unsafe { runner.process(core, &mut io) }
+            unsafe { runner.process(core, &mut io, &[]) }
         };
         // SAFETY: the guard exists only while control holds the runner role,
         // and nothing releases it during this call.

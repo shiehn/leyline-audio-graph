@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::error::QueueFull;
 use crate::ids::{NodeId, ParamIndex, PlanId};
 use crate::node::Node;
+use crate::params::KeyTable;
 use crate::runner::Engine;
 use crate::sync::Arc;
 
@@ -82,7 +83,6 @@ pub enum Processed {
 
 /// One value queued from the audio thread for the next call.
 #[derive(Copy, Clone, Debug, PartialEq)]
-#[allow(dead_code, reason = "applied by the runner")]
 pub(crate) struct QueuedParam {
     /// The plan whose table it changes.
     pub(crate) plan: PlanId,
@@ -119,6 +119,8 @@ pub struct Audio<N: Node> {
     queued: Vec<QueuedParam>,
     /// `Config::audio_param_capacity`.
     capacity: usize,
+    /// Finds, at each call, the queued values a later one supersedes.
+    keys: KeyTable,
 }
 
 impl<N: Node> Audio<N> {
@@ -128,6 +130,7 @@ impl<N: Node> Audio<N> {
             engine,
             queued: Vec::with_capacity(capacity),
             capacity,
+            keys: KeyTable::new(capacity),
         }
     }
 
@@ -157,7 +160,8 @@ impl<N: Node> Audio<N> {
     /// apply in this one or are discarded and counted. None is kept for a
     /// later call.
     pub fn process(&mut self, io: Io<'_, '_>) -> Processed {
-        let done = self.engine.callback(io);
+        self.keys.supersede(&mut self.queued);
+        let done = self.engine.callback(io, &self.queued);
         self.queued.clear();
         done
     }
@@ -168,6 +172,9 @@ impl<N: Node> Audio<N> {
     /// [`Process::param`](crate::Process::param) and
     /// [`GateContext::param`](crate::GateContext::param) in that call,
     /// whatever [`ParamVisibility`](crate::ParamVisibility) says.
+    /// It is also delivered in
+    /// [`Process::param_events`](crate::Process::param_events) at that frame,
+    /// after control's changes there.
     ///
     /// Call it on the audio thread, between `process` calls. It takes O(1)
     /// and never allocates, locks, waits or makes a system call.
@@ -189,6 +196,8 @@ impl<N: Node> Audio<N> {
     ///   value is discarded and counted.
     /// - Ghosts and silent instances never receive a queued value; a
     ///   fading-out instance keeps what it had.
+    /// - A member of a suspended group is still a live node: its parameter
+    ///   takes the value, and shows it once the group resumes.
     /// - At one frame, values apply in this order: the adopted plan's
     ///   carried values, control's timed changes due at that frame, run-start
     ///   values in queue order, then in-run values at that offset in queue
@@ -233,6 +242,11 @@ impl<N: Node> Audio<N> {
     /// frame `k`, a value at an offset before `k` applies at `k`. Every rule
     /// of `queue_param` holds, with the value's offset in place of frame 0.
     ///
+    /// The value is delivered in
+    /// [`Process::param_events`](crate::Process::param_events) at its frame.
+    /// If that frame starts a run, [`Process::param`](crate::Process::param)
+    /// shows it in that run; otherwise it does from the next run on.
+    ///
     /// # Errors
     ///
     /// As [`queue_param`](Audio::queue_param).
@@ -258,6 +272,7 @@ impl<N: Node> Audio<N> {
     /// reserved at creation and the queue is never grown.
     fn push(&mut self, param: QueuedParam) -> Result<(), QueueFull> {
         if self.queued.len() >= self.capacity {
+            self.engine.core.stats.add_params_queue_full();
             return Err(QueueFull);
         }
         self.queued.push(param);
@@ -319,7 +334,10 @@ mod tests {
         let (_control, mut audio) = crate::new::<Quiet>(config(2)).expect("a valid config");
         let plan = PlanId::new(1);
         assert_eq!(audio.queue_param(plan, NodeId(1), 0, 0.5), Ok(()));
-        assert_eq!(audio.queue_param_in_run(plan, NodeId(1), 0, 0.25, 3), Ok(()));
+        assert_eq!(
+            audio.queue_param_in_run(plan, NodeId(1), 0, 0.25, 3),
+            Ok(())
+        );
         assert_eq!(audio.queue_param(plan, NodeId(1), 0, 1.0), Err(QueueFull));
         assert_eq!(audio.queued.len(), 2);
         assert!(!audio.queued[1].start);
@@ -335,6 +353,9 @@ mod tests {
         let (_control, mut audio) = crate::new::<Quiet>(config(0)).expect("a valid config");
         let plan = PlanId::new(1);
         assert_eq!(audio.queue_param(plan, NodeId(1), 0, 0.5), Err(QueueFull));
-        assert_eq!(audio.queue_param_in_run(plan, NodeId(1), 0, 0.5, 0), Err(QueueFull));
+        assert_eq!(
+            audio.queue_param_in_run(plan, NodeId(1), 0, 0.5, 0),
+            Err(QueueFull)
+        );
     }
 }

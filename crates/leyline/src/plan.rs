@@ -44,19 +44,21 @@
 //! instances it may start from. The plan holds those in `Refs::inherited`,
 //! so control drops no state the runner may still read.
 //!
-//! **Carried values** (version 0.5). `Plan::carried` lists the parameter
-//! values the plan carries (`Description::set_param`), resolved to its live
-//! ops. At adoption the runner applies them to those instances at the
-//! adoption frame, before anything else due at that frame.
+//! **Parameter tables** (version 0.5). A plan travels as a [`Handed`]: the
+//! compiled plan, its live nodes by identity, which values queued on the
+//! audio thread are resolved with, and the parameter values it carries
+//! (`Description::set_param`). Control fills both tables before it publishes
+//! the plan, and the runner only reads them. At adoption it applies the
+//! carried values before anything else due at that frame.
 
 use core::mem::MaybeUninit;
-use core::ops::Range;
+use core::ops::{Deref, DerefMut, Range};
 use std::sync::Arc;
 
 use crate::desc::GroupId;
 use crate::event::EventIn;
 use crate::fade::Fade;
-use crate::ids::{PlanId, PortRef};
+use crate::ids::{NodeId, ParamIndex, PlanId, PortRef};
 use crate::node::Node;
 use crate::shared::EventRing;
 
@@ -476,18 +478,99 @@ pub(crate) struct InheritSource {
 /// (`Description::set_param`), applied to the op's instance at the adoption
 /// frame, kept, inheriting or fresh.
 #[derive(Copy, Clone, Debug, PartialEq)]
-#[allow(dead_code, reason = "read by the runner")]
 pub(crate) struct CarriedParam {
-    /// The op, in `Plan::ops`. Never a ghost.
-    pub(crate) op: u32,
+    /// The op's state slot. Never a ghost's.
+    pub(crate) slot: u32,
+    /// Its incarnation.
+    pub(crate) inc: u32,
+    /// Its lead in the plan.
+    pub(crate) lead: u64,
+    /// The parameter, below the op's `params`.
+    pub(crate) index: ParamIndex,
+    /// The value.
+    pub(crate) value: f64,
+}
+
+/// Where a live node of a plan runs, by its identity.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeTarget {
+    pub(crate) id: NodeId,
     /// Its state slot.
     pub(crate) slot: u32,
     /// Its incarnation.
     pub(crate) inc: u32,
-    /// The parameter, below the op's `params`.
-    pub(crate) index: u16,
-    /// The value.
-    pub(crate) value: f64,
+    /// Its parameter count in the plan.
+    pub(crate) params: u16,
+    /// Its lead in the plan.
+    pub(crate) lead: u64,
+}
+
+impl NodeTarget {
+    /// A free place of a [`NodeTable`].
+    const FREE: Self = NodeTarget {
+        id: NodeId(0),
+        slot: NONE,
+        inc: 0,
+        params: 0,
+        lead: 0,
+    };
+}
+
+/// A hash of `id` whose low bits depend on all of it.
+#[inline]
+pub(crate) fn hash_id(id: NodeId) -> u64 {
+    let high = ((id.0 >> 64) as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    let h = ((id.0 as u64) ^ high).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ (h >> 32)
+}
+
+/// The live nodes of a plan, found by identity in constant time.
+///
+/// An open-addressed table, at most half full, built by control. Ghosts are
+/// not in it.
+pub(crate) struct NodeTable {
+    /// A power of two of places.
+    places: Box<[NodeTarget]>,
+}
+
+impl NodeTable {
+    /// A table of `nodes`, whose identities are distinct. This allocates, so
+    /// only control calls it.
+    pub(crate) fn new(nodes: &[NodeTarget]) -> Self {
+        let len = (2 * nodes.len()).next_power_of_two();
+        let mut places = vec![NodeTarget::FREE; len].into_boxed_slice();
+        for n in nodes {
+            let mut at = hash_id(n.id) as usize & (len - 1);
+            while places[at].slot != NONE {
+                at = (at + 1) & (len - 1);
+            }
+            places[at] = *n;
+        }
+        NodeTable { places }
+    }
+
+    /// The live node `id` names, if any.
+    #[inline]
+    pub(crate) fn find(&self, id: NodeId) -> Option<NodeTarget> {
+        let mask = self.places.len() - 1;
+        let mut at = hash_id(id) as usize & mask;
+        loop {
+            // At least half the places are free, so this ends.
+            let n = self.places[at];
+            if n.slot == NONE {
+                return None;
+            }
+            if n.id == id {
+                return Some(n);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    /// Every node, in no particular order.
+    fn iter(&self) -> impl Iterator<Item = &NodeTarget> {
+        self.places.iter().filter(|n| n.slot != NONE)
+    }
 }
 
 /// One application input channel, copied into a buffer at the start of each
@@ -785,9 +868,6 @@ pub(crate) struct Plan<N: Node> {
     pub(crate) inherits: Box<[Inherit]>,
     /// The sources the inheriting replacements list.
     pub(crate) inherit_sources: Box<[InheritSource]>,
-    /// The values the plan carries, in description call order. Empty
-    /// without any.
-    pub(crate) carried: Box<[CarriedParam]>,
     /// The event regions. Only initialised prefixes are ever read.
     pub(crate) event_arena: Box<[MaybeUninit<EventIn<N::Event>>]>,
     /// The buffer that is always zero and never written.
@@ -799,6 +879,62 @@ pub(crate) struct Plan<N: Node> {
     /// owner of the plan touches it.
     pub(crate) arena: Box<[f32]>,
     pub(crate) info: PlanInfo,
+}
+
+/// A plan as it travels: control hands it over through the mailbox, and
+/// gets it back, whole, through the return ring.
+pub(crate) struct Handed<N: Node> {
+    /// The compiled plan.
+    pub(crate) plan: Plan<N>,
+    /// Its live nodes, by identity.
+    pub(crate) nodes: NodeTable,
+    /// The values it carries, in description call order. Empty without any.
+    pub(crate) carried: Box<[CarriedParam]>,
+}
+
+impl<N: Node> Deref for Handed<N> {
+    type Target = Plan<N>;
+
+    #[inline]
+    fn deref(&self) -> &Plan<N> {
+        &self.plan
+    }
+}
+
+impl<N: Node> DerefMut for Handed<N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Plan<N> {
+        &mut self.plan
+    }
+}
+
+impl<N: Node> Handed<N> {
+    /// Checks the parameter tables: each node and each carried value names an
+    /// instance the plan runs as a live op, and each carried index is below
+    /// that op's parameter count.
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        let params = |slot: u32, inc: u32| {
+            let index = &self.plan.op_index;
+            let i = index
+                .binary_search_by_key(&(slot, inc), |o| (o.slot, o.inc))
+                .ok()?;
+            let op = self.plan.ops.get(index[i].op as usize)?;
+            (!op.ghost).then_some(op.params)
+        };
+        for n in self.nodes.iter() {
+            if params(n.slot, n.inc).is_none() {
+                return Err("a node's instance");
+            }
+        }
+        for c in self.carried.iter() {
+            match params(c.slot, c.inc) {
+                None => return Err("a carried value's instance"),
+                Some(count) if c.index >= count => return Err("a carried value's index"),
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 // ===== fresh slots, initialised by control before publish =====
@@ -955,8 +1091,7 @@ impl<N: Node> Plan<N> {
     ///
     /// **Events:** see `validate_events`. **Groups:** see
     /// `validate_groups`. **Inheritance:** see `validate_inherits`.
-    /// **Carried values:** see `validate_carried`. **Requests, watches and
-    /// prefill:** see `validate_requests`.
+    /// **Requests, watches and prefill:** see `validate_requests`.
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         let count = self.buffer_count as usize;
         if self.stride == 0 {
@@ -1073,7 +1208,6 @@ impl<N: Node> Plan<N> {
         self.validate_events()?;
         self.validate_groups()?;
         self.validate_inherits()?;
-        self.validate_carried()?;
         self.validate_requests()
     }
 
@@ -1506,24 +1640,6 @@ impl<N: Node> Plan<N> {
         Ok(())
     }
 
-    /// Checks the carried values: each names a live op of the plan, holding
-    /// its instance, and an index below the op's parameter count.
-    fn validate_carried(&self) -> Result<(), &'static str> {
-        for c in self.carried.iter() {
-            let op = self
-                .ops
-                .get(c.op as usize)
-                .ok_or("a carried value's op out of range")?;
-            if op.ghost || op.slot != c.slot || !self.refs.contains(c.slot, c.inc) {
-                return Err("a carried value's instance");
-            }
-            if c.index >= op.params {
-                return Err("a carried value's index");
-            }
-        }
-        Ok(())
-    }
-
     /// Checks the edge requests, the watches and the prefill table:
     /// - every request names an edge slot of the plan, a destination slot of
     ///   the plan or `NONE`, and a wait line of the plan or `NONE`;
@@ -1774,7 +1890,6 @@ mod tests {
             prefill: Box::new([]),
             inherits: Box::new([]),
             inherit_sources: Box::new([]),
-            carried: Box::new([]),
             event_arena: Box::new([]),
             silent_buf: 0,
             buffer_count: 3,
@@ -2150,26 +2265,57 @@ mod tests {
     }
 
     #[test]
-    fn carried_values_name_live_ops_and_their_params() {
+    fn the_parameter_tables_name_live_instances_and_their_params() {
         let mut p = plan(1, 2);
         p.ops[0].params = 2;
-        let carried = CarriedParam {
-            op: 0,
+        let target = NodeTarget {
+            id: NodeId(7),
             slot: 0,
             inc: 1,
+            params: 2,
+            lead: 0,
+        };
+        let carried = CarriedParam {
+            slot: 0,
+            inc: 1,
+            lead: 0,
             index: 1,
             value: 0.5,
         };
-        p.carried = vec![carried].into();
-        assert_eq!(p.validate(), Ok(()));
-        p.carried = vec![CarriedParam { index: 2, ..carried }].into();
-        assert_eq!(p.validate(), Err("a carried value's index"));
-        p.carried = vec![CarriedParam { inc: 2, ..carried }].into();
-        assert_eq!(p.validate(), Err("a carried value's instance"));
-        p.carried = vec![CarriedParam { op: 1, ..carried }].into();
-        assert_eq!(p.validate(), Err("a carried value's op out of range"));
-        p.ops[0].ghost = true;
-        p.carried = vec![carried].into();
-        assert_eq!(p.validate(), Err("a carried value's instance"));
+        let mut h = Handed {
+            plan: p,
+            nodes: NodeTable::new(&[target]),
+            carried: vec![carried].into(),
+        };
+        assert_eq!(h.validate(), Ok(()));
+        h.carried[0].index = 2;
+        assert_eq!(h.validate(), Err("a carried value's index"));
+        h.carried[0] = carried;
+        h.carried[0].inc = 2;
+        assert_eq!(h.validate(), Err("a carried value's instance"));
+        h.carried[0] = carried;
+        h.plan.ops[0].ghost = true;
+        assert_eq!(h.validate(), Err("a node's instance"));
+    }
+
+    #[test]
+    fn a_node_table_finds_exactly_its_nodes() {
+        assert_eq!(NodeTable::new(&[]).find(NodeId(0)), None);
+        // Identities that differ only in their low, middle or high bits.
+        let ids = (0..300_u128).map(|i| NodeId((i / 3) << (60 * (i % 3)) | (i % 3) << 40));
+        let nodes: Vec<NodeTarget> = ids
+            .zip(0_u32..)
+            .map(|(id, slot)| NodeTarget {
+                id,
+                slot,
+                ..NodeTarget::FREE
+            })
+            .collect();
+        let table = NodeTable::new(&nodes);
+        for n in &nodes {
+            assert_eq!(table.find(n.id), Some(*n));
+        }
+        assert_eq!(table.find(NodeId(u128::MAX)), None);
+        assert_eq!(table.iter().count(), 300);
     }
 }

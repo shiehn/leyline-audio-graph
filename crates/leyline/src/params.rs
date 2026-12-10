@@ -79,6 +79,28 @@
 //! walk and room, and removes nothing. [`apply_run_start`] applies the same
 //! selection from an op's delivered `param_events`.
 //!
+//! # Values queued on the audio thread (version 0.5)
+//!
+//! `Audio` keeps the values queued for the next call, and hands them to the
+//! runner with the call:
+//! - [`KeyTable::supersede`] first removes each value that a later one for
+//!   the same (plan, node, index) supersedes. It costs O(values).
+//! - [`RunQueue::load`] resolves the values of one plan to its instances: the
+//!   running plan's at the call's first frame, the adopted plan's at its
+//!   adoption. They are sorted by frame, run-start values first, then queue
+//!   order, and linked per state slot.
+//! - [`Pipeline::take_params`] merges an op's values into its parameter
+//!   events, after control's at the same frame. They have room of their own,
+//!   so they are never deferred. [`Pipeline::peek_params`] shows those at the
+//!   run's first frame, after control's.
+//! - An asleep instance takes its values into its records, after control's
+//!   changes due by then ([`Pipeline::apply_asleep`]), so that the resume
+//!   does not replay an older change over a newer value.
+//! - [`RunQueue::finish`] empties the queue at the end of the call. Every
+//!   value that was not applied was discarded: it named another plan, an
+//!   unknown node or index, a frame past the call, or a frame its plan no
+//!   longer ran at.
+//!
 //! # The seek ring
 //!
 //! Markers wait in a ring of `seek_queue_len`. Each op takes each marker
@@ -93,11 +115,13 @@
 //! exact incarnation. A message sent to a node that has since been replaced
 //! cannot reach the new node that reuses its slot.
 
+use crate::audio::QueuedParam;
 use crate::config::Config;
 use crate::control::DeliveryStats;
 use crate::error::SendError;
 use crate::event::{EventIn, Incoming};
-use crate::ids::ParamIndex;
+use crate::ids::{ParamIndex, PlanId};
+use crate::plan::{NodeTable, hash_id};
 use crate::process::ParamEvent;
 use crate::ring::{self, Consumer, Producer};
 use crate::shared::Stats;
@@ -427,6 +451,12 @@ impl ParamRecords<'_> {
             *s = at;
         }
     }
+
+    /// Records a step of parameter `index` to `value` at engine frame `at`.
+    #[inline]
+    pub(crate) fn step(&mut self, index: ParamIndex, value: f64, at: u64) {
+        self.record(index, Change::Step(value), at);
+    }
 }
 
 // ===== the store =====
@@ -577,6 +607,347 @@ impl Lost {
     }
 }
 
+// ===== values queued on the audio thread =====
+
+/// One call, as the values queued on the audio thread see it.
+#[derive(Copy, Clone)]
+pub(crate) struct Call<'a> {
+    /// The values queued for it, in queue order, none superseded.
+    pub(crate) queued: &'a [QueuedParam],
+    /// The engine frame of its first sample.
+    pub(crate) start: u64,
+    /// The engine frame after its last sample.
+    pub(crate) end: u64,
+}
+
+/// One place of a [`KeyTable`].
+#[derive(Copy, Clone, Default)]
+struct KeyPlace {
+    /// The pass that wrote it. Older ones are free.
+    stamp: u64,
+    /// A queued value with the key.
+    item: u32,
+    /// The earliest offset seen for the key.
+    min: u32,
+}
+
+/// Whether two queued values name the same parameter of the same plan.
+#[inline]
+fn same_key(a: &QueuedParam, b: &QueuedParam) -> bool {
+    a.id == b.id && a.index == b.index && a.plan == b.plan
+}
+
+/// A hash of the (plan, node, index) of `q`.
+#[inline]
+fn key_hash(q: &QueuedParam) -> u64 {
+    let plan = q.plan.get().wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    let index = u64::from(q.index).wrapping_mul(0xA076_1D64_78BD_642F);
+    let h = (hash_id(q.id) ^ plan ^ index).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^ (h >> 32)
+}
+
+/// Finds the queued values that a later one supersedes. Allocated at
+/// creation, and at most half full.
+pub(crate) struct KeyTable {
+    /// A power of two of places.
+    places: Box<[KeyPlace]>,
+    stamp: u64,
+}
+
+impl KeyTable {
+    /// A table for queues of at most `capacity` values.
+    pub(crate) fn new(capacity: usize) -> Self {
+        let len = (2 * capacity).next_power_of_two();
+        KeyTable {
+            places: vec![KeyPlace::default(); len].into_boxed_slice(),
+            stamp: 0,
+        }
+    }
+
+    /// Removes from `queue` every value that a later one for the same (plan,
+    /// node, index) supersedes: one at the later one's offset or after it.
+    /// The others keep their order.
+    ///
+    /// It walks from the newest value back. A value stays exactly when its
+    /// offset is below every later one's for its key. It costs O(values),
+    /// and never allocates.
+    pub(crate) fn supersede(&mut self, queue: &mut Vec<QueuedParam>) {
+        let n = queue.len();
+        if n < 2 {
+            return;
+        }
+        self.stamp += 1;
+        let stamp = self.stamp;
+        let mask = self.places.len() - 1;
+        // The values kept so far are `queue[kept..]`, in their final order.
+        let mut kept = n;
+        for i in (0..n).rev() {
+            let q = queue[i];
+            let mut at = key_hash(&q) as usize & mask;
+            let keep = loop {
+                let p = self.places[at];
+                if p.stamp != stamp {
+                    // The newest value of its key: always kept, just below.
+                    self.places[at] = KeyPlace {
+                        stamp,
+                        item: (kept - 1) as u32,
+                        min: q.offset,
+                    };
+                    break true;
+                }
+                if same_key(&queue[p.item as usize], &q) {
+                    if q.offset >= p.min {
+                        break false;
+                    }
+                    self.places[at].min = q.offset;
+                    break true;
+                }
+                at = (at + 1) & mask;
+            };
+            if keep {
+                kept -= 1;
+                queue[kept] = q;
+            }
+        }
+        queue.copy_within(kept.., 0);
+        queue.truncate(n - kept);
+    }
+}
+
+/// In [`QueuedAt::order`]: an in-run value, after every run-start value.
+const IN_RUN: u32 = 1 << 31;
+
+/// One queued value, resolved to an instance of the plan that runs.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct QueuedAt {
+    pub(crate) slot: u32,
+    inc: u32,
+    lead: u64,
+    pub(crate) index: ParamIndex,
+    pub(crate) value: f64,
+    /// The engine frame it applies at.
+    frame: u64,
+    /// Its place among the values at its frame.
+    order: u32,
+    /// The previous and next values of its slot.
+    prev: u32,
+    next: u32,
+}
+
+impl QueuedAt {
+    /// The window from its frame to `end`, for its instance.
+    fn window(&self, end: u64) -> Window {
+        Window {
+            slot: self.slot,
+            inc: self.inc,
+            lead: self.lead,
+            start: self.frame,
+            end,
+        }
+    }
+
+    /// A window from its frame that ends before it: what is due before it.
+    pub(crate) fn before(&self) -> Window {
+        self.window(self.frame)
+    }
+
+    /// A window from its frame that ends after it: what is due by then.
+    pub(crate) fn through(&self) -> Window {
+        self.window(self.frame + 1)
+    }
+}
+
+/// The queued values of the plan that runs, for the current call.
+///
+/// Its lists are allocated at creation. Loading and emptying cost
+/// O(values), apart from the sort, whatever the capacity.
+pub(crate) struct RunQueue {
+    /// Sorted by frame, then order.
+    items: Vec<QueuedAt>,
+    /// Per state slot: its first value not yet applied.
+    heads: Box<[u32]>,
+    /// The first item no run has reached yet.
+    next: usize,
+    /// The values applied in this call, over both its plans.
+    applied: usize,
+}
+
+impl RunQueue {
+    fn new(capacity: usize, slots: usize) -> Self {
+        RunQueue {
+            items: Vec::with_capacity(capacity),
+            heads: vec![NIL; slots].into_boxed_slice(),
+            next: 0,
+            applied: 0,
+        }
+    }
+
+    /// Whether no value is loaded.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    fn clear(&mut self) {
+        for q in &self.items {
+            self.heads[q.slot as usize] = NIL;
+        }
+        self.items.clear();
+        self.next = 0;
+    }
+
+    /// Loads the values of `call` for plan `plan`, whose live nodes are
+    /// `nodes` and which runs from engine frame `from`. A value before `from`
+    /// applies at `from`.
+    ///
+    /// What was loaded for the plan before it and not applied is dropped.
+    pub(crate) fn load(&mut self, plan: PlanId, nodes: &NodeTable, call: &Call<'_>, from: u64) {
+        self.clear();
+        for (i, q) in call.queued.iter().enumerate() {
+            let at = call.start + u64::from(q.offset);
+            if q.plan != plan || at >= call.end {
+                continue;
+            }
+            let Some(n) = nodes.find(q.id) else {
+                continue;
+            };
+            if q.index >= n.params || n.slot as usize >= self.heads.len() {
+                continue;
+            }
+            let class = if q.start { 0 } else { IN_RUN };
+            self.items.push(QueuedAt {
+                slot: n.slot,
+                inc: n.inc,
+                lead: n.lead,
+                index: q.index,
+                value: q.value,
+                frame: at.max(from),
+                order: class | i as u32,
+                prev: NIL,
+                next: NIL,
+            });
+        }
+        self.items.sort_unstable_by_key(|q| (q.frame, q.order));
+        for i in (0..self.items.len()).rev() {
+            let slot = self.items[i].slot as usize;
+            let head = core::mem::replace(&mut self.heads[slot], i as u32);
+            self.items[i].next = head;
+            if head != NIL {
+                self.items[head as usize].prev = i as u32;
+            }
+        }
+    }
+
+    /// Empties the queue at the end of a call. Returns how many values the
+    /// call applied.
+    pub(crate) fn finish(&mut self) -> usize {
+        self.clear();
+        core::mem::take(&mut self.applied)
+    }
+
+    /// The value `k` places after the first one no run has reached, if it is
+    /// due before engine frame `end`.
+    pub(crate) fn due(&self, k: usize, end: u64) -> Option<QueuedAt> {
+        let q = self.items.get(self.next + k)?;
+        (q.frame < end).then_some(*q)
+    }
+
+    /// Passes the first value no run had reached.
+    pub(crate) fn advance(&mut self) {
+        self.next += 1;
+    }
+
+    /// Makes `head` the first value of `slot` not yet applied, after `n` more
+    /// were.
+    fn set_head(&mut self, slot: u32, head: u32, n: usize) {
+        self.heads[slot as usize] = head;
+        if head != NIL {
+            self.items[head as usize].prev = NIL;
+        }
+        self.applied += n;
+    }
+
+    /// Counts the first value of `slot` as applied, and unlinks it.
+    pub(crate) fn pop(&mut self, slot: u32) {
+        let head = self.heads[slot as usize];
+        debug_assert_ne!(head, NIL, "a value was popped twice");
+        if head != NIL {
+            let next = self.items[head as usize].next;
+            self.set_head(slot, next, 1);
+        }
+    }
+
+    /// Moves the values of `w`'s slot due before `w.end` into `out`, which
+    /// is sorted by frame. Each goes after what `out` holds at its frame.
+    ///
+    /// `out` has room for them beyond control's changes, so this never
+    /// allocates.
+    #[inline]
+    fn take(&mut self, w: &Window, out: &mut Vec<ParamEvent>) {
+        if self.items.is_empty() {
+            return;
+        }
+        let first = self.heads.get(w.slot as usize).copied().unwrap_or(NIL);
+        let (mut i, mut last, mut n) = (first, NIL, 0_usize);
+        while i != NIL && self.items[i as usize].frame < w.end {
+            last = i;
+            n += 1;
+            i = self.items[i as usize].next;
+        }
+        if n == 0 {
+            return;
+        }
+        self.set_head(w.slot, i, n);
+        // Merge from the back: `out[..a]` is control's part still to place,
+        // and everything from `at` on is in place.
+        let mut a = out.len();
+        let mut at = a + n;
+        debug_assert!(at <= out.capacity(), "the room was reserved");
+        let blank = ParamEvent {
+            frame: 0,
+            index: 0,
+            change: Change::Step(0.0),
+            late: false,
+            deferred: false,
+        };
+        out.resize(at, blank);
+        while last != NIL {
+            let q = self.items[last as usize];
+            let frame = q.frame.saturating_sub(w.start) as u32;
+            at -= 1;
+            if a > 0 && out[a - 1].frame > frame {
+                a -= 1;
+                out[at] = out[a];
+            } else {
+                out[at] = ParamEvent {
+                    frame,
+                    index: q.index,
+                    change: Change::Step(q.value),
+                    ..blank
+                };
+                last = q.prev;
+            }
+        }
+    }
+
+    /// Hands `apply` the values of `w`'s slot at the run's first frame, in
+    /// order, with their engine frame. It removes nothing.
+    fn peek(&self, w: &Window, mut apply: impl FnMut(ParamIndex, Change, u64)) {
+        if self.items.is_empty() {
+            return;
+        }
+        let mut i = self.heads.get(w.slot as usize).copied().unwrap_or(NIL);
+        while i != NIL {
+            let q = self.items[i as usize];
+            if q.frame > w.start {
+                break;
+            }
+            apply(q.index, Change::Step(q.value), q.frame);
+            i = q.next;
+        }
+    }
+}
+
 /// The runner's end of the message ring, with the store and the seek ring.
 pub(crate) struct Pipeline<E> {
     rx: Consumer<Msg<E>>,
@@ -601,6 +972,8 @@ pub(crate) struct Pipeline<E> {
     used: u32,
     /// Entries in the store: the length of the in-use list.
     live: u32,
+    /// The values queued on the audio thread for the current call.
+    pub(crate) queue: RunQueue,
     /// Entries the adoptions visited, for the tests.
     #[cfg(all(test, not(loom)))]
     visits: u64,
@@ -1202,6 +1575,10 @@ impl<E: Copy> Pipeline<E> {
 
     /// The parameter changes of `w`, at most `cap`, into `out`, sorted by
     /// frame, then arrival. The rest stay, deferred.
+    ///
+    /// The values queued on the audio thread for the instance are added after
+    /// control's at each frame. They do not count against `cap`: `out` has
+    /// room for them beyond it.
     pub(crate) fn take_params(
         &mut self,
         w: &Window,
@@ -1243,6 +1620,7 @@ impl<E: Copy> Pipeline<E> {
             }
             Act::Take
         });
+        self.queue.take(w, out);
     }
 
     /// Hands `apply` each parameter change that
@@ -1284,6 +1662,7 @@ impl<E: Copy> Pipeline<E> {
             }
             Act::Skip
         });
+        self.queue.peek(w, apply);
     }
 
     /// Resumes the instance of `w` at engine frame `w.start` after a
@@ -1343,6 +1722,27 @@ impl<E: Copy> Pipeline<E> {
             None => Act::Skip,
         });
         (applied, dropped)
+    }
+
+    /// Applies every parameter change of `w`'s instance due before `w.end` to
+    /// `rec`, in (frame, arrival) order, as a resume would, and counts it in
+    /// `params_applied_suspended`. Events stay.
+    ///
+    /// For an asleep instance, before a newer value goes into its records.
+    pub(crate) fn apply_asleep(
+        &mut self,
+        w: &Window,
+        rec: &mut ParamRecords<'_>,
+        d: &mut DeliveryStats,
+    ) {
+        self.walk(w, |e, frame| {
+            let Some(Body::Param { index, change }) = e.body else {
+                return Act::Skip;
+            };
+            rec.record(index, change, frame);
+            d.params_applied_suspended += 1;
+            Act::Take
+        });
     }
 
     /// Hands `emit` the events of `w` for event input `port`, at most
@@ -1472,6 +1872,7 @@ pub(crate) fn message_channel<E>(cfg: &Config) -> (Sender<E>, Pipeline<E>) {
             seeks_owed: 0,
             used: NIL,
             live: 0,
+            queue: RunQueue::new(cfg.audio_param_capacity as usize, slots),
             #[cfg(all(test, not(loom)))]
             visits: 0,
         },

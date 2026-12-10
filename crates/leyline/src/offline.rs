@@ -6,7 +6,8 @@ use core::fmt;
 use crate::audio::{Audio, Io, Processed};
 use crate::config::Config;
 use crate::control::Control;
-use crate::error::ConfigError;
+use crate::error::{ConfigError, QueueFull};
+use crate::ids::{NodeId, ParamIndex, PlanId};
 use crate::node::Node;
 
 /// Both halves of an engine on one thread, for rendering without a device.
@@ -21,6 +22,8 @@ use crate::node::Node;
 /// - the same descriptions are published with
 ///   [`When::AtFrame`](crate::When::AtFrame);
 /// - the same parameter changes are sent before the same calls;
+/// - the same values are queued with [`queue_param`](Self::queue_param) and
+///   [`queue_param_in_run`](Self::queue_param_in_run) before the same calls;
 /// - the sequence of call lengths is the same, unless your nodes do not
 ///   depend on it;
 /// - with groups and [`Config::gate_period`] `None`, the sequence of call
@@ -72,6 +75,40 @@ impl<N: Node> Offline<N> {
         let done = self.audio.process(io);
         self.control.collect();
         done
+    }
+
+    /// Queues a parameter value for the next [`render`](Self::render), from
+    /// its first frame, exactly as [`Audio::queue_param`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Audio::queue_param`].
+    pub fn queue_param(
+        &mut self,
+        plan: PlanId,
+        id: NodeId,
+        index: ParamIndex,
+        value: f64,
+    ) -> Result<(), QueueFull> {
+        self.audio.queue_param(plan, id, index, value)
+    }
+
+    /// Queues a parameter value at `offset` frames into the next
+    /// [`render`](Self::render), exactly as [`Audio::queue_param_in_run`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Audio::queue_param_in_run`].
+    pub fn queue_param_in_run(
+        &mut self,
+        plan: PlanId,
+        id: NodeId,
+        index: ParamIndex,
+        value: f64,
+        offset: u32,
+    ) -> Result<(), QueueFull> {
+        self.audio
+            .queue_param_in_run(plan, id, index, value, offset)
     }
 
     /// The engine frame at the end of the last call.

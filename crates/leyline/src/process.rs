@@ -362,6 +362,15 @@ impl<'a, E: Copy + 'static> Process<'a, E> {
     ///   neither late nor deferred. It is still delivered in
     ///   [`param_events`](Self::param_events) at frame 0.
     ///
+    /// **In both modes** it also shows:
+    /// - a value queued on the audio thread
+    ///   ([`Audio::queue_param`](crate::Audio::queue_param)) that applies at
+    ///   the run's first frame. It is also delivered in `param_events` at
+    ///   frame 0, after control's changes there;
+    /// - a value the plan carries
+    ///   ([`Description::set_param`](crate::Description::set_param)), from
+    ///   the adoption frame on. It is not delivered in `param_events`.
+    ///
     /// **It depends on how runs are cut**, in both modes: it is a function of
     /// the run's start frame, and which frames start runs depends on the
     /// cuts. `param()` at the run start plus `param_events()` within the run
@@ -401,6 +410,9 @@ impl<'a, E: Copy + 'static> Process<'a, E> {
 
     /// The parameter changes inside this run, sorted by frame, then by send
     /// order. It is the same under both parameter visibility modes.
+    ///
+    /// At each frame, values queued on the audio thread follow control's
+    /// changes.
     ///
     /// Smoothing is up to the node. After the run, each parameter records its
     /// last change.

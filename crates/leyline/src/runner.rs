@@ -50,6 +50,29 @@
 //! The event half lives in `events.rs`, the groups in `groups.rs`, and the
 //! segmented mixing and prefill writes in `mix.rs`.
 //!
+//! # Parameter values at a frame (version 0.5)
+//!
+//! - **Carried values.** At the end of an adoption, each value the plan
+//!   carries goes into its instance's records, at the adoption frame. The
+//!   groups that the plan wakes have resumed by then, so older changes never
+//!   land on top.
+//! - **Values queued on the audio thread** come with the call. Those of the
+//!   plan running at the call's first frame are loaded there; those of the
+//!   plan the call adopts, at its adoption. A call adopts one plan at most.
+//!   For each run:
+//!   1. before the groups are decided, the values at the run's first frame go
+//!      into the records, so gates and nodes see them through `param()`;
+//!   2. once the groups are decided, the values of instances that stay asleep
+//!      go into their records, after control's changes due by then;
+//!   3. every other value is delivered among its op's parameter events, after
+//!      control's at the same frame, and recorded after the run like them.
+//!
+//!   What a call did not apply is discarded, and counted before the engine
+//!   frame is published.
+//!
+//! Only live nodes can be named, so neither kind of value ever reaches a
+//! ghost.
+//!
 //! # Safety
 //!
 //! Every access to the shared tables is made with the *runner role*. Each
@@ -66,16 +89,19 @@ use core::cell::Cell;
 use core::mem::MaybeUninit;
 
 use self::mix::PrefillEntry;
-use crate::audio::{Io, Processed};
+use crate::audio::{Io, Processed, QueuedParam};
 use crate::config::{Config, ParamVisibility, SilentTurn, TapCrossing};
 use crate::control::DeliveryStats;
 use crate::event::{EventIn, EventInputs, EventOutputs, InSpan, OutCursor, PushTally, ResetCause};
 use crate::fade::{Fade, FadeTable};
+use crate::ids::ParamIndex;
 use crate::node::Node;
-use crate::params::{Chunk, Lookup, Pipeline, Window, apply_events, apply_run_start};
+use crate::params::{
+    Call, Chunk, Lookup, ParamRecords, Pipeline, Window, apply_events, apply_run_start,
+};
 use crate::plan::{
-    Edge, EventEdge, EventFeed, EventInPort, EventOutPort, InKind, InPort, NONE, Op, OpIndex,
-    OutPort, Plan, PrefillSource, RingKind, Watch, When,
+    Edge, EventEdge, EventFeed, EventInPort, EventOutPort, Handed, InKind, InPort, NONE, Op,
+    OpIndex, OutPort, Plan, PrefillSource, RingKind, Watch, When,
 };
 use crate::process::{Arena, ParamEvent, Process, ProcessParts};
 use crate::shared::{
@@ -408,7 +434,9 @@ impl Scratch {
             edit_live: false,
             susp_reset: vec![false; ops * ports].into_boxed_slice(),
             mark: vec![false; config.event_slot_capacity()].into_boxed_slice(),
-            params: Vec::with_capacity(params),
+            // Values queued on the audio thread have room of their own, so
+            // they never defer control's changes, nor are deferred.
+            params: Vec::with_capacity(params + config.audio_param_capacity as usize),
             params_cap: params,
             wait_room: wait,
             gsusp: vec![false; config.max_groups as usize].into_boxed_slice(),
@@ -702,6 +730,94 @@ unsafe fn adopt_inherits<N: Node>(
         if !MUTANT_INHERIT_DONE_EARLY {
             reporter.send(Report::GhostDone { slot: old_slot }, stats);
         }
+    }
+}
+
+// ===== parameter values at a frame =====
+
+/// Records `value` for parameter `index` of `w`'s instance, from engine frame
+/// `w.start` on.
+///
+/// If the instance is asleep, control's changes due before `w.end` are applied
+/// to its records first. Otherwise its resume would replay them over `value`.
+///
+/// # Safety
+///
+/// R1 for `w.slot`, which holds a live instance: its released flag is clear.
+unsafe fn record_value<N: Node>(
+    cx: &Ctx<'_, N>,
+    pipeline: &mut Pipeline<N::Event>,
+    delivery: &mut DeliveryStats,
+    w: &Window,
+    index: ParamIndex,
+    value: f64,
+) {
+    // SAFETY: R1 for the slot (caller).
+    let asleep = unsafe { cx.t.asleep(w.slot) };
+    let body = |d: &mut SlotData<N::State>| {
+        let SlotParts {
+            params,
+            ramps,
+            since,
+            ..
+        } = d.parts();
+        let mut rec = ParamRecords {
+            params,
+            ramps,
+            since,
+        };
+        if asleep {
+            pipeline.apply_asleep(w, &mut rec, delivery);
+        }
+        rec.step(index, value, w.start);
+    };
+    // SAFETY: R1 with the released flag clear (caller). `body` does not touch
+    // the tables.
+    unsafe { cx.t.with_state(w.slot, body) };
+}
+
+/// Records the queued values at engine frame `frame`, the first of a run, so
+/// that gates and nodes see them through `param()` in it. They stay queued.
+///
+/// # Safety
+///
+/// The caller holds the runner role and the plan the queue was loaded for.
+unsafe fn record_queued_start<N: Node>(
+    cx: &Ctx<'_, N>,
+    pipeline: &mut Pipeline<N::Event>,
+    delivery: &mut DeliveryStats,
+    frame: u64,
+) {
+    let mut k = 0;
+    while let Some(q) = pipeline.queue.due(k, frame + 1) {
+        // SAFETY: R1: the queue names live instances of the running plan.
+        unsafe { record_value(cx, pipeline, delivery, &q.before(), q.index, q.value) };
+        k += 1;
+    }
+}
+
+/// Passes the queued values due before engine frame `end`, the end of a run
+/// whose groups are decided. Those of asleep instances are applied to their
+/// records; the others are delivered by their ops.
+///
+/// # Safety
+///
+/// As [`record_queued_start`].
+unsafe fn settle_queued<N: Node>(
+    cx: &Ctx<'_, N>,
+    pipeline: &mut Pipeline<N::Event>,
+    delivery: &mut DeliveryStats,
+    end: u64,
+) {
+    while let Some(q) = pipeline.queue.due(0, end) {
+        // SAFETY: R1: the queue names live instances of the running plan.
+        let asleep = unsafe { cx.t.asleep(q.slot) };
+        if asleep {
+            // SAFETY: as above.
+            unsafe { record_value(cx, pipeline, delivery, &q.through(), q.index, q.value) };
+            pipeline.queue.pop(q.slot);
+        }
+        pipeline.queue.advance();
     }
 }
 
@@ -1128,8 +1244,8 @@ unsafe fn growth_complete<N: Node>(t: &Tables<N::State>, plan: &Plan<N>) -> bool
 ///
 /// It lives in an [`Engine`] and is reached only with the runner role.
 pub(crate) struct Runner<N: Node> {
-    current: Option<Box<Plan<N>>>,
-    scheduled: Option<Box<Plan<N>>>,
+    current: Option<Box<Handed<N>>>,
+    scheduled: Option<Box<Handed<N>>>,
     reporter: Reporter<N>,
     pipeline: Pipeline<N::Event>,
     sc: Scratch,
@@ -1197,12 +1313,21 @@ impl<N: Node> Runner<N> {
     ///
     /// It never allocates, frees, locks, waits or makes a system call.
     ///
+    /// `queued` holds the values queued on the audio thread for this call,
+    /// none superseded, at most `Config::audio_param_capacity`. Each is
+    /// applied, or discarded and counted.
+    ///
     /// # Safety
     ///
     /// - The caller holds the runner role for `core`: the callback inside the
     ///   ownership word, or control after a successful `try_take`.
     /// - This runner is the only one ever created for `core`.
-    pub(crate) unsafe fn process(&mut self, core: &Core<N>, io: &mut Io<'_, '_>) -> Processed {
+    pub(crate) unsafe fn process(
+        &mut self,
+        core: &Core<N>,
+        io: &mut Io<'_, '_>,
+        queued: &[QueuedParam],
+    ) -> Processed {
         let frames = io.frames;
         silence(io);
         self.pipeline.collect();
@@ -1211,14 +1336,26 @@ impl<N: Node> Runner<N> {
             // holds `plan`.
             unsafe { self.take(core, plan) };
         }
+        let call = Call {
+            queued,
+            start: self.frame,
+            end: self.frame + frames as u64,
+        };
         let block = core.config.max_block as usize;
         let mut any = self.current.is_some();
         let mut done = 0;
         while done < frames {
             let len = block.min(frames - done);
             // SAFETY: forwarded from the caller.
-            any |= unsafe { self.chunk(core, io, done, len) };
+            any |= unsafe { self.chunk(core, io, done, len, &call) };
             done += len;
+        }
+        if !queued.is_empty() {
+            let applied = self.pipeline.queue.finish();
+            let lost = queued.len().saturating_sub(applied);
+            // Before the frame's Release, so a status that shows this call's
+            // frame shows its discards.
+            core.stats.add_params_discarded(lost as u64);
         }
         core.stats.set_frame(self.frame);
         if any {
@@ -1228,13 +1365,26 @@ impl<N: Node> Runner<N> {
         }
     }
 
+    /// Loads the values of `call` for the running plan, which runs from
+    /// engine frame `from`, in place of those of the plan before it.
+    fn load_queue(&mut self, call: &Call<'_>, from: u64) {
+        if call.queued.is_empty() {
+            return;
+        }
+        if let Some(h) = self.current.as_deref() {
+            self.pipeline
+                .queue
+                .load(h.plan.id, &h.nodes, call, from);
+        }
+    }
+
     /// Takes `plan` from the mailbox as the scheduled plan, retiring a plan
     /// that was already waiting.
     ///
     /// # Safety
     ///
     /// As [`process`](Self::process).
-    unsafe fn take(&mut self, core: &Core<N>, mut plan: Box<Plan<N>>) {
+    unsafe fn take(&mut self, core: &Core<N>, mut plan: Box<Handed<N>>) {
         if let Some(old) = self.scheduled.take() {
             if MUTANT_GROWTH_STEPS_RETIRED_PLAN {
                 for g in old.grows.iter() {
@@ -1342,8 +1492,8 @@ impl<N: Node> Runner<N> {
         prefill[..*prefill_len].sort_unstable_by_key(|p| p.key);
     }
 
-    /// Renders one chunk of `len` frames at offset `off` of the call. Returns
-    /// whether a plan rendered any of it.
+    /// Renders one chunk of `len` frames at offset `off` of the call `call`.
+    /// Returns whether a plan rendered any of it.
     ///
     /// # Safety
     ///
@@ -1354,6 +1504,7 @@ impl<N: Node> Runner<N> {
         io: &mut Io<'_, '_>,
         off: usize,
         len: usize,
+        call: &Call<'_>,
     ) -> bool {
         let cx = Ctx::new(core);
         let start = self.frame;
@@ -1385,7 +1536,9 @@ impl<N: Node> Runner<N> {
         }
         if let Some((0, late)) = split {
             // SAFETY: forwarded from the caller (runner role).
-            unsafe { self.adopt(&cx, start, late, start) };
+            unsafe { self.adopt(&cx, start, late, start, call) };
+        } else if off == 0 {
+            self.load_queue(call, start);
         }
         if !at_adoption {
             // SAFETY: forwarded from the caller.
@@ -1397,9 +1550,10 @@ impl<N: Node> Runner<N> {
             && mid.is_some()
             && let Some(next) = self.scheduled.as_deref()
         {
+            let cur = self.current.as_deref().map(|h| &h.plan);
             // SAFETY: R1: the runner holds both plans. This mutant breaks the
             // rule that the hook runs after the older instance's last frame.
-            unsafe { adopt_inherits(&cx, self.current.as_deref(), next, &mut self.reporter) };
+            unsafe { adopt_inherits(&cx, cur, &next.plan, &mut self.reporter) };
         }
         {
             let t = cx.t;
@@ -1409,8 +1563,8 @@ impl<N: Node> Runner<N> {
                 unsafe { t.asleep(slot) }
             };
             let c = Chunk {
-                cur: self.current.as_deref().map(|p| p as &dyn Lookup),
-                next: self.scheduled.as_deref().map(|p| p as &dyn Lookup),
+                cur: self.current.as_deref().map(|h| &h.plan as &dyn Lookup),
+                next: self.scheduled.as_deref().map(|h| &h.plan as &dyn Lookup),
                 split: mid.map(|k| k as u32),
                 start,
             };
@@ -1424,7 +1578,7 @@ impl<N: Node> Runner<N> {
             if mid == Some(pos) {
                 let at = start + pos as u64;
                 // SAFETY: forwarded from the caller.
-                unsafe { self.adopt(&cx, at, 0, start) };
+                unsafe { self.adopt(&cx, at, 0, start, call) };
                 if !at_adoption {
                     // SAFETY: forwarded. Growths that just started take their
                     // first step before the new plan writes anything.
@@ -1507,9 +1661,15 @@ impl<N: Node> Runner<N> {
             adopted_at,
             ..
         } = self;
-        let Some(plan) = current.as_deref_mut() else {
+        let Some(plan) = current.as_deref_mut().map(|h| &mut h.plan) else {
             return;
         };
+        let queued = !pipeline.queue.is_empty();
+        if queued {
+            // SAFETY: the caller holds the runner role, and the queue was
+            // loaded for the running plan, which the runner holds.
+            unsafe { record_queued_start(cx, pipeline, delivery, run.frame) };
+        }
         let mut rec = Records {
             pipeline,
             sc,
@@ -1519,6 +1679,11 @@ impl<N: Node> Runner<N> {
         // SAFETY: the caller holds the runner role, and the runner holds
         // `plan` as its running plan, which gives R1 for its slots.
         unsafe { groups::begin_run(cx, &*plan, run, decide, *adopted_at, &mut rec, reporter) };
+        if queued {
+            let end = run.frame + run.n as u64;
+            // SAFETY: as for `record_queued_start` above.
+            unsafe { settle_queued(cx, rec.pipeline, rec.delivery, end) };
+        }
         let prefill = &prefill[..*prefill_len];
         // SAFETY: as above; the runner also holds the scheduled plan whose
         // lines `prefill` names.
@@ -1534,12 +1699,21 @@ impl<N: Node> Runner<N> {
     /// the edit resets, applies its event ring requests and taps, settles the
     /// timed sends, carries the groups across, applies its edge requests,
     /// starts its inheriting replacements from their older instances (see
-    /// `adopt_inherits`), reports the adoption and retires the previous plan.
+    /// `adopt_inherits`), applies the values it carries, loads the values
+    /// `call` brings for it, reports the adoption and retires the previous
+    /// plan.
     ///
     /// # Safety
     ///
     /// As [`process`](Self::process).
-    unsafe fn adopt(&mut self, cx: &Ctx<'_, N>, frame: u64, late: u64, start: u64) {
+    unsafe fn adopt(
+        &mut self,
+        cx: &Ctx<'_, N>,
+        frame: u64,
+        late: u64,
+        start: u64,
+        call: &Call<'_>,
+    ) {
         let Some(mut plan) = self.scheduled.take() else {
             return;
         };
@@ -1580,8 +1754,8 @@ impl<N: Node> Runner<N> {
         unsafe {
             events::edit_events(
                 cx,
-                self.current.as_deref(),
-                &plan,
+                self.current.as_deref().map(|h| &h.plan),
+                &plan.plan,
                 &mut self.sc,
                 &mut self.delivery,
             );
@@ -1636,7 +1810,7 @@ impl<N: Node> Runner<N> {
             }
         }
         self.pipeline
-            .adopt(&*plan, frame, start, &mut self.delivery);
+            .adopt(&plan.plan, frame, start, &mut self.delivery);
         {
             let mut rec = Records {
                 pipeline: &mut self.pipeline,
@@ -1650,8 +1824,8 @@ impl<N: Node> Runner<N> {
             unsafe {
                 groups::adopt_groups(
                     cx,
-                    self.current.as_deref(),
-                    &plan,
+                    self.current.as_deref().map(|h| &h.plan),
+                    &plan.plan,
                     frame,
                     &mut rec,
                     &mut self.reporter,
@@ -1669,13 +1843,29 @@ impl<N: Node> Runner<N> {
         }
         stats.add_retaps_deferred(deferred);
         if !(MUTANT_INHERIT_HOOK_EARLY && frame != start) {
+            let cur = self.current.as_deref().map(|h| &h.plan);
             // SAFETY: R1: the runner holds both plans. The plan it runs has
             // rendered every frame before `frame` and is retired below, and
             // `plan` runs no source of its inheritances.
-            unsafe { adopt_inherits(cx, self.current.as_deref(), &plan, &mut self.reporter) };
+            unsafe { adopt_inherits(cx, cur, &plan.plan, &mut self.reporter) };
+        }
+        for c in plan.carried.iter() {
+            let w = Window {
+                slot: c.slot,
+                inc: c.inc,
+                lead: c.lead,
+                start: frame,
+                end: frame,
+            };
+            let (p, d) = (&mut self.pipeline, &mut self.delivery);
+            // SAFETY: R1: the runner holds `plan`, which runs the instance as
+            // a live op, so its released flag is clear.
+            unsafe { record_value(cx, p, d, &w, c.index, c.value) };
         }
         let id = plan.id;
         let old = self.current.replace(plan);
+        // What the previous plan's values had not reached by now is dropped.
+        self.load_queue(call, frame);
         self.adopt_frame = frame;
         self.adopted_at = if MUTANT_ADOPTED_AT_SCHEDULED_FRAME {
             frame - late
@@ -1822,11 +2012,12 @@ impl<N: Node> Engine<N> {
         }
     }
 
-    /// The device callback.
+    /// The device callback, with the values queued on the audio thread for
+    /// it.
     ///
     /// It renders if control does not own the runner. Otherwise it writes
-    /// silence and counts the call.
-    pub(crate) fn callback(&self, mut io: Io<'_, '_>) -> Processed {
+    /// silence, and counts the call and the values it discards.
+    pub(crate) fn callback(&self, mut io: Io<'_, '_>, queued: &[QueuedParam]) -> Processed {
         let core = &self.core;
         let runner = &self.runner;
         let result = core.owner.run_callback(|| {
@@ -1839,13 +2030,14 @@ impl<N: Node> Engine<N> {
                 let runner = unsafe { &mut *p };
                 // SAFETY: the callback holds the runner role, and an engine
                 // holds the only runner for its core.
-                unsafe { runner.process(core, &mut io) }
+                unsafe { runner.process(core, &mut io, queued) }
             })
         });
         match result {
             Some(done) => done,
             None => {
                 silence(&mut io);
+                core.stats.add_params_discarded(queued.len() as u64);
                 core.stats.add_silent();
                 Processed::SilentControlOwns
             }
