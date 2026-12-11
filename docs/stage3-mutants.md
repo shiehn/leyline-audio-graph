@@ -283,3 +283,21 @@ the counters.
 **No mutant for the offset check.** A value past the end of its call is
 skipped when the queue is loaded. Without that check it would be loaded,
 never reached, and counted as discarded all the same.
+
+## 8. Version 0.6: the adoption callback
+
+The integration tests are in `crates/leyline/tests/adoption_hook.rs`. Every
+mutant is a `const` in `runner.rs`, in `check-cfg` and in
+`scripts/mutants.sh`.
+
+| Mutant | Rule | Test that must fail |
+|---|---|---|
+| `on_adopt_early` | For an in-block adoption, `on_adopt` runs at the chunk start, before the old plan's last frames | `adoption_hook::it_runs_between_the_old_plan_and_the_new`, `adoption_hook::a_host_transport_matches_a_reference_that_cuts_its_calls` |
+| `on_adopt_skipped_at_start` | `on_adopt` is not called for an adoption at the call's first frame | `adoption_hook::it_runs_once_per_adoption_and_never_otherwise`, `adoption_hook::a_host_transport_matches_a_reference_that_cuts_its_calls` |
+| `on_adopt_twice` | `on_adopt` is called twice for one adoption | `adoption_hook::it_runs_once_per_adoption_and_never_otherwise` |
+
+**What catches them.** `on_adopt_early` still reports the right plan and
+frame, so only the order of the calls, or a host value that a node reads,
+shows it. `on_adopt_twice` also fails the debug assertion that a call adopts
+at most one plan. `scripts/mutants.sh` builds in release, where the test must
+catch it alone.

@@ -29,6 +29,9 @@
 //! **Version 0.5 paths**: values queued from the audio thread, applied,
 //! discarded and refused, and adoptions of full carried tables.
 //!
+//! **Version 0.6 paths**: adoptions with a callback that switches host state,
+//! at block starts, inside blocks and after a growth wait.
+//!
 //! **Locks** cannot be counted portably. The crate denies the lock types and
 //! waiting functions through `clippy.toml`. On Linux CI, the ignored test at
 //! the end runs under `strace` to show that the audio thread makes no system
@@ -39,13 +42,13 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use common::{EvNode, Log, TestNode, align_switch, config, ev_config, id, quiet};
 use leyline::{
-    Align, Audio, BusyRetap, Change, CompileError, Config, Control, Description,
+    Adoption, Align, Audio, BusyRetap, Change, CompileError, Config, Control, Description,
     EventConnectOptions, FreshLine, GroupId, Io, Node, ParamVisibility, Processed, Retract,
-    SilentTurn, TapCrossing, Time, When,
+    SilentTurn, Status, TapCrossing, Time, When,
 };
 
 // ===== the counting allocator =====
@@ -160,6 +163,25 @@ impl Buffers {
     /// One audio call of `frames` frames, with only the call itself inside
     /// the audio scope.
     fn call<N: Node>(&mut self, audio: &mut Audio<N>, frames: usize) -> Processed {
+        self.guarded(frames, |io| audio.process(io))
+    }
+
+    /// As [`call`](Self::call), through `process_with` with `on_adopt`.
+    fn call_with<N: Node>(
+        &mut self,
+        audio: &mut Audio<N>,
+        frames: usize,
+        on_adopt: &mut impl FnMut(Adoption),
+    ) -> Processed {
+        self.guarded(frames, |io| audio.process_with(io, on_adopt))
+    }
+
+    /// Runs `render` on `frames` frames of the buffers, in the audio scope.
+    fn guarded(
+        &mut self,
+        frames: usize,
+        render: impl FnOnce(Io<'_, '_>) -> Processed,
+    ) -> Processed {
         let Buffers {
             in0,
             in1,
@@ -170,7 +192,7 @@ impl Buffers {
         let mut outputs: [&mut [f32]; 2] = [&mut out0[..frames], &mut out1[..frames]];
         let done = {
             let _audio = AudioScope::enter();
-            audio.process(Io::new(frames, &inputs, &mut outputs))
+            render(Io::new(frames, &inputs, &mut outputs))
         };
         assert!(
             self.out0[..frames]
@@ -517,8 +539,9 @@ fn audio_thread_makes_no_system_calls() {
     let done = Arc::new(AtomicBool::new(false));
     // Set once values queued for the first plan have applied in many calls.
     let edit = Arc::new(AtomicBool::new(false));
+    let host = Arc::new(Host::new());
     let player = {
-        let (done, edit) = (done.clone(), edit.clone());
+        let (done, edit, host) = (done.clone(), edit.clone(), host.clone());
         std::thread::spawn(move || {
             let mut buffers = Buffers::new();
             // Warm up outside the markers: first-touch page faults are not
@@ -533,7 +556,7 @@ fn audio_thread_makes_no_system_calls() {
                     let node = id(u128::from(1 + n % 2));
                     let _ = audio.queue_param_in_run(first, node, 0, 0.5, n);
                 }
-                buffers.call(&mut audio, [64, 100, 17][i % 3]);
+                buffers.call_with(&mut audio, [64, 100, 17][i % 3], &mut |a| host.switch(a));
                 if i == 1_000 {
                     edit.store(true, Ordering::Release);
                 }
@@ -556,6 +579,7 @@ fn audio_thread_makes_no_system_calls() {
     }
     let audio = player.join().expect("the audio thread panicked");
     control.collect();
+    assert!(host.adopted() > 0, "the callback ran in the traced loop");
     assert_no_audio_heap_traffic();
     control.shutdown().expect("the audio thread has stopped");
     drop(audio);
@@ -1072,4 +1096,84 @@ fn audio_parameters_never_allocate_or_free() {
     assert_eq!(s.return_overflow, 0);
     assert_no_audio_heap_traffic();
     control.shutdown().expect("no callback is running");
+}
+
+// ===== the adoption callback (version 0.6) =====
+
+/// Host state the callback switches at an adoption, as a transport, a routing
+/// table and a set of meters would.
+struct Host {
+    adoptions: AtomicUsize,
+    plan: AtomicU64,
+    call_start: AtomicU64,
+    meters: [AtomicU64; 32],
+}
+
+impl Host {
+    fn new() -> Self {
+        Host {
+            adoptions: AtomicUsize::new(0),
+            plan: AtomicU64::new(0),
+            call_start: AtomicU64::new(0),
+            meters: core::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    /// What the callback does.
+    fn switch(&self, a: Adoption) {
+        self.plan.store(a.plan.get(), Ordering::Release);
+        self.call_start
+            .store(a.frame - u64::from(a.offset), Ordering::Release);
+        for (meter, n) in self.meters.iter().zip(0..) {
+            meter.store(a.frame + n, Ordering::Release);
+        }
+        self.adoptions.fetch_add(1, Ordering::Release);
+    }
+
+    fn adopted(&self) -> usize {
+        self.adoptions.load(Ordering::Acquire)
+    }
+}
+
+/// Adopts `plans` in turn, at block starts and inside blocks, with a callback
+/// that runs inside the audio scope.
+fn callback_session(cfg: Config, plans: Vec<Description<TestNode>>) -> Status {
+    let (mut control, mut audio) = leyline::new::<TestNode>(cfg).expect("a valid config");
+    let mut buffers = Buffers::new();
+    let host = Host::new();
+    for (i, desc) in plans.into_iter().enumerate() {
+        let when = if i % 2 == 0 {
+            When::Asap
+        } else {
+            When::AtFrame(control.status().frame + 37)
+        };
+        let plan = control.publish(desc, when).expect("compiles").id;
+        for _ in 0..2 {
+            for n in NEW_SIZES {
+                buffers.call_with(&mut audio, n, &mut |a| host.switch(a));
+            }
+        }
+        control.collect();
+        assert_eq!(host.adopted(), i + 1, "one call for each adoption");
+        assert_eq!(host.plan.load(Ordering::Acquire), plan.get());
+    }
+    let s = control.status();
+    assert_eq!(s.return_overflow, 0);
+    control.shutdown().expect("no callback is running");
+    s
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "slow under Miri")]
+fn the_adoption_callback_never_allocates_or_frees() {
+    let mut cfg = config(64);
+    cfg.fade_frames = 32;
+    cfg.max_delay_frames = 1_024;
+    callback_session(cfg.clone(), [1, 2, 3, 4, 1].map(stage).into());
+    callback_session(cfg.clone(), [10, 40, 160].map(inheriting).into());
+    cfg.tap_crossing = TapCrossing::AtAdoption;
+    let plans = [10, 10, 300].map(|d| tri(d, true)).into();
+    let s = callback_session(cfg, plans);
+    assert!(s.adoptions_waited_for_growth >= 1, "an adoption waited");
+    assert_no_audio_heap_traffic();
 }

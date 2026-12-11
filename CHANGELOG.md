@@ -34,6 +34,19 @@ not use it: an application that compiled against 0.5.0 compiles unchanged and re
   itself runs on the audio thread and must keep to the same rule.
 - `leyline` gains no dependency.
 
+### Tests
+
+- `tests/adoption_hook.rs`: a host transport against a reference that cuts its own calls, exactly one callback per
+  adoption, its order against both plans, `process` against an empty callback, offline against live, and a panic in the
+  callback. Each new mutant turns at least one of them red.
+- The allocation and system call guards also run with a callback that switches host state.
+
+### Benchmark
+
+- `adoption_callback` in `tests/bench.rs`: steady and adopting calls at 1,000 nodes, through `process`, and through
+  `process_with` with an empty closure and with one that counts. The budget is no measurable difference with the empty
+  closure, and under 0.1 µs for the call.
+
 ### Migrating from 0.5
 
 Nothing is required.

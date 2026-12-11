@@ -556,3 +556,99 @@ fn audio_param_queue() {
         }
     }
 }
+
+// ===== the adoption callback (version 0.6) =====
+
+/// How a measured call is made.
+#[derive(Copy, Clone)]
+enum Way {
+    Process,
+    /// `process_with` with an empty closure.
+    Empty,
+    /// `process_with` with a closure that counts adoptions.
+    Counting,
+}
+
+const WAYS: [(&str, Way); 3] = [
+    ("process", Way::Process),
+    ("with, empty", Way::Empty),
+    ("with, counting", Way::Counting),
+];
+
+/// The times of steady and of adopting calls, in µs, for each of [`WAYS`].
+///
+/// Every round measures each way once, in turn, on the same engine, so drift
+/// reaches all of them alike. A steady time is the mean of 16 calls, which is
+/// finer than the clock. Every adopted plan keeps every state.
+fn callback_times(rounds: usize) -> [[Vec<f64>; 2]; 3] {
+    let cfg = Config::new(48_000, BLOCK as u32);
+    let (mut control, mut audio) = leyline::new::<Rep>(cfg).expect("a valid config");
+    let mut left = vec![0.0_f32; BLOCK];
+    let mut right = vec![0.0_f32; BLOCK];
+    let mut adopted = 0;
+    let mut run = |audio: &mut Audio<Rep>, way: Way, calls: u32| {
+        let t = Instant::now();
+        for _ in 0..calls {
+            let inputs: [&[f32]; 0] = [];
+            let mut outputs: [&mut [f32]; 2] = [left.as_mut_slice(), right.as_mut_slice()];
+            let io = Io::new(BLOCK, &inputs, &mut outputs);
+            match way {
+                Way::Process => audio.process(io),
+                Way::Empty => audio.process_with(io, &mut |_| {}),
+                Way::Counting => audio.process_with(io, &mut |a| adopted += a.offset + 1),
+            };
+        }
+        t.elapsed().as_secs_f64() * 1e6 / f64::from(calls)
+    };
+    control
+        .publish(rep_chain(0, 0), When::Asap)
+        .expect("compiles");
+    run(&mut audio, Way::Process, 1_000);
+    control.collect();
+    let mut times: [[Vec<f64>; 2]; 3] = Default::default();
+    for round in 0..rounds {
+        for turn in 0..WAYS.len() {
+            let w = (round + turn) % WAYS.len();
+            let way = WAYS[w].1;
+            control
+                .publish(rep_chain(0, 0), When::Asap)
+                .expect("compiles");
+            times[w][1].push(run(&mut audio, way, 1));
+            run(&mut audio, way, 4);
+            times[w][0].push(run(&mut audio, way, 16));
+            control.collect();
+        }
+    }
+    assert_eq!(adopted as usize, rounds, "one callback for each adoption");
+    control.shutdown().expect("no callback is running");
+    times
+}
+
+/// The cost of the adoption callback at 1,000 nodes.
+///
+/// **Budget:** no measurable difference between `process` and `process_with`
+/// with an empty closure, and under 0.1 µs for the call of a closure.
+#[test]
+#[ignore = "benchmark: cargo test --release --test bench -- --ignored --nocapture"]
+fn adoption_callback() {
+    let rounds = std::env::var("LEYLINE_BENCH_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2_000);
+    println!(
+        "budget: no measurable difference with an empty closure, < 0.1 µs for the call; \
+         {N} nodes, {rounds} rounds"
+    );
+    let times = callback_times(rounds).map(|way| way.map(|mut t| p50_p99(&mut t)));
+    for (kind, call) in ["steady", "adopting"].iter().enumerate() {
+        let base = times[0][kind].0;
+        for ((name, _), way) in WAYS.iter().zip(&times) {
+            let (p50, p99) = way[kind];
+            println!(
+                "{call:<8} | {name:<14} | p50 {p50:>8.3} µs, p99 {p99:>8.3} µs \
+                 | over process {:>7.3} µs",
+                p50 - base,
+            );
+        }
+    }
+}

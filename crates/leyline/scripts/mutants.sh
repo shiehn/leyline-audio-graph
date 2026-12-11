@@ -230,6 +230,11 @@ BEHAVIOUR=(
   "audio_param_plan_unchecked:audio_params::each_plan_takes_only_its_own_values"
   "audio_param_replayed_at_resume:audio_params::a_suspended_member_keeps_the_newest_value"
   "carried_param_unchecked:audio_params::a_carried_value_that_names_nothing_is_refused"
+
+  # ----- 0.6, the adoption callback -----
+  "on_adopt_early:adoption_hook::it_runs_between_the_old_plan_and_the_new,adoption_hook::a_host_transport_matches_a_reference_that_cuts_its_calls"
+  "on_adopt_skipped_at_start:adoption_hook::it_runs_once_per_adoption_and_never_otherwise,adoption_hook::a_host_transport_matches_a_reference_that_cuts_its_calls"
+  "on_adopt_twice:adoption_hook::it_runs_once_per_adoption_and_never_otherwise"
 )
 
 selected=("$@")
