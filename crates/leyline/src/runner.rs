@@ -47,6 +47,10 @@
 //!   instance to control with the ghost message: the runner never touches
 //!   its state again, and never drops it.
 //!
+//! Last of all, it calls the host's `on_adopt`: the older plan has rendered
+//! every frame before the adoption, and no gate or op of the new plan has
+//! run. A call adopts one plan at most, so it calls `on_adopt` at most once.
+//!
 //! The event half lives in `events.rs`, the groups in `groups.rs`, and the
 //! segmented mixing and prefill writes in `mix.rs`.
 //!
@@ -89,12 +93,12 @@ use core::cell::Cell;
 use core::mem::MaybeUninit;
 
 use self::mix::PrefillEntry;
-use crate::audio::{Io, Processed, QueuedParam};
+use crate::audio::{Adoption, Io, Processed, QueuedParam};
 use crate::config::{Config, ParamVisibility, SilentTurn, TapCrossing};
 use crate::control::DeliveryStats;
 use crate::event::{EventIn, EventInputs, EventOutputs, InSpan, OutCursor, PushTally, ResetCause};
 use crate::fade::{Fade, FadeTable};
-use crate::ids::ParamIndex;
+use crate::ids::{ParamIndex, PlanId};
 use crate::node::Node;
 use crate::params::{
     Call, Chunk, Lookup, ParamRecords, Pipeline, Window, apply_events, apply_run_start,
@@ -180,6 +184,13 @@ const MUTANT_INHERIT_STATE_DROPPED_ON_AUDIO: bool =
 /// Mutant: the older instance is reported released before the hook's last
 /// access to its state.
 const MUTANT_INHERIT_DONE_EARLY: bool = cfg!(leyline_mutant = "inherit_done_early");
+/// Mutant: for an adoption inside a block, `on_adopt` runs at the chunk
+/// start, before the older plan's last frames.
+const MUTANT_ON_ADOPT_EARLY: bool = cfg!(leyline_mutant = "on_adopt_early");
+/// Mutant: `on_adopt` is not called for an adoption at a call's first frame.
+const MUTANT_ON_ADOPT_SKIPPED_AT_START: bool = cfg!(leyline_mutant = "on_adopt_skipped_at_start");
+/// Mutant: `on_adopt` is called twice per adoption.
+const MUTANT_ON_ADOPT_TWICE: bool = cfg!(leyline_mutant = "on_adopt_twice");
 
 #[cfg(test)]
 thread_local! {
@@ -221,6 +232,16 @@ fn adoption_point(when: When, start: u64, len: usize) -> Option<(u32, u64)> {
         When::AtFrame(f) if f <= start => Some((0, start - f)),
         When::AtFrame(f) if f - start < len as u64 => Some(((f - start) as u32, 0)),
         When::AtFrame(_) => None,
+    }
+}
+
+/// What the host is told when `plan` takes over at engine frame `frame`,
+/// inside `call`.
+fn adoption(plan: PlanId, frame: u64, call: &Call<'_>) -> Adoption {
+    Adoption {
+        plan,
+        offset: u32::try_from(frame - call.start).unwrap_or(u32::MAX),
+        frame,
     }
 }
 
@@ -1332,6 +1353,9 @@ impl<N: Node> Runner<N> {
     /// none superseded, at most `Config::audio_param_capacity`. Each is
     /// applied, or discarded and counted.
     ///
+    /// `on_adopt` is called at the adoption, if the call adopts a plan: at most
+    /// once (see `adopt`).
+    ///
     /// # Safety
     ///
     /// - The caller holds the runner role for `core`: the callback inside the
@@ -1342,6 +1366,7 @@ impl<N: Node> Runner<N> {
         core: &Core<N>,
         io: &mut Io<'_, '_>,
         queued: &[QueuedParam],
+        on_adopt: &mut dyn FnMut(Adoption),
     ) -> Processed {
         let frames = io.frames;
         silence(io);
@@ -1356,13 +1381,21 @@ impl<N: Node> Runner<N> {
             start: self.frame,
             end: self.frame + frames as u64,
         };
+        // The mailbox is read once per call and one plan at most is scheduled,
+        // so a call adopts, and calls the host, at most once.
+        let mut calls = 0_u32;
+        let mut on_adopt = |adoption: Adoption| {
+            calls += 1;
+            debug_assert!(calls == 1, "a call adopts at most one plan");
+            on_adopt(adoption);
+        };
         let block = core.config.max_block as usize;
         let mut any = self.current.is_some();
         let mut done = 0;
         while done < frames {
             let len = block.min(frames - done);
             // SAFETY: forwarded from the caller.
-            any |= unsafe { self.chunk(core, io, done, len, &call) };
+            any |= unsafe { self.chunk(core, io, done, len, &call, &mut on_adopt) };
             done += len;
         }
         if !queued.is_empty() {
@@ -1521,6 +1554,7 @@ impl<N: Node> Runner<N> {
         off: usize,
         len: usize,
         call: &Call<'_>,
+        on_adopt: &mut dyn FnMut(Adoption),
     ) -> bool {
         let cx = Ctx::new(core);
         let start = self.frame;
@@ -1552,7 +1586,7 @@ impl<N: Node> Runner<N> {
         }
         if let Some((0, late)) = split {
             // SAFETY: forwarded from the caller (runner role).
-            unsafe { self.adopt(&cx, start, late, start, call) };
+            unsafe { self.adopt(&cx, start, late, start, call, on_adopt) };
         } else if off == 0 {
             self.load_queue(call, start);
         }
@@ -1570,6 +1604,12 @@ impl<N: Node> Runner<N> {
             // SAFETY: R1: the runner holds both plans. This mutant breaks the
             // rule that the hook runs after the older instance's last frame.
             unsafe { adopt_inherits(&cx, cur, &next.plan, &mut self.reporter) };
+        }
+        if MUTANT_ON_ADOPT_EARLY
+            && let Some(k) = mid
+            && let Some(next) = self.scheduled.as_deref()
+        {
+            on_adopt(adoption(next.id, start + k as u64, call));
         }
         {
             let t = cx.t;
@@ -1594,7 +1634,7 @@ impl<N: Node> Runner<N> {
             if mid == Some(pos) {
                 let at = start + pos as u64;
                 // SAFETY: forwarded from the caller.
-                unsafe { self.adopt(&cx, at, 0, start, call) };
+                unsafe { self.adopt(&cx, at, 0, start, call, on_adopt) };
                 if !at_adoption {
                     // SAFETY: forwarded. Growths that just started take their
                     // first step before the new plan writes anything.
@@ -1717,7 +1757,7 @@ impl<N: Node> Runner<N> {
     /// starts its inheriting replacements from their older instances (see
     /// `adopt_inherits`), applies the values it carries, loads the values
     /// `call` brings for it, reports the adoption and retires the previous
-    /// plan.
+    /// plan. Last, it calls `on_adopt`, before any gate or op of the plan runs.
     ///
     /// # Safety
     ///
@@ -1729,6 +1769,7 @@ impl<N: Node> Runner<N> {
         late: u64,
         start: u64,
         call: &Call<'_>,
+        on_adopt: &mut dyn FnMut(Adoption),
     ) {
         let Some(mut plan) = self.scheduled.take() else {
             return;
@@ -1925,6 +1966,18 @@ impl<N: Node> Runner<N> {
                 self.reporter.send(Report::Retired(old), stats);
             }
         }
+        let calls = if (MUTANT_ON_ADOPT_EARLY && frame != start)
+            || (MUTANT_ON_ADOPT_SKIPPED_AT_START && frame == call.start)
+        {
+            0
+        } else if MUTANT_ON_ADOPT_TWICE {
+            2
+        } else {
+            1
+        };
+        for _ in 0..calls {
+            on_adopt(adoption(id, frame, call));
+        }
     }
 
     /// Takes one growth step on every line the current plan grows
@@ -2043,7 +2096,13 @@ impl<N: Node> Engine<N> {
     ///
     /// It renders if control does not own the runner. Otherwise it writes
     /// silence, and counts the call and the values it discards.
-    pub(crate) fn callback(&self, mut io: Io<'_, '_>, queued: &[QueuedParam]) -> Processed {
+    /// `on_adopt` is called only if it renders.
+    pub(crate) fn callback(
+        &self,
+        mut io: Io<'_, '_>,
+        queued: &[QueuedParam],
+        on_adopt: &mut dyn FnMut(Adoption),
+    ) -> Processed {
         let core = &self.core;
         let runner = &self.runner;
         let result = core.owner.run_callback(|| {
@@ -2056,7 +2115,7 @@ impl<N: Node> Engine<N> {
                 let runner = unsafe { &mut *p };
                 // SAFETY: the callback holds the runner role, and an engine
                 // holds the only runner for its core.
-                unsafe { runner.process(core, &mut io, queued) }
+                unsafe { runner.process(core, &mut io, queued, on_adopt) }
             })
         });
         match result {

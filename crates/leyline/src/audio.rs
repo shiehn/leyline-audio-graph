@@ -87,6 +87,22 @@ pub enum Processed {
     SilentNoPlan,
 }
 
+/// What [`Audio::process_with`] reports at an adoption.
+///
+/// [`Offline::render_with`](crate::Offline::render_with) reports the same.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Adoption {
+    /// The plan that took over.
+    pub plan: PlanId,
+    /// The frame it took over at, counted from the start of this call: 0 to
+    /// the call's length − 1.
+    pub offset: u32,
+    /// The same frame on the engine's timeline, as [`Audio::frame`] counts
+    /// and [`Process::adopted_at`](crate::Process::adopted_at) reports.
+    pub frame: u64,
+}
+
 /// One value queued from the audio thread for the next call.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(crate) struct QueuedParam {
@@ -170,11 +186,58 @@ impl<N: Node> Audio<N> {
     /// queued since the previous call (see [`queue_param`](Audio::queue_param))
     /// apply in this one or are discarded and counted. None is kept for a
     /// later call.
+    ///
+    /// It is [`process_with`](Audio::process_with) with a callback that does
+    /// nothing.
     pub fn process(&mut self, io: Io<'_, '_>) -> Processed {
+        self.process_with(io, &mut |_| {})
+    }
+
+    /// [`process`](Audio::process), calling `on_adopt` on this thread at the
+    /// frame a plan is adopted, if one is adopted in this call.
+    ///
+    /// Use it for host state that must switch exactly when a plan takes over
+    /// and that your nodes read while they run. The callback only says when:
+    /// the host owns the state and what it does with it.
+    ///
+    /// **When it runs.** At an adoption at frame `k` of the call, 0 included,
+    /// it runs exactly once:
+    /// - after the replaced plan has rendered every frame before `k`;
+    /// - after the adoption's own work: delay lines have started to grow,
+    ///   inheriting replacements hold what they took over
+    ///   ([`Node::adopt_from`](crate::Node::adopt_from)), groups the plan
+    ///   wakes have resumed ([`Node::resume`](crate::Node::resume)), and the
+    ///   plan's carried parameter values are in place;
+    /// - before any gate or node of the new plan runs at `k`.
+    ///
+    /// So what it writes where your nodes read, such as an atomic, is seen
+    /// from `k` on by every node that runs under the new plan, instances
+    /// fading out under it included, and by no run of the replaced plan.
+    ///
+    /// **At most once per call.** A call takes at most one plan from control
+    /// and holds a single waiting plan, so it adopts one at most. Debug
+    /// builds assert it. A call that adopts nothing never calls `on_adopt`:
+    /// neither does one that only takes a plan whose frame lies in a later
+    /// call, nor one that returns [`Processed::SilentControlOwns`].
+    ///
+    /// **Your realtime duty.** `on_adopt` runs on the audio thread, inside
+    /// the call. It must not allocate, free, lock, block or make a system
+    /// call. Nothing of the kind happens around it either.
+    ///
+    /// **If it panics,** the panic unwinds as one in a node's
+    /// [`process`](crate::Node::process) does: it is not caught here, and
+    /// propagates out of this call to your code. The plan has taken over by
+    /// then. The rest of the call is not rendered, and
+    /// [`frame`](Audio::frame) does not count the call.
+    pub fn process_with(
+        &mut self,
+        io: Io<'_, '_>,
+        on_adopt: &mut impl FnMut(Adoption),
+    ) -> Processed {
         #[cfg(leyline_mutant = "audio_param_one_run_late")]
         core::mem::swap(&mut self.queued, &mut self.late);
         self.keys.supersede(&mut self.queued);
-        let done = self.engine.callback(io, &self.queued);
+        let done = self.engine.callback(io, &self.queued, on_adopt);
         if MUTANT_AUDIO_PARAM_HELD_FOR_PLAN {
             let current = self.engine.core.stats.snapshot().current;
             self.queued.retain(|q| Some(q.plan) > current);

@@ -2,6 +2,42 @@
 
 Both crates of this workspace, `leyline` and `leyline-notes`, share one version.
 
+## 0.6.0
+
+A host can run code of its own at the frame a plan takes over, inside the call. Nothing changes for a host that does
+not use it: an application that compiled against 0.5.0 compiles unchanged and renders the same samples.
+
+### Added
+
+- **The adoption callback.** `Audio::process_with` and `Offline::render_with`: `process` and `render` with a closure
+  that is called on the same thread when the call adopts a plan. At an adoption at frame `k` of the call, `k = 0`
+  included, it runs once:
+  - after the replaced plan has rendered every frame before `k`, and after the adoption's own work: growth starts,
+    inheriting replacements, `adopted_at`, woken groups and carried parameter values;
+  - before any gate or node of the new plan runs, so what it writes is seen by every node of the new plan from `k`,
+    and by no run of the replaced plan.
+- **`Adoption`**, what the callback receives: the plan, the frame within the call, and the same frame on the engine's
+  timeline.
+- **At most one per call.** A call adopts one plan at most, so the callback runs once or not at all. Debug builds
+  assert it. A call that adopts nothing never calls it.
+- **Mutants**, listed in `check-cfg`: `on_adopt_early`, `on_adopt_skipped_at_start` and `on_adopt_twice`.
+
+### Changed
+
+- `Audio::process` is `process_with` with an empty closure, and `Offline::render` is `render_with` with one. Their
+  output is unchanged.
+
+### Kept
+
+- When and how plans are adopted is unchanged.
+- The audio thread never allocates, frees, locks, waits or makes a system call around the callback. The callback
+  itself runs on the audio thread and must keep to the same rule.
+- `leyline` gains no dependency.
+
+### Migrating from 0.5
+
+Nothing is required.
+
 ## 0.5.0
 
 Parameters a host sets from its audio thread, and parameter values a plan carries. Nothing changes for a host that

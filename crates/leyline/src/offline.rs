@@ -3,7 +3,7 @@
 
 use core::fmt;
 
-use crate::audio::{Audio, Io, Processed};
+use crate::audio::{Adoption, Audio, Io, Processed};
 use crate::config::Config;
 use crate::control::Control;
 use crate::error::{ConfigError, QueueFull};
@@ -24,6 +24,8 @@ use crate::node::Node;
 /// - the same parameter changes are sent before the same calls;
 /// - the same values are queued with [`queue_param`](Self::queue_param) and
 ///   [`queue_param_in_run`](Self::queue_param_in_run) before the same calls;
+/// - a callback given to [`render_with`](Self::render_with) does what the
+///   live one given to [`Audio::process_with`] does;
 /// - the sequence of call lengths is the same, unless your nodes do not
 ///   depend on it;
 /// - with groups and [`Config::gate_period`] `None`, the sequence of call
@@ -71,8 +73,34 @@ impl<N: Node> Offline<N> {
     /// The rendering is exactly [`Audio::process`]. The collection only frees
     /// memory and updates control's records, so it does not change the
     /// output.
+    ///
+    /// It is [`render_with`](Self::render_with) with a callback that does
+    /// nothing.
     pub fn render(&mut self, io: Io<'_, '_>) -> Processed {
-        let done = self.audio.process(io);
+        self.render_with(io, &mut |_| {})
+    }
+
+    /// [`render`](Self::render), calling `on_adopt` on this thread at the frame
+    /// a plan is adopted, if one is adopted in this call.
+    ///
+    /// It runs at the same frames, and in the same order against the nodes, as
+    /// with [`Audio::process_with`], so offline and live agree: once at an
+    /// adoption, the call's first frame included, and at most once per call.
+    ///
+    /// **The realtime duty.** A callback that is also given to
+    /// [`Audio::process_with`] runs on the audio thread there: it must not
+    /// allocate, free, lock, block or make a system call. Keep to that here
+    /// too, so that one callback serves both.
+    ///
+    /// **If it panics,** the panic propagates out of this call, as one in a
+    /// node's [`process`](Node::process) does (see [`Audio::process_with`]).
+    /// The collection is then left to the next one.
+    pub fn render_with(
+        &mut self,
+        io: Io<'_, '_>,
+        on_adopt: &mut impl FnMut(Adoption),
+    ) -> Processed {
+        let done = self.audio.process_with(io, on_adopt);
         self.control.collect();
         done
     }

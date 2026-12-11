@@ -147,6 +147,16 @@
 //!   adoption frame, waking it if it was suspended (counted). The gate decides
 //!   again at the next decision point. See [`Description::group`].
 //!
+//! **Host state that switches with a plan**
+//! - [`Audio::process_with`] is `process` with a callback, called on the audio
+//!   thread at the frame the call adopts a plan: after the old plan's last
+//!   frame and before any node of the new plan runs. It receives an
+//!   [`Adoption`]. What it writes is read by the new plan's nodes from that
+//!   frame on.
+//! - A call adopts one plan at most, so it runs at most once per call. It must
+//!   not allocate, free, lock, block or make a system call.
+//! - [`Offline::render_with`] calls it at the same frames.
+//!
 //! ## Parameters
 //!
 //! [`Control::set_param`] addresses a node *instance*: the identity, resolved
@@ -190,6 +200,8 @@
 //! - the same messages are drained in the same blocks;
 //! - the same values are queued from the audio thread before the same calls,
 //!   or before the same offline renders;
+//! - a callback given to [`Audio::process_with`] and one given to
+//!   [`Offline::render_with`] do the same;
 //! - the sequence of block lengths is the same, unless your nodes do not
 //!   depend on it;
 //! - with groups and [`Config::gate_period`] `None`, the sequence of call
@@ -259,7 +271,7 @@ mod runner;
 #[cfg(all(test, loom))]
 mod loom_models;
 
-pub use crate::audio::{Audio, Io, Processed};
+pub use crate::audio::{Adoption, Audio, Io, Processed};
 pub use crate::config::{
     BusyRetap, Config, DelayOverflow, Env, FadePlacement, FreshLine, ParamVisibility, RunOrder,
     SilentTurn, TapCrossing,

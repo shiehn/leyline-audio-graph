@@ -1168,12 +1168,15 @@ impl<N: Node> Stopped<'_, N> {
     ///
     /// It is exactly what a callback would render with nothing queued on the
     /// audio thread.
+    ///
+    /// It takes no adoption callback: [`Collected::last_adopted`] and
+    /// [`Process::adopted_at`](crate::Process::adopted_at) tell an adoption.
     pub fn process(&mut self, io: Io<'_, '_>) -> Processed {
         let mut io = io;
         let render = |runner: &mut Runner<N>, core: &Core<N>| {
             // SAFETY: control holds the runner role for `core` (the guard
             // exists), and an engine holds the only runner for its core.
-            unsafe { runner.process(core, &mut io, &[]) }
+            unsafe { runner.process(core, &mut io, &[], &mut |_| {}) }
         };
         // SAFETY: the guard exists only while control holds the runner role,
         // and nothing releases it during this call.
